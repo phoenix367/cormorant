@@ -633,7 +633,7 @@ class Model:
 
     # the 8-bit configuration's switches (set in __init__; the class defaults keep the models of
     # the other studies, which reuse these methods without this __init__, on the int16 path)
-    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = False
+    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = False
     i8cal = None
 
     def __init__(self, W, cfg, pol=None, fmt=None, cos_sin=None, sink=None, sink_model=None,
@@ -657,6 +657,8 @@ class Model:
         self.i8_head = self.i8 and self.pol.get("i8_head", True)
         self.i8_oblk = self.i8 and bool(self.pol.get("i8_oblk"))
         self.i8_head_a16 = self.i8_head and bool(self.pol.get("i8_head_a16"))
+        self.i8_a16 = self.i8 and bool(self.pol.get("i8_a16"))    # every linear W8A16 (§10.9)
+        self.i8_pt = self.i8 and bool(self.pol.get("i8_pt"))      # P2: prefill rows per token
         self.fmt = fmt or {}
         if self.pol.get("res_bits") and ("res", cfg.L) in self.fmt:
             # the calibrated int32 residual's exponent (make_formats: a residual beyond 2^16)
@@ -738,7 +740,20 @@ class Model:
             return Wt
         K, N = Wt.shape
         if self.i8 and (key != "lm" or self.i8_head):   # int8, a power-of-two exponent per output column
-            return i8spec().encode_weights(Wt, axis=1)
+            wq, fw = i8spec().encode_weights(Wt, axis=1)
+            if self.i8_pt and key != "lm" and not self.pol.get("i8_pt_noclamp"):
+                # P2 (INT8_PLAN §10.9): ConvKernel8 takes the weight as x, its per-column grid
+                # fw - f_out through x's block shift: within 7 of the coarsest; finer columns
+                # are encoded coarser
+                eo = np.broadcast_to(np.asarray(self.Ev(co, l, N), np.int64), (N,))
+                c = fw - eo
+                lim = int(c.min()) + i8spec().DELTA_MAX
+                over = c > lim
+                if over.any():
+                    fw = np.where(over, eo + lim, fw)
+                    wq = np.where(over[None, :], np.clip(np.rint(Wt * p2(fw)[None, :]), -127, 127),
+                                  wq).astype(np.int64)
+            return wq, fw
         fa, fo, sh = self.Ev(ci, l, K), self.Ev(co, l, N), self.sh(key, l)
         assert sh == 8
         sc = p2(fo + sh)[None, :] / p2(fa)[:, None]      # 2^fw, fw = f_out + sh - f_in
@@ -827,6 +842,15 @@ class Model:
         s8 = i8spec()
         wq, fw = self.w[(l, key)]
         K = wq.shape[0]
+        if self.i8_pt and self.phase == "prefill" and key != "lm":
+            return self.lin8_pt(x, l, key, ci, co)
+        if self.i8_a16 and key != "lm":
+            # W8A16 (§10.9): the producer writes int16 at one exponent (a class with several
+            # takes its coarsest), the kernel multiplies it as it is
+            e16 = int(np.asarray(self.Ev(ci, l, K)).min())
+            x16 = np.clip(np.rint(x * p2(e16)), I16_LO, I16_HI).astype(np.int64)
+            acc, g = s8.matmul_w8a16(x16, e16, wq, fw, acc_bits=63)
+            return self.out16(acc, g, co, l)
         if key == "lm" and self.i8_head_a16:              # W8A16: the int16 input as it is
             e16 = int(np.asarray(self.Ev(ci, l, K)).min())
             assert (self.Ev(ci, l, K) == e16).all(), "the W8A16 input has one exponent"
@@ -857,6 +881,33 @@ class Model:
             xq, xd = s8.block_round(A, e16 - f8, dmax=0 if key == "o" else s8.DELTA_MAX)
         acc, g = s8.matmul(xq, f8, xd, wq, fw, acc_bits=63)
         return self.out16(acc, g, co, l)
+
+    def lin8_pt(self, x, l, key, ci, co):
+        """P2 (INT8_PLAN §10.9): a prefill linear on ConvKernel8 with swapped roles.  The
+        producer's int16 (at the class's coarsest exponent) is rounded per token row to int8 in
+        [-127, 127] at the row's own exponent (the conv weights, one exponent per output
+        channel); the weight's columns (x) carry fw - f_out within 7 of each other (_enc); the
+        exact sums, rne + saturation to int16 at the output's exponents."""
+        s8 = i8spec()
+        wq, fw = self.w[(l, key)]
+        K = wq.shape[0]
+        e16 = int(np.asarray(self.Ev(ci, l, K)).min())
+        A = np.clip(np.rint(x * p2(e16)), I16_LO, I16_HI).astype(np.int64)
+        amax = np.abs(A).max(axis=1)
+        # the row's shift k >= 0: the smallest with every rne(A / 2^k) within [-127, 127]
+        k = np.full(A.shape[0], -1, np.int64)
+        for kk in range(0, 10):                         # |A| <= 2^15: k <= 9
+            k = np.where((k < 0) & (s8.rne_shr(amax, kk) <= 127), kk, k)
+        q = np.clip(s8.rne_shr(A, k[:, None]), -127, 127)
+        f_t = e16 - k
+        acc = np.rint(q.astype(np.float64) @ wq.astype(np.float64)).astype(np.int64)
+        acc = self.acc8(acc, co, l)
+        g = f_t[:, None] + np.asarray(fw, np.int64)[None, :]
+        eo = self.Ev(co, l, acc.shape[-1])
+        r = s8.requant(acc, g, np.asarray(eo)[None, :] if np.ndim(eo) else eo, I16_LO, I16_HI)
+        self.stats.add(co, l, float(np.abs(acc * np.exp2(-g.astype(np.float64))).max()) if acc.size else 0.0,
+                       int(((r == I16_LO) | (r == I16_HI)).sum()), r.size)
+        return r / p2(eo)[None, :]
 
     def out16(self, acc, g, co, l):
         """An 8-bit kernel's accumulator (value acc * 2^-g) written as int16 at co's exponents:
@@ -1395,6 +1446,13 @@ _MODS = {"i8": dict(i8=True),
          "i8h16": dict(i8=True, i8_head=False),        # the LM head at 16 bits
          "i8ob": dict(i8=True, i8_oblk=True),          # the o input blocked (P.V writes blocks)
          "i8hw": dict(i8=True, i8_head_a16=True),      # the LM head W8A16 (int16 input, int8 weights)
+         # INT8_PLAN §10.9: every linear W8A16 (the producers' int16 read as it is) ...
+         "i8a16": dict(i8=True, i8_a16=True, i8_head_a16=True),
+         # ... or the prefill linears as ConvKernel8 runs them with swapped roles (P2): each
+         # token row int8 at its own exponent, the weights' per-feature exponents (less the
+         # output's) within 7 of the coarsest; the decode linears and the LM head W8A16
+         "i8pt": dict(i8=True, i8_pt=True, i8_a16=True, i8_head_a16=True),
+         "i8pta": dict(i8=True, i8_pt=True, i8_pt_noclamp=True, i8_a16=True, i8_head_a16=True),  # ablation
          "vsmx": dict(vsmx="prefill"),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),

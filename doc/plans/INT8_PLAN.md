@@ -1521,6 +1521,152 @@ The 8-bit design's budget (§10.7) becomes about 90.2 k LUT, 116.5 BRAM tiles, 5
 and 619 DSP.  Left for phase 2 are the int8 outputs of the row-ops unit and VectorOPKernel8,
 and the channel-blocked operands (§10.4), within the remaining ~1.6 k LUT.
 
+### 10.9 The 8-bit LLM dataflow (design, 2026-11-25)
+
+**Why now.**  The row-ops unit's int8 outputs (§10.4) depend on how the LLM linears run on
+the 8-bit kernels, which §10.1 – §10.3 left open for the prefill.  The maintainer's choice:
+settle the dataflow before building the outputs.
+
+**What each 8-bit kernel accepts** (§10.1, §10.3, §10.6):
+
+| kernel | the activation side | the weight side | the output |
+|---|---|---|---|
+| MatmulKernel8 | A: int8 static, int8 blocked along k (δ plane `[T][K/32]`), or int16 (W8A16) | B int8, per-column {bias, shift} | C int8 or int16, row-major |
+| ConvKernel8 | x: int8 static, int8 blocked along channels (δ `[C/32][pixels]`), or int16 (two sweeps, half rate) | int8 [−127, 127], per-output-channel {bias, shift} | y int8 / int16, or blocked along pixels (b3) or channels (b4) |
+
+**How the int16 build maps the Llama graph today:**
+- **Decode** (one token): the linears on MatmulKernel's GEMV (B in ConvKernel's image);
+  RMSNorm, the residual adds, SiLU · up and RoPE on the row-ops unit; q·Kᵀ and P·V on
+  ConvKernel over the caches.
+- **Prefill and the vision encoder** (T tokens): the linears as MatMuls on ConvKernel
+  with swapped roles ([INFERENCE_SCHEDULER](../scheduler/INFERENCE_SCHEDULER.md) §MatMul on
+  ConvKernel):
+  - the activation X `[T][K]` is the conv **weight** (out_ch = tokens);
+  - the LLM weight is x (its image, shared with the GEMV);
+  - the output is `[T][N]`, token rows the row-ops unit reads next.
+
+**The study's definition of a blocked input** (`llm_study.Model.lin8`): the producer
+(RMSNorm, SiLU · up) writes int16 at e16 = f8 + 8 (`I8Cal`'s exponent), and the linear's A
+is `block_round` of that int16 at the base f8.  So reading the int16 directly (W8A16,
+`int8_spec.matmul_w8a16`) is never less precise than the blocks; the blocks only save A's
+bytes.
+
+**Decode linears: W8A16 on MatmulKernel8's GEMV.**
+- A is one row: an int16 A costs K more bytes against the linear's K · N weight bytes
+  (0.2 % at N = 576).  The GEMV stays bound by the weight port (32 MAC/cycle).
+- Nothing changes in the row-ops unit: NORM and MULACT keep writing int16, at `I8Cal`'s e16.
+- The study's policy `i8a16` generalises `i8hw` from the LM head to every linear.  It
+  measures +0.61 % on 135M and +0.42 % on 360M, against the blocked inputs' +0.83 % and
+  +0.72 % (below).
+
+**Prefill linears: the options.**
+- P1, MatmulKernel8 GEMM, W8A16 (or blocked A):
+  - the study's arithmetic;
+  - 128 MAC/cycle against ConvKernel's 512 today, so the linears take 4× as long.  For
+    SmolLM2-135M's 200-token prompt (~107 M parameters in its linears) that is ~21 G MAC:
+    0.16 s at 512 MAC/cycle and 250 MHz, 0.66 s at 128.  SmolVLM's vision encoder
+    (1 024 tokens, ~90 G MAC) goes ~0.7 → ~2.8 s.
+- P2, ConvKernel8 with swapped roles, as today:
+  - 512 MAC/cycle.  The activation becomes int8 conv weights: [−127, 127], **one exponent
+    per token** (the per-output-channel shift).  The LLM weight's per-feature exponent
+    rides x's δ, so a linear's feature exponents (less the output's) must lie within 7 of
+    each other (else the finest are encoded coarser, or the linear splits).
+  - Per-token scales scored +3.8 % against blocks (§6, `Per-token scales`); P2 itself
+    measures +4.6 % (below).  **Rejected.**
+- P3, ConvKernel8 unswapped:
+  - the native formats: x = Xᵀ blocked along channels, the weights per feature;
+  - but the residual stream would be feature-major `[K][T]` and every row op works on
+    token rows, so a transpose around every linear.  Not pursued.
+- **P4, ConvKernel8 with swapped roles and int16 conv weights** (the x16 mode's mirror):
+  - **The split.**  The activation's int16 (at its class's exponent, as the producers
+    write it today) becomes two byte planes: hi = (x + 128) >> 8 and lo = x − 256 · hi,
+    both in [−128, 127].  x must be ≤ 32 639 (hi ≤ 127, the D port's w1 · 2^19 within 27
+    bits), so the producer saturates there.
+  - **Two sweeps per channel tile over the same patch:** lo with the pixel's code 7 − δ,
+    hi with 15 − δ.
+  - **The packing still holds.**  The patch lanes are the LLM's int8 weights, in
+    [−127, 127], so a field's 16 products stay within ±260 096 < 2^18 with a conv weight
+    of −128, and FIELD = 19 holds.  The code stays 4 bits (SCW); its one-hot grows from 9
+    to 16 bits (SHW; 2^15 fits the DSP's 18-bit B).
+  - **The weight cache** can keep both planes as two positions per tap: a MatMul's
+    1 × kw kernel (kw ≤ 7) takes at most 14 of a tile's 64.
+  - **The arithmetic is `i8a16`'s exactly** where a linear's spread of fw − f_out fits
+    δ (≤ 7): the exact sum S · 2^(7 − δ) in the accumulator, one rne to int16 at the
+    output's exponent.  The spreads fit with no margin:
+    - SmolLM2-135M's widest is 7, in layer 2's down_proj;
+    - SmolLM2-360M's widest is 7, in two down_projs (layers 3 and 13);
+    - SmolVLM's vision encoder's widest is 7, in layer 5's fc2;
+    - a wider linear would take P2's clamp (its finest columns encoded coarser).  The accumulator holds up to
+    7 bits more than the study's (the 2^(7 − δ)); `i8a16`'s peaks leave at least 14.8 of
+    its 40 bits free, so it cannot wrap.
+  - **Speed:** 256 MAC/cycle, so the linears take 2× today's: 135M's 200-token prompt
+    0.16 → 0.33 s, SmolVLM's vision ~0.7 → ~1.4 s.
+  - **Nothing changes outside ConvKernel8:** the producers keep writing int16 (no block
+    writer, no per-row maximum), and the scheduler's swapped-roles mapping stays.
+
+**The study (2026-11-25).**  `llm_study.py study`:
+- the fine-tuned SmolLM2-135M of §9.5 (`ckpt_qat8`), 12 windows, recalibrated;
+- base policy `pow2+sink+p12+vsmx+rowops+drope`;
+- Δ against the original float 18.156 as in §9.5.  The `i8ob` rows are §9.5's.
+
+| | ppl | Δ | top-1 held-out | KL held-out | identical answers |
+|---|---:|---:|---:|---:|---:|
+| `…+i8ob` (blocked inputs, everything 8-bit) | 18.307 | +0.83 % | 0.930 | 0.013 | 2/12 |
+| `…+i8ob+i8hw` (the LM head W8A16) | 18.270 | +0.63 % | 0.936 | 0.011 | 2/12 |
+| **`…+i8a16` (every linear W8A16: decode, and prefill by P1 or P4)** | **18.267** | **+0.61 %** | **0.945** | **0.010** | **4/12** |
+| `…+i8pt` (P2: prefill per token, decode W8A16) | 18.985 | +4.6 % | 0.877 | 0.046 | 2/12 |
+
+The fine-tuned SmolLM2-360M of §9.9 (`ckpt360_qat8`), likewise (Δ against the original
+float 13.798; the `i8ob` rows are §9.9's):
+
+| | ppl | Δ | top-1 held-out | KL held-out | identical answers |
+|---|---:|---:|---:|---:|---:|
+| `…+i8ob` | 13.897 | +0.72 % | 0.931 | 0.015 | 2/12 |
+| `…+i8ob+i8hw` | 13.878 | +0.58 % | 0.936 | 0.013 | 5/12 |
+| **`…+i8a16`** | **13.856** | **+0.42 %** | **0.937** | **0.014** | **4/12** |
+
+- **W8A16 linears** beat the best blocked policy on ppl on both models.  On 135M they are
+  also better on top-1 and KL; on 360M about level.  The int16 inputs cost nothing in the
+  arithmetic.
+- **P2's loss is the rounding of each token's row to int8 at one exponent.**  The
+  feature-exponent constraint costs nothing on 135M:
+  - the widest spread of fw − f_out in any linear is exactly 7 (layer 2's down_proj);
+  - the ablation without the clamp (`i8pta`) gives the same numbers to the last digit.
+- **SmoothQuant-style smoothing [19]** is the usual remedy for per-token loss.  It would
+  still leave P2 with a per-row maximum in every producer (NORM, MULACT, P·V), against
+  P4's one kernel mode.
+
+**Decision (2026-11-25, the maintainer): P1.**
+- **Decode:** W8A16 on MatmulKernel8's GEMV.
+- **Prefill and the vision encoders:** W8A16 on MatmulKernel8's GEMM.
+- **The arithmetic** is the study's `i8a16` throughout, with no new RTL.
+- **The cost:** the prefill linears take 4× as long as today's.
+- **P4** (2× faster, one ConvKernel8 mode) stays on record as the lever if the prefill
+  time matters.
+
+**The attention** (§9.2 – §9.3, both modes):
+- q (ROPE's output) static int8 per head, as ConvKernel8's conv weights of q·Kᵀ;
+- K / V caches static int8 per KV head (ROPE / COPY into the caches; prefill's TRANSPOSE
+  into the q·Kᵀ image needs byte granules);
+- P from VectorOP's softmax unit as int8 (static at 2^-6, or blocks) for P·V;
+- P·V writes o_proj's input blocked along pixels (§10.3 step 2a, done), or int16 for a
+  W8A16 o_proj.
+
+**What RowOpsKernel8 needs, whatever the prefill choice:**
+1. **int8 static outputs:** the C kind 3 (`K_I8`), saturation to int8 instead of int16
+   after the same rounding, the bytes packed 16 a word.  For ROPE (q, k) and COPY (V, and
+   K's rows into the cache).
+2. **TRANSPOSE on byte granules** (the int8 K image).
+3. **No block writer:** the linears read int16 (W8A16 on MatmulKernel8, decode and prefill).  §5.2's
+   block-maximum unit in the row-ops unit is only needed if a study shows blocked A beats
+   W8A16 for the bandwidth it saves.  For these shapes it cannot, and `i8a16` already
+   scores at least as well.
+
+**Next:**
+1. the row-ops int8 static outputs and byte TRANSPOSE (items 1–2);
+2. then P1's mapping in the scheduler: the prefill and vision MatMuls on MatmulKernel8's
+   GEMM.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·
