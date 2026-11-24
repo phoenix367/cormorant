@@ -1783,12 +1783,12 @@ facts:
 
 - id: hw.rtl_attributes
   kind: value
-  title: the synthesis attributes of the five kernels' RTL (kernels/*_rtl/rtl/*.sv), counted per kind, in ARCHITECTURE
-    §4.1 (the RAM / ROM styles) and §8.2
+  title: the synthesis attributes of the five kernels' RTL (kernels/*_rtl/rtl/*.sv, the hardware build's, not the 8-bit
+    configuration's kernels/*_i8_rtl), counted per kind, in ARCHITECTURE §4.1 (the RAM / ROM styles) and §8.2
   source:
     cmd: >-
       {python} -c "import glob, json, re;
-      t = ''.join(open(p).read() for p in sorted(glob.glob('kernels/*_rtl/rtl/*.sv')));
+      t = ''.join(open(p).read() for p in sorted(glob.glob('kernels/*_rtl/rtl/*.sv')) if '_i8_rtl' not in p);
       a = re.findall(r'[(][*]([^*]*)[*][)]', t);
       n = lambda w: sum(1 for x in a if re.search(r'\b' + w + r'\b', x));
       k = sum(1 for x in a if re.search(r'\bkeep\b', x) and 'max_fanout' in x);

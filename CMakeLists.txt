@@ -41,6 +41,9 @@ project(axi_kernels)
 #                           Verilator)
 #   make TestRowOpsRtl    — RowOpsKernel in SystemVerilog (kernels/rowops_rtl,
 #                           Verilator)
+#   make TestMatmulI8Rtl  — MatmulKernel8, the 8-bit configuration's MatmulKernel
+#                           (kernels/matmul_i8_rtl, Verilator; doc/plans/INT8_PLAN.md
+#                           §10); not part of the int16 hardware build
 #
 # IP export targets (requires Vivado; every kernel's HLS synthesis was retired):
 #   make synthesize_<platform>              — all five kernel IPs
@@ -70,6 +73,7 @@ add_subdirectory(kernels/vectorop_rtl)
 add_subdirectory(kernels/pool_rtl)
 add_subdirectory(kernels/conv_rtl)
 add_subdirectory(kernels/rowops_rtl)
+add_subdirectory(kernels/matmul_i8_rtl)
 
 # The hardware build's VectorOPKernel is the SystemVerilog one
 # (kernels/vectorop_rtl; VLNV xilinx.com:hls:VectorOPKernel:1.0, the HLS
@@ -172,6 +176,9 @@ if(TARGET TestConvRtl)
 endif()
 if(TARGET TestRowOpsRtl)
     list(APPEND _AXI_TEST_TARGETS TestRowOpsRtl)
+endif()
+if(TARGET TestMatmulI8Rtl)
+    list(APPEND _AXI_TEST_TARGETS TestMatmulI8Rtl)
 endif()
 if(TARGET conv_rtl_dsp_check)
     list(APPEND _AXI_TEST_TARGETS conv_rtl_dsp_check)

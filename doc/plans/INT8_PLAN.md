@@ -435,9 +435,12 @@ The block scheme costs the hardware two things:
 
 ## 8. Open decisions and risks
 
-**Decisions for the maintainer:**
+**Decisions for the maintainer** (1, 2 and MatmulKernel's datapath decided on
+2026-11-24, §10):
 1. **One 8-bit bitstream replacing the int16 kernels** (recommended), against a
-   bitstream swap per workload.
+   bitstream swap per workload.  **Decided: one 8-bit bitstream**; so the 8-bit kernels
+   also carry the 16-bit modes some layers need (the W8A16 LM head, int16 outputs for
+   the row ops, 16-bit first convs).
    - A library is built for one configuration.
    - The chat server would load the 8-bit bundle, since all its models fit in CMA at
      once at 8 bits.
@@ -446,6 +449,8 @@ The block scheme costs the hardware two things:
      paid by the halved weight cache.
    - Alternatively, a first step at 512 MAC/cycle on 256 DSPs: the bandwidth gains
      only, and room left for the δ logic.
+   - **Decided: 512 MAC/cycle first** (today's grid shape with int8 operands and block
+     shifts); packing may follow as a second step.
 3. **Where the 8-bit block design lives.**  A hw project of its own beside
    `hw/cormorant_hw_128` (a submodule change).
 4. **Fine-tuning larger models** (360M, SmolVLM, Moonshine base).  The 4 GB GPU holds
@@ -983,6 +988,174 @@ too (top-1 0.935 → 0.941, KL 0.016 → 0.013), though the training text was Wi
 +0.72 % ppl** (135M: +0.83 %); with the head's input at 16 bits +0.58 % (135M: +0.63 %).
 The judgement took 47 min, its 8-bit pass 36 min (4.1 h before §9.1's `block_round`
 speed-up).
+
+## 10. Phase 2 log: the 8-bit kernels
+
+### 10.1 MatmulKernel8: the contract (2026-11-24)
+
+The maintainer's choice for the first 8-bit kernel is an **unpacked datapath**, against
+§5.3's packed pairs.  The activations are widened as they load: each int8 element
+becomes `x · 2^(7 − δ)` (15 bits) in the A panel, so the block shift needs no logic in
+the MAC array.  One int8 weight times one activation per DSP48E2, 16 beat lanes × 4
+panel rows per lane, 40-bit accumulators:
+- **GEMV:** 32 MAC/cycle, port-bound (2 ports × 16 int8 weights a cycle): twice
+  today's decode rate on the same 138 DSPs;
+- **GEMM:** 128 MAC/cycle, as today (the packed pairs would double it, at the cost of
+  field extraction, δ shifts and two 40-bit accumulators per DSP in a fabric already
+  at 98 % of its CLBs);
+- **W8A16** (the LM head, §9.5): free, since an int16 A row enters the same 16-bit
+  panel unshifted.
+
+`kernels/matmul_i8_rtl/` is a fork of `kernels/matmul_rtl/` (modules `m8_*`, top
+`MatmulKernel8`, VLNV `xilinx.com:hls:MatmulKernel8:1.0`, driver `xmatmulkernel8`): a
+separate IP, so the 8-bit and int16 kernels never share a module or VLNV.  Its
+reference is the Python spec (`int8_spec.matmul` / `matmul_w8a16` / `requant`) through
+`scripts/gen_fixtures.py`, as RowOpsKernel's is `rowops_spec.py`.  The testbench's
+C++ oracle (`tb/verilator/m8_ref.h`) checks the RTL on random cases and is itself
+checked against the fixtures.
+
+**DDR layouts.**
+- **A:** row-major n × k, int8 or int16 (`fmt.a`), rows at any byte.
+- **δ plane** (blocked A only): one byte per block of 32 elements (its low 3 bits;
+  the others 0), row-major n × k/32 at `d`.  It is a plane of its own, beside the
+  tensor, for every kernel that writes or reads blocked tensors (the row-ops unit,
+  ConvKernel's drain, the softmax unit), so the elements keep their 16-byte alignment.
+- **B:** int8 in [−127, 127], in today's three layouts with 1-byte elements:
+  row-major, tile-major packed by 64 columns (32 in MatmulKernel, so that a tile row
+  stays 4 beats long), and the ConvKernel image of kernel width
+  kw.  The 8-bit ConvKernel keeps the image's index formula, so the LLM weights are
+  still stored once.
+- **Column parameters** at `p`: per output column 8 bytes, `{int32 bias, uint8 shift,
+  3 bytes 0}`.  The bias is added to the column's 40-bit accumulator (sign-extended;
+  0 for none; also the −128 offset of an unsigned A, `int8_spec.offset_bias`).  The
+  shift s ∈ [0, 39] is `g − f_out`: per column, since the weights' exponents are.
+- **C:** row-major n × m, int8 or int16 (`fmt.c`); only C's bytes are written.
+
+**Arithmetic** (bit-exact with `int8_spec`):
+
+    x'  = x · 2^(7 − δ)   (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16, W8A16)
+    acc = bias + Σ_k x'[k] · w[k][n]       (wraps at 40 bits)
+    C   = sat(rne(acc / 2^s))              (int8 [−128, 127] or int16)
+
+**Registers.**  Today's map keeps its offsets, and `a_to_b` gives way:
+
+| offset | register |
+|---|---|
+| 0x00–0x74 | as MatmulKernel: ctrl, GIE, IER, ISR, a, b, c, n, k, m, batch, a / b / c_batch_stride (elements of each operand), b_packed, gemv_kw |
+| 0x7C / 0x80 | d: the δ plane |
+| 0x88 | d_batch_stride (bytes) |
+| 0x90 / 0x94 | p: the column parameters |
+| 0x9C | p_batch_stride (records; 0 broadcasts) |
+| 0xA4 | fmt: b1:0 A (0 int8 static, 1 int8 blocked, 2 int16), b2 C int16 |
+
+**Limits:**
+- k ≤ 4096, and k % 32 == 0 for a blocked A;
+- the GEMV image as today: k % (16 · kw) == 0 for kw > 1;
+- shift ≤ 39.
+
+**Architecture deltas from MatmulKernel** (doc/kernels/MATMUL_RTL_KERNEL.md):
+- **Gearbox:** byte lanes (16 per beat) instead of 16-bit ones; runs count bytes.
+- **Run types:** A, δ, B and P (column parameters) runs share each port's gearbox.
+  Port 0 loads a step's parameters before its B runs, into one of two banks in the
+  drain; a job with one column chunk loads them once.
+- **A writer:** δ runs fill a small per-row table.  An int8 A beat (16 elements)
+  becomes two 16-bit panel words in 2 cycles; an int16 beat is one word.  The panel is
+  4 rows (2 per port) of 16-bit words, so the x prefetcher's K-index formulas stay as
+  they are.
+- **MAC lane:** 4 rows × 16 beat lanes, an int8 beat element on the DSP's B port, the
+  16-bit tap on A, 40-bit accumulators in LUTRAM (ACC_D 64, so a chunk is ≤ 1024
+  columns).
+- **Drain:**
+  1. lane sum and kw reduction at 40 bits;
+  2. the column's bias;
+  3. rne by the column's shift, saturated to int8 or int16;
+  4. byte groups to a byte packer (an int16 word in two halves).
+
+### 10.2 Progress
+
+| step | state |
+|---|---|
+| contract (§10.1) | written |
+| fork, RTL, testbench, fixtures | done: `kernels/matmul_i8_rtl`, [MATMUL_I8_RTL_KERNEL](../kernels/MATMUL_I8_RTL_KERNEL.md) |
+| lint, Verilator gate (fixtures + random), perf | done: 24 fixtures (the oracle = int8_spec on all) + random cases bit-exact; GEMV 30.6–31.5 MAC/cycle (int16 kernel 15.4–15.9), GEMM 95–124 |
+| OOC synthesis at 300 MHz, area | done: WNS +0.052 ns; 22.6 k LUT (int16 kernel 14.0 k), 18.9 k FF, 22 BRAM36 (38), 146 DSP (138) |
+| netlist equivalence (`tools/neteq`) | – (needs a job set of its own) |
+
+**What the first kernel taught:**
+- **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
+  2 beats.  That is under the accumulator loop's DMIN of 3, so packed GEMM ran at 82
+  MAC/cycle; with 64 it runs at 124.  The scheduler's packing (phase 3) follows the
+  kernel's layout.
+- **The drain is the cost.**  It holds 6.2 of the 8.6 k extra LUTs (40-bit sums and
+  rounding, eight columns a cycle, the parameter RAM), with levers listed in the kernel
+  doc.
+- **ConvKernel's 8-bit drain will need the same requantizer and parameter path.**  The
+  shape found here (the bias add, then the rounding bias `2^(s−1) − 1 + acc[s]` and an
+  arithmetic shift) is its starting point.
+
+### 10.3 ConvKernel8: the plan
+
+The maintainer's decision fixes the grid at 512 MAC/cycle, today's shape: 2 pixels × 16
+output × 16 input channels, 32 chains of 16 DSP48E2.  So the gains are bandwidth (half
+the bytes per pixel and weight: the x-path-bound depthwise convs and stereo, the
+weight-bound layers) and memory, not MACs.  `kernels/conv_i8_rtl/` is a fork of
+`kernels/conv_rtl/` (modules `cv8_*`, top `ConvKernel8`), with MatmulKernel8's
+choices.
+
+**The datapath:**
+- the int8 weight on the DSP's A port, sign-extended;
+- the activation widened as it loads: `x' = x · 2^(7 − δ)`, or an int16 x unchanged
+  (W8A16: the 16-bit first convs, Moonshine's conv1, Piper's W8A16 convs), into today's
+  16-bit row buffer and line buffer;
+- the patch lanes on the B port, as today;
+- 40-bit accumulators: the URAM buffers 9 wide instead of 8, +2 URAM, paid by the int8
+  weight cache's halved width.
+
+**Layouts:**
+- **x:** NCHW, int8 or int16.
+  - The δ plane of a blocked x is one byte per (pixel, 32 channels), `[N][ceil(C/32)][H][W]`.
+  - The x loader reads it per (input row, channel block) as a run of in_w bytes beside
+    the channel rows; a 16-channel tile lies inside one block.
+  - A padding register `xpad` (16-bit, in the widened domain): 0, or −128 · 2^7 for an
+    offset (unsigned) tensor.
+- **Weights:** int8, tile-major `[out_ch][ic_tiles][kh][kw][16]`, so a position is one
+  16-byte beat.
+  - Depthwise: `[out_ch][roundup(kh·kw, 16)]`.
+  - The MatMul image keeps its formula with 1-byte elements, so the LLM weights stay
+    shared with MatmulKernel8's GEMV.
+- **Per-channel parameters** on the bias port: 8 bytes per output channel,
+  `{int32 bias, uint8 shift}`, as MatmulKernel8's, and always read.  A depthwise conv's
+  per-channel input exponent (`dwc`, §9.7) folds into its channel's shift.
+- **y:** NCHW with the y channel pattern, int8 or int16.
+  - **Step 2 adds blocked int8 outputs:**
+    - along pixels: the attention's P·V, whose output channels are positions and whose
+      pixels are the features of the merged tensor.  The o_proj input's δ plane
+      `[T][H·HD/32]` is MatmulKernel8's A layout;
+    - along channels: a conv that only convs read.  δ plane `[C/32][H][W]`; the drain
+      then holds two m-tiles of a pixel.
+  - Each blocked output is the producer's `block_round` on 32 accumulators at the
+    channel's shift.
+
+**Arithmetic:** `acc = bias + Σ x'·w` (40 bits, wrapping), `y = sat(rne(acc / 2^s))`
+per output channel: `int8_spec.matmul` / `requant` over the im2col.
+
+**Steps:**
+1. The fork.
+   - Its scope:
+     - inputs int8 (static or blocked) and int16;
+     - int8 weights and the parameter records;
+     - static int8 / int16 outputs;
+     - the padding value.
+   - Its gates:
+     - the C++ oracle on int8_spec's arithmetic;
+     - fixtures from the Python spec (im2col + `matmul` / `requant`);
+     - the Verilator gate, perf, OOC synthesis at 300 MHz.
+2. Blocked outputs: along pixels, then along channels.
+
+Then the rest of phase 2:
+- VectorOP / PoolingKernel at 16 int8 lanes with exponent pre-shifts;
+- the row-ops unit's int8 / blocked outputs;
+- the softmax unit's blocked P.
 
 ## Sources
 

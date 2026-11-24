@@ -215,6 +215,15 @@ and are loaded from DDR once per bitstream; the fixtures' `tables.hex`);
 `RowOpsRtlDriver` checks the C driver's register table against the RTL;
 `make lint_rowops_rtl` is its lint.
 
+The 8-bit configuration's MatmulKernel8 (`kernels/matmul_i8_rtl/`,
+[MATMUL_I8_RTL_KERNEL](../kernels/MATMUL_I8_RTL_KERNEL.md); INT8_PLAN §10, not in the
+int16 hardware build) likewise: `TestMatmulI8Rtl` (in plain `make`) runs the 24
+checked-in fixtures that `scripts/gen_fixtures.py` writes from
+`inference-scheduler/src/int8_spec.py` plus 200 random cases against the testbench's C++
+oracle `tb/verilator/m8_ref.h`, which is checked against the fixtures in the same run;
+`MatmulI8RtlFixtures` regenerates the fixtures and compares; `MatmulI8RtlDriver` checks
+the C driver's register table; `make lint_matmul_i8_rtl` is its lint.
+
 The SystemVerilog ConvKernel (`kernels/conv_rtl/`,
 [CONV_RTL_KERNEL](../kernels/CONV_RTL_KERNEL.md)) likewise: `TestConvRtl`
 (in plain `make`) runs the 66 checked-in ConvKernel fixtures — the ones
