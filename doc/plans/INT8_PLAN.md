@@ -1719,6 +1719,44 @@ Still to come in phase 2, all needing LUTs beyond that margin, from §10.7's lev
 - the channel-blocked CNN operands;
 - SiLU on int8 (§10.4).
 
+### 10.11 The 8-bit block design routes (2026-11-25)
+
+**The maintainer's choice:** after §10.10, place and route the whole 8-bit design before
+more RTL, so a routed figure replaces the out-of-context budget.
+
+**How (an experiment, outside the repo and the hardware submodule).**
+- **The design:** a clone of `hw/cormorant_hw_128` at `30c7106`, the production block
+  design before the capture path (§10.7).
+- **The kernels:** the five 8-bit kernels packaged under the int16 kernels' VLNVs at
+  core revision 99.  `scripts/build.tcl`'s locked-IP upgrade swapped every cell (the
+  register blocks are 64 KiB alike, the interfaces the same).
+- **The flow:** production's implementation directives at the 250 MHz kernel clock.
+- **Build time:** 53 min (synthesis 10, implementation and bitstream 41).
+
+**Result: it routes and closes timing.**
+
+| | the 8-bit design | production `b4e63457057a` |
+|---|---:|---:|
+| LUT | 92.0 k (78.6 %) | 87.0 k |
+| FF | 101.4 k | – |
+| BRAM tiles | 118.5 of 144 | 142 |
+| URAM | 59 of 64 | 58 |
+| DSP | 619 of 1 248 | 845 |
+| WNS / WHS at 4 ns | **+0.093 / +0.010 ns** | +0.040 / +0.010 ns |
+| on-chip power (vectorless estimate) | 7.76 W | 7.40 W |
+
+- **Per kernel, routed:** ConvKernel8 18.3 k LUT, MatmulKernel8 20.5 k, PoolingKernel8
+  10.8 k, RowOpsKernel8 26.2 k, VectorOPKernel8 11.9 k, the interconnects and
+  SmartConnect 4.2 k.  Each is its out-of-context figure; RowOpsKernel8 is 0.6 k more.
+- **The worst path is RowOpsKernel8's:** its A read FIFO (LUTRAM) into TRANSPOSE's
+  block-RAM tile buffer, 3 logic levels, three quarters of it route.
+- **Every net routed.**  Placement estimated congestion level 5, which the router
+  resolved.
+
+So 92.0 k LUT is now the largest design that has routed here, with more slack than
+production's.  The remaining phase-2 items (§10.10) go beyond it, so each needs this run
+again.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·
