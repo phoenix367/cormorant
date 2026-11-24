@@ -336,9 +336,9 @@ module cv8_core
   logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy;
   logic [31:0] q_ycs, q_ycn, q_ygs;
   logic [1:0]  q_xfmt;
-  logic        q_y16, q_yblk;
+  logic        q_y16, q_yblk, q_ycblk;
   logic [15:0] q_xpad;
-  logic [31:0] d_img;
+  logic [31:0] d_img, dy_img;
   logic [31:0] ma, mb, ma_q, mb_q, mp1, mp2, mp3;
   logic [31:0] in_hw, out_hw, row_words, lastw, reach_h, reach_w, n_pos, ch_in, ch_out, pmw;
   logic [31:0] per_sh, per_ow, owpt_sw, owpt_mt, gstep_q;
@@ -358,6 +358,16 @@ module cv8_core
     m_tiles   <= 7'((q_out_ch + 32'd15) >> 4);
     ic_tiles  <= 7'((q_in_ch + 32'd15) >> 4);
     mtpg      <= (m_tiles > 7'(MPG)) ? 3'(MPG) : m_tiles[2:0];
+  end
+
+  // T_GEO's operands, registered (reach_w holds from T_PA, q_out_w from T_IDLE):
+  // the window wider than the line buffer; out_w as a 7-bit cap (from 128 on,
+  // no ow-tile reaches it)
+  logic       rw_big;
+  logic [6:0] ow_cap;
+  always_ff @(posedge clk) begin
+    rw_big <= (reach_w >= 32'(LBC) - 32'd1);
+    ow_cap <= (q_out_w < 32'd128) ? 7'(q_out_w) : 7'd127;
   end
 
   always_ff @(posedge clk) begin
@@ -386,6 +396,7 @@ module cv8_core
         4'd1: begin ma = q_out_ch;                 mb = out_hw;               end
         4'd2: begin ma = n_pos;                    mb = {25'b0, ic_tiles};    end
         4'd3: begin ma = (q_in_ch + 32'd31) >> 5;  mb = in_hw;                end
+        4'd4: begin ma = (q_out_ch + 32'd31) >> 5; mb = out_hw;               end
         default: ;
       endcase
       T_PC: case (ci)
@@ -446,7 +457,9 @@ module cv8_core
                     (q_sh != '0) && (q_sw != '0) && (q_dh != '0) && (q_dw != '0) &&
                     // the y pattern: whole m-tiles per group, one image
                     (q_ycn[3:0] == '0) && (q_ycn <= 32'(MAXOC)) &&
-                    ((q_ycs == '0 && q_ycn == '0) || q_batch == 32'd1);
+                    ((q_ycs == '0 && q_ycn == '0) || q_batch == 32'd1) &&
+                    // a y blocked along channels: dense
+                    (!q_ycblk || (q_ycs == '0 && q_ycn == '0));
 
   // the registers, taken every cycle while idle: the job runs on the values
   // of the ap_start cycle (the enable is a state bit, not a function of
@@ -457,6 +470,7 @@ module cv8_core
       q_d <= r_d[WA+3:4];
       q_dy <= r_dy[WA+3:4];
       q_yblk <= r_fmt[3] && !r_fmt[2];
+      q_ycblk <= r_fmt[4] && !r_fmt[3] && !r_fmt[2];
       q_xfmt <= (r_fmt[1:0] == 2'd3) ? 2'd2 : r_fmt[1:0];
       q_y16  <= r_fmt[2];
       q_xpad <= r_xpad[15:0];
@@ -510,8 +524,9 @@ module cv8_core
             4'd4: ch_in  <= mp3;
             4'd5: ch_out <= mp3;
             4'd6: pmw <= mp3;
-            4'd7: begin
-              d_img <= mp3;
+            4'd7: d_img <= mp3;
+            4'd8: begin
+              dy_img <= mp3;
               if (contract && reach_h < 32'(LBR) && reach_w < 32'(LBC) &&
                   row_words <= 32'(ACCN / TM)) begin
                 dv_start <= 1'b1;
@@ -541,9 +556,9 @@ module cv8_core
           if (32'(p) > q_out_h) p = 17'(q_out_h);
           geo_p <= p;
           // ow-tile: (LBC - window_w) / stride_w + 1, even, at most out_w
-          w = (reach_w + 32'd1 >= 32'(LBC)) ? 7'd1 : dv1_q + 7'd1;
+          w = rw_big ? 7'd1 : dv1_q + 7'd1;
           if (w > 7'd1) w = w & ~7'd1;
-          if (32'(w) > q_out_w) w = 7'(q_out_w);
+          if (w > ow_cap) w = ow_cap;
           owpt   <= w;
           tstate <= T_GEO2;
         end
@@ -611,7 +626,7 @@ module cv8_core
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
     j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;
     j.d_img = d_img;
-    j.yblk = q_yblk;  j.dy_w = q_dy;
+    j.yblk = q_yblk;  j.ycblk = q_ycblk;  j.dy_w = q_dy;  j.dy_img = dy_img;
     j.batch = q_batch;  j.in_ch = q_in_ch;  j.in_h = q_in_h;  j.in_w = q_in_w;
     j.out_ch = q_out_ch;  j.out_h = q_out_h;  j.out_w = q_out_w;
     j.sh = q_sh;  j.sw = q_sw;  j.dh = q_dh;  j.dw = q_dw;  j.pt = q_pt;  j.pl = q_pl;
@@ -667,6 +682,7 @@ module cv8_core
   logic [6:0]  s_ct;                       // channel tile (standard: input tile, depthwise: m-tile)
   logic [31:0] s_xct, s_cwo;               // its x offset, weight offset
   logic [31:0] s_dn, s_dct;                // the δ plane: the image's offset, the tile's block offset
+  logic [31:0] s_dyn;                      // a channel-blocked y's δ plane: the image's offset
   logic [CHB-1:0] s_chrem;                 // its channels left (<= MAXOC inside the contract)
   logic [12:0] s_ow, s_owe;                // ow-tile: first column, s_ow + owpt
   logic [31:0] s_iws, s_iwe, s_owm;        // its first and (not the last tile) last input column (signed), accumulator word
@@ -686,7 +702,7 @@ module cv8_core
     if (urst) begin
       qs       <= start_q ? Q_K1 : Q_OFF;
       seq_done <= 1'b0;
-      {s_ni, s_xn, s_yn, s_oh, s_yoh, s_xct, s_cwo, s_owm, s_mgw, s_dn, s_dct} <= '0;
+      {s_ni, s_xn, s_yn, s_oh, s_yoh, s_xct, s_cwo, s_owm, s_mgw, s_dn, s_dct, s_dyn} <= '0;
       s_ih0    <= 32'd0 - q_pt;
       s_par    <= 1'b0;
       s_ct     <= '0;
@@ -728,6 +744,7 @@ module cv8_core
           k.wrow0       <= 13'(s_owm - (s_ow[0] ? {25'b0, j.m_tiles} : 32'd0)) + (j.dwm ? {6'b0, s_ct} : {6'b0, s_mtb});
           k.w_off       <= j.dwm ? s_cwo : s_mgw + s_cwo;
           k.y_cbase     <= s_yn + s_yoh;
+          k.dy_cbase    <= s_dyn + s_yoh;
           k_last_mg     <= j.dwm || (s_mtb + {4'b0, mtpg} >= j.m_tiles);
           k_last_ct     <= j.dwm ? (s_ct + 7'd1 == j.m_tiles) : (s_ct + 7'd1 == j.ic_tiles);
           k.chunk_first <= (s_ct == '0) && (s_ow == '0) && (j.dwm || s_mtb == '0);
@@ -796,6 +813,7 @@ module cv8_core
                     s_ni <= s_ni + 32'd1;
                     s_xn <= s_xn + ch_in;
                     s_dn <= s_dn + j.d_img;
+                    s_dyn <= s_dyn + j.dy_img;
                     s_yn <= s_yn + j.ch_out;
                   end
                 end

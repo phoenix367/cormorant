@@ -112,6 +112,7 @@ static uint64_t y_span(const Case& t) {
   return e * cv8_yb(t);
 }
 static uint64_t dy_span(const Case& t) {
+  if (cv8_ycblk(t)) return (uint64_t)t.n * cv8_nb(t.oc) * t.oh * t.ow;   // [N][ceil(oc / 32)][H][W]
   if (!cv8_yblk(t)) return 0;
   return (y_span(t) + 31) / 32 + 1;
 }
@@ -123,7 +124,8 @@ static bool in_contract(const Case& t) {
          t.dh >= 1 && t.dw >= 1 && (t.kh == 1 || t.dh < 16) && (t.kw == 1 || t.dw < 64) &&
          (uint64_t)(t.kh - 1) * t.dh < 16 && (uint64_t)(t.kw - 1) * t.dw < 64 &&
          (uint64_t)t.ow * mt * 16 <= 65536 &&
-         t.ycn % 16 == 0 && t.ycn <= 1280 && (!y_pattern(t) || t.n == 1 || (!t.ycs && !t.ycn));
+         t.ycn % 16 == 0 && t.ycn <= 1280 && (!y_pattern(t) || t.n == 1 || (!t.ycs && !t.ycn)) &&
+         (!cv8_ycblk(t) || (!t.ycs && !t.ycn));            // a y blocked along channels: dense
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +269,7 @@ struct Tb {
       if (bmode == 2) bias = (int32_t)rng();
       int sft = s0 + U(-3, 3);
       if (U(0, 40) == 0) sft = U(0, 39);
-      sft = std::min(39, std::max(cv8_yblk(t) ? 8 : 0, sft));   // a blocked y: shifts >= 8
+      sft = std::min(39, std::max((cv8_yblk(t) || cv8_ycblk(t)) ? 8 : 0, sft));   // a blocked y: shifts >= 8
       for (int k = 0; k < 4; k++) mem.wr8(r + k, (uint8_t)(bias >> (8 * k)));
       mem.wr8(r + 4, (uint8_t)sft);
       for (int k = 5; k < 8; k++) mem.wr8(r + k, 0);
@@ -398,6 +400,18 @@ struct Tb {
             }
             mem.unmark(at);
           }
+    if (!expect_none && !skip_oracle && cv8_ycblk(t))  // the δ bytes of a y blocked along channels
+      for (uint64_t i = 0; i < dy_span(t); i++) {
+        const uint64_t at = t.dy + i;
+        const int32_t got = mem.rd8(at), exp = dref[i];
+        if (got != exp || !mem.was_written(at)) {
+          if (bad < 5)
+            std::fprintf(stderr, "  MISMATCH %s delta [%llu] got=%d exp=%d%s\n", t.label.c_str(),
+                         (unsigned long long)i, got, exp, mem.was_written(at) ? "" : " (not written)");
+          bad++;
+        }
+        mem.unmark(at);
+      }
     if (!expect_none)                                   // the planes the job writes (no gap)
       for (uint32_t ni = 0; ni < t.n; ni++)
         for (uint32_t c = 0; c < t.oc; c++)
@@ -549,6 +563,10 @@ static Case random_case(std::mt19937& rng) {
   if (!t.no_oracle && in_contract(t) && t.ow % 32 == 0 &&
       (!y_pattern(t) || ((t.ycs % 32) == 0 && (t.ygs % 32) == 0)) && U(0, 1) == 0)
     t.fmt = (t.fmt & 3) | 8;
+  // a y blocked along channels (blocks of 32 channels of a pixel): y int8 and
+  // dense — with the y pattern, outside the contract (the job writes nothing)
+  else if (!t.no_oracle && (!y_pattern(t) ? U(0, 3) == 0 : U(0, 15) == 0))
+    t.fmt = t.fmt | 16;                                // with b2 (y int16): an int16 y, unblocked
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
     case 1:  t.xpad = (int16_t)U(0, 65535); break;
@@ -605,7 +623,7 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
     t.wv = read_hex(dir + pre + "w.hex");
     t.bv = read_hex(dir + pre + "b.hex");
     t.yv = read_hex(dir + pre + "y.hex");
-    if (cv8_yblk(t)) t.dyv = read_hex(dir + pre + "dy.hex");
+    if (cv8_yblk(t) || cv8_ycblk(t)) t.dyv = read_hex(dir + pre + "dy.hex");
     out.push_back(std::move(t));
   }
   return out;

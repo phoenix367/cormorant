@@ -767,7 +767,7 @@ module cv8_engine
   dreq_t pend_in;
   logic  pend_valid, pend_ready, pend_in_ready;
   logic [2:0] pend_n;
-  assign pend_in = '{par: eq.par, y_cbase: eq.y_cbase, run_len: eq.run_len};
+  assign pend_in = '{par: eq.par, y_cbase: eq.y_cbase, dy_cbase: eq.dy_cbase, run_len: eq.run_len};
   cv8_fifo #(.W($bits(dreq_t)), .D(4), .BRAM(1'b0)) u_pend (
     .clk, .rst,
     .in_valid (s_start && eq.chunk_last), .in_ready (pend_in_ready), .in_data (pend_in),

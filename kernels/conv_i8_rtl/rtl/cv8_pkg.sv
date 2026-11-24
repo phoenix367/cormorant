@@ -53,7 +53,9 @@ package cv8_pkg;
     logic [WA-1:0] x_w, w_w, b_w, y_w, d_w; // 16-byte word addresses (b: the parameter records, d: the δ plane)
     logic [1:0]  xfmt;                 // 0 int8 static, 1 int8 blocked, 2 int16
     logic        x16, y16;             // x / y are int16
-    logic        yblk;                 // y int8 in blocks of 32 pixels (step 2), its δ plane at dy_w
+    logic        yblk;                 // y int8 in blocks of 32 pixels (step 2a), its δ plane at dy_w
+    logic        ycblk;                // y int8 in blocks of 32 channels (step 2b), its δ plane at dy_w
+    logic [31:0] dy_img;               // the latter's δ bytes of one image: ceil(out_ch / 32) * out_hw
     logic [WA-1:0] dy_w;
     logic [15:0] xpad;                 // a tap outside the input (widened domain)
     logic [31:0] d_img;                // δ-plane bytes of one image: ceil(in_ch / 32) * in_hw
@@ -105,6 +107,7 @@ package cv8_pkg;
     logic [12:0] wrow0;                // accumulator word of (row 0, pair_base, mt_base)
     logic [31:0] w_off;                // weight word offset of the slab's first run
     logic [31:0] y_cbase;              // element offset of (ni, oh_start) in y (+ m * out_hw)
+    logic [31:0] dy_cbase;             // byte offset of (ni, oh_start) in a channel-blocked y's δ plane
     logic [12:0] run_len;              // pixels per channel in the chunk (coh * out_w)
   } sweep_t;
 
@@ -112,6 +115,7 @@ package cv8_pkg;
   typedef struct packed {
     logic        par;
     logic [31:0] y_cbase;              // element offset of (ni, oh_start) in y
+    logic [31:0] dy_cbase;             // byte offset of (ni, oh_start) in a channel-blocked y's δ plane
     logic [12:0] run_len;              // pixels per channel
   } dreq_t;
 

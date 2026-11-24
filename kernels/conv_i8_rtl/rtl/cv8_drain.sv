@@ -33,6 +33,16 @@
 // channel's y run with its δ run: one byte per block at dy + e / 32 (e: the
 // block's first element in y).  The contract: y int8, every shift >= 8, every
 // plane's start and the chunks' first pixels multiples of 32.
+//
+// Blocked along channels (j.ycblk, step 2b): the 32 channels of a pixel — two
+// m-tiles — share d.  The fill takes the m-tiles in pairs and runs, per
+// segment, the scans of both tiles (each element's largest fitting d at its
+// channel's shift, the minimum per pixel in pm[bank][p]), then their output
+// passes at s - pm[p]; after the pair's second output pass the emitter writes
+// the segment's δ bytes, one per pixel, at dy + (ni * nb + pair) * out_hw +
+// pixel (the δ plane [N][ceil(C/32)][H][W], ConvKernel8's x layout).  Two pm
+// banks alternate by segment; a scan waits until its bank's δ run is out.  The
+// contract: y int8 and dense (no y pattern), every shift >= 8.
 // ---------------------------------------------------------------------------
 module cv8_drain
   import cv8_pkg::*;
@@ -75,132 +85,177 @@ module cv8_drain
     logic [4:0]  mv;                       // valid channels
     logic [8:0]  len;                      // pixels
     logic [31:0] e0;                       // element offset of channel 0 of the tile, segment start
+    logic        dl;                       // a channel-blocked y: the segment's δ run follows
+    logic        pmb;                      // its pm bank
+    logic [31:0] dyo;                      // its byte offset in the dy plane
   } seg_t;
 
-  logic jy16, jyb;                         // the job's y is int16 / blocked along pixels
+  logic jy16, jyb, jyc;                    // the job's y is int16 / blocked along pixels / channels
   always_ff @(posedge clk) begin           // (stable while the drain runs)
     jy16 <= j.y16;
     jyb  <= j.yblk;
+    jyc  <= j.ycblk;
   end
 
   // ---- fill ---------------------------------------------------------------------------
+  // A segment's phases, for a group of m-tiles (one; two for a y blocked along
+  // channels): the scans of the group's tiles (a blocked y), then their
+  // output passes.  The group's segment s of pixels [256 s, ...) of every tile.
   logic        f_act, f_par;
   logic [12:0] f_runlen;
-  logic [6:0]  f_mt;                       // m-tile
+  logic [6:0]  f_gt;                       // the group's first m-tile
+  logic [1:0]  f_gn;                       // m-tiles in the group (1, 2)
+  logic        f_k;                        // the phase's tile within the group
+  logic [6:0]  f_mt;                       // = f_gt + f_k
   logic [12:0] f_seg0;                     // first pixel of the segment
   logic [8:0]  f_len, f_p;                 // segment length, pixels read
   logic [4:0]  f_mv;
-  logic [11:0] f_word;                     // accumulator word of pixel f_p
+  logic [11:0] f_word;                     // accumulator word of pixel f_p of tile f_mt
+  logic [11:0] f_wseg;                     // accumulator word of (the segment's first pixel, tile 0)
   logic        f_two;                      // two fill cycles per pixel (mv > 8)
   logic        f_half;                     // read pacing: second cycle of a two-cycle pixel
   logic        f_buf;                      // transposer buffer being filled
   logic [1:0]  full;                       // transposer buffers holding a segment (or being scattered)
-  logic [31:0] f_mbase;                    // element offset of the tile's channel 0
-  logic [31:0] f_gbase;                    // element offset of the group's channel 0 (the y pattern)
-  logic [6:0]  f_tig;                      // m-tile within the group
-  logic        f_pass;                     // 0: the scan pass of a blocked segment, 1: the output pass
-  logic [11:0] f_wseg;                     // accumulator word of the segment's first pixel
-  logic [3:0]  f_wait;                     // between the passes: the scan's last groups land
+  logic [31:0] f_mbase;                    // element offset of the group's first tile's channel 0
+  logic [31:0] f_gbase;                    // element offset of the y pattern group's channel 0
+  logic [6:0]  f_tig;                      // m-tile within the y pattern group
+  logic        f_pass;                     // 0: a scan (a blocked y), 1: an output pass
+  logic [3:0]  f_wait;                     // between the scans and the output passes
+  logic        f_pmb;                      // the segment's pm bank (a channel-blocked y)
+  logic [1:0]  pm_busy;                    // a pm bank whose δ run is not yet out
+  logic [31:0] f_dyb;                      // dy byte offset of (ni, oh_start, the group's block)
   logic        sq_in_ready;
 
-  logic f_issue, f_seg_last_rd, f_out_last_rd, f_chunk_last_rd;
+  logic f_issue, f_seg_last_rd, f_out_last_rd, f_last_ph, f_chunk_last_rd;
 
   assign dr_ready = !f_act;
+  assign f_mt     = f_gt + {6'b0, f_k};
   assign sh_tile  = f_mt;
 
   function automatic logic [4:0] mvalid(input logic [CHB-1:0] rem);
     return (rem >= CHB'(TM)) ? 5'(TM) : rem[4:0];
   endfunction
+  // the channels of tile t on (out_ch <= MAXOC inside the contract; past the
+  // last tile the value is not used)
+  function automatic logic [CHB-1:0] trem(input logic [6:0] t);
+    return CHB'(j.out_ch) - CHB'({t, 4'b0});
+  endfunction
 
-  // the channels from the next m-tile on (out_ch <= MAXOC inside the contract;
-  // past the last tile the value is not used)
-  logic [CHB-1:0] f_nrem;
-  assign f_nrem = CHB'(j.out_ch) - CHB'({f_mt + 7'd1, 4'b0});
-
-  // one accumulator read per pixel, every cycle (mv <= 8) or every other
-  assign f_issue = f_act && (f_p != f_len) && !full[f_buf] && !f_half && (f_wait == '0);
+  // one accumulator read per pixel, every cycle (mv <= 8) or every other; a
+  // channel-blocked y's scan only into a free pm bank
+  assign f_issue = f_act && (f_p != f_len) && !full[f_buf] && !f_half && (f_wait == '0) &&
+                   !(jyc && !f_pass && pm_busy[f_pmb]);
   assign d_ren   = f_issue;
   assign d_par   = f_par;
   assign d_addr  = f_word;
 
-  assign f_seg_last_rd   = f_issue && (f_p + 9'd1 == f_len);      // either pass
-  assign f_out_last_rd   = f_seg_last_rd && f_pass;               // the output pass
-  assign f_chunk_last_rd = f_out_last_rd && (f_mt + 7'd1 == j.m_tiles) &&
+  assign f_seg_last_rd   = f_issue && (f_p + 9'd1 == f_len);      // any phase
+  assign f_out_last_rd   = f_seg_last_rd && f_pass;               // an output pass
+  assign f_last_ph       = f_pass && ({1'b0, f_k} + 2'd1 == f_gn); // the segment's last phase
+  assign f_chunk_last_rd = f_seg_last_rd && f_last_ph && ({1'b0, f_gt} + {6'b0, f_gn} >= {1'b0, j.m_tiles}) &&
                            (f_seg0 + 13'(DSEG) >= f_runlen);
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      f_act <= 1'b0;
-      f_buf <= 1'b0;
-      f_mt  <= '0;
-    end else if (!f_act) begin
-      if (dr_valid) begin
-        f_act    <= 1'b1;
-        f_par    <= dr.par;
-        f_runlen <= dr.run_len;
-        f_mt     <= '0;
-        f_seg0   <= '0;
-        f_len    <= (dr.run_len >= 13'(DSEG)) ? 9'(DSEG) : dr.run_len[8:0];
-        f_p      <= '0;
-        f_mv     <= mvalid(CHB'(j.out_ch));
-        f_two    <= (CHB'(j.out_ch) > CHB'(8));
-        f_half   <= 1'b0;
-        f_word   <= '0;
-        f_mbase  <= dr.y_cbase;
-        f_gbase  <= dr.y_cbase;
-        f_tig    <= '0;
-        f_pass   <= !j.yblk;
-        f_wseg   <= '0;
-        f_wait   <= '0;
-      end
+      f_act   <= 1'b0;
+      f_buf   <= 1'b0;
+      f_gt    <= '0;
+      f_k     <= 1'b0;
+      f_pmb   <= 1'b0;
+      pm_busy <= '0;
     end else begin
-      if (f_wait != '0) f_wait <= f_wait - 4'd1;
-      if (f_issue) begin
-        f_p    <= f_p + 9'd1;
-        f_word <= f_word + {5'b0, j.m_tiles};
-        f_half <= f_two;
-      end else if (f_half) begin
-        f_half <= 1'b0;
-      end
-      // the scan pass's last read: the output pass of the same segment, once the
-      // scan's last groups have reached the block shifts
-      if (f_seg_last_rd && !f_pass) begin
-        f_pass <= 1'b1;
-        f_p    <= '0;
-        f_word <= f_wseg;
-        f_wait <= 4'd12;
-      end
-      // the segment's last read has gone out: next segment / tile / done
-      if (f_out_last_rd) begin
-        f_buf  <= !f_buf;
-        f_p    <= '0;
-        f_pass <= !jyb;
-        f_wseg <= f_word + {5'b0, j.m_tiles};
-        if (f_seg0 + 13'(DSEG) < f_runlen) begin
-          f_seg0 <= f_seg0 + 13'(DSEG);
-          f_len  <= (f_runlen - f_seg0 - 13'(DSEG) >= 13'(DSEG)) ? 9'(DSEG)
-                                                               : 9'(f_runlen - f_seg0 - 13'(DSEG));
-          // f_word has advanced one pixel (m_tiles words) per read: it is at the
-          // next segment's first pixel already
-        end else begin
-          f_seg0  <= '0;
-          f_len   <= (f_runlen >= 13'(DSEG)) ? 9'(DSEG) : f_runlen[8:0];
-          f_mt    <= f_mt + 7'd1;
-          f_word  <= {5'b0, f_mt + 7'd1};
-          f_wseg  <= {5'b0, f_mt + 7'd1};
-          // the next tile: 16 channels on (y_cs16; 16 * out_hw when dense), or
-          // the next group's first channel (y_gs on from this group's)
-          if (j.y_tpg != '0 && f_tig + 7'd1 == j.y_tpg) begin
-            f_tig   <= '0;
-            f_gbase <= f_gbase + j.y_gs;
-            f_mbase <= f_gbase + j.y_gs;
+      if (e_dc_done) pm_busy[es.pmb] <= 1'b0;
+      if (f_out_last_rd && f_last_ph && jyc) pm_busy[f_pmb] <= 1'b1;
+      if (!f_act) begin
+        if (dr_valid) begin
+          f_act    <= 1'b1;
+          f_par    <= dr.par;
+          f_runlen <= dr.run_len;
+          f_gt     <= '0;
+          f_gn     <= (j.ycblk && j.m_tiles > 7'd1) ? 2'd2 : 2'd1;
+          f_k      <= 1'b0;
+          f_seg0   <= '0;
+          f_len    <= (dr.run_len >= 13'(DSEG)) ? 9'(DSEG) : dr.run_len[8:0];
+          f_p      <= '0;
+          f_mv     <= mvalid(trem(7'd0));
+          f_two    <= (trem(7'd0) > CHB'(8));
+          f_half   <= 1'b0;
+          f_word   <= '0;
+          f_wseg   <= '0;
+          f_mbase  <= dr.y_cbase;
+          f_gbase  <= dr.y_cbase;
+          f_tig    <= '0;
+          f_pass   <= !(j.yblk || j.ycblk);
+          f_wait   <= '0;
+          f_dyb    <= dr.dy_cbase;
+        end
+      end else begin
+        if (f_wait != '0) f_wait <= f_wait - 4'd1;
+        if (f_issue) begin
+          f_p    <= f_p + 9'd1;
+          f_word <= f_word + {5'b0, j.m_tiles};
+          f_half <= f_two;
+        end else if (f_half) begin
+          f_half <= 1'b0;
+        end
+        if (f_seg_last_rd) begin
+          f_p <= '0;
+          if (f_pass) f_buf <= !f_buf;     // an output pass filled its transposer buffer
+          if ({1'b0, f_k} + 2'd1 != f_gn) begin
+            // the group's next tile, same pass
+            f_k    <= 1'b1;
+            f_word <= f_wseg + {5'b0, f_gt} + 12'd1;
+            f_mv   <= mvalid(trem(f_gt + 7'd1));
+            f_two  <= (trem(f_gt + 7'd1) > CHB'(8));
+          end else if (!f_pass) begin
+            // the scans are done: the output passes, once their last groups landed
+            f_pass <= 1'b1;
+            f_k    <= 1'b0;
+            f_word <= f_wseg + {5'b0, f_gt};
+            f_mv   <= mvalid(trem(f_gt));
+            f_two  <= (trem(f_gt) > CHB'(8));
+            f_wait <= 4'd12;
           end else begin
-            f_tig   <= f_tig + 7'd1;
-            f_mbase <= f_mbase + j.y_cs16;
+            // the segment is done: the next one, or the next group of tiles
+            f_k    <= 1'b0;
+            f_pass <= !(jyb || jyc);
+            f_pmb  <= f_pmb ^ jyc;
+            if (f_seg0 + 13'(DSEG) < f_runlen) begin
+              f_seg0 <= f_seg0 + 13'(DSEG);
+              f_len  <= (f_runlen - f_seg0 - 13'(DSEG) >= 13'(DSEG)) ? 9'(DSEG)
+                                                                   : 9'(f_runlen - f_seg0 - 13'(DSEG));
+              f_wseg <= f_wseg + {j.m_tiles[3:0], 8'b0};
+              f_word <= f_wseg + {j.m_tiles[3:0], 8'b0} + {5'b0, f_gt};
+              f_mv   <= mvalid(trem(f_gt));
+              f_two  <= (trem(f_gt) > CHB'(8));
+            end else begin
+              logic [6:0] ng;
+              ng      = f_gt + {5'b0, f_gn};
+              f_seg0  <= '0;
+              f_len   <= (f_runlen >= 13'(DSEG)) ? 9'(DSEG) : f_runlen[8:0];
+              f_gt    <= ng;
+              f_gn    <= (jyc && j.m_tiles - ng > 7'd1) ? 2'd2 : 2'd1;
+              f_wseg  <= '0;
+              f_word  <= {5'b0, ng};
+              f_mv    <= mvalid(trem(ng));
+              f_two   <= (trem(ng) > CHB'(8));
+              f_dyb   <= f_dyb + j.out_hw;
+              // the next tile: 16 channels on (y_cs16; 16 * out_hw when dense), or
+              // the next group's first channel (y_gs on from this group's); a
+              // channel-blocked y (dense) moves two tiles
+              if (jyc) begin
+                f_mbase <= f_mbase + {j.y_cs16[30:0], 1'b0};
+              end else if (j.y_tpg != '0 && f_tig + 7'd1 == j.y_tpg) begin
+                f_tig   <= '0;
+                f_gbase <= f_gbase + j.y_gs;
+                f_mbase <= f_gbase + j.y_gs;
+              end else begin
+                f_tig   <= f_tig + 7'd1;
+                f_mbase <= f_mbase + j.y_cs16;
+              end
+              if (ng >= j.m_tiles) f_act <= 1'b0;
+            end
           end
-          f_mv    <= mvalid(f_nrem);
-          f_two   <= (f_nrem > CHB'(8));
-          if (f_mt + 7'd1 == j.m_tiles) f_act <= 1'b0;
         end
       end
     end
@@ -224,6 +279,10 @@ module cv8_drain
   typedef struct packed {
     logic        v;
     logic        pass;
+    logic        k;
+    logic        pmb;
+    logic        dl;                       // the segment's δ run follows this pass (channel-blocked)
+    logic [31:0] dyo;
     logic        two;
     logic        buf_i;
     logic [8:0]  p;
@@ -233,8 +292,10 @@ module cv8_drain
     logic [31:0] e0;
   } fr_t;
   fr_t fr0, fr_d [1:4];
-  assign fr0 = '{v: f_issue, pass: f_pass, two: f_two, buf_i: f_buf, p: f_p, seg_last: f_seg_last_rd,
-                 mv: f_mv, len: f_len, e0: f_mbase + {19'b0, f_seg0}};
+  assign fr0 = '{v: f_issue, pass: f_pass, k: f_k, pmb: f_pmb, dl: jyc && f_last_ph,
+                 dyo: f_dyb + {19'b0, f_seg0}, two: f_two, buf_i: f_buf, p: f_p,
+                 seg_last: f_seg_last_rd, mv: f_mv, len: f_len,
+                 e0: f_mbase + (f_k ? j.y_cs16 : 32'd0) + {19'b0, f_seg0}};
   (* shreg_extract = "no" *) logic [TM*6-1:0] sh_d [2:4];
   logic [1:0][TM-1:0][7:0][2:0] bkd;       // a blocked y's block shifts (below)
   always_ff @(posedge clk) begin
@@ -255,8 +316,9 @@ module cv8_drain
   // a blocked y's block shifts of the request: looked up at stage 3, so the
   // requantizer takes them from a register (bd4: channels 0-7 and 8-15)
   logic [TM-1:0][2:0] bd4, bd_hold;
+  logic [2:0]         pmd3;                // a channel-blocked y: the pixel's d (pm, below)
   always_ff @(posedge clk) begin
-    for (int m = 0; m < TM; m++) bd4[m] <= bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
+    for (int m = 0; m < TM; m++) bd4[m] <= jyc ? pmd3 : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
     if (fr_d[4].v) bd_hold <= bd4;
   end
   always_ff @(posedge clk) begin
@@ -274,6 +336,10 @@ module cv8_drain
   typedef struct packed {
     logic        v;
     logic        pass;
+    logic        k;
+    logic        pmb;
+    logic        dl;
+    logic [31:0] dyo;
     logic        h;
     logic        buf_i;
     logic [8:0]  p;
@@ -288,7 +354,8 @@ module cv8_drain
   logic [7:0][2:0]     bd5;                // output pass of a blocked y: the block's d, per lane
   always_comb begin
     if (hi_pend) begin
-      g5 = '{v: 1'b1, pass: fr_hold.pass, h: 1'b1, buf_i: fr_hold.buf_i, p: fr_hold.p, last: fr_hold.seg_last,
+      g5 = '{v: 1'b1, pass: fr_hold.pass, k: fr_hold.k, pmb: fr_hold.pmb, dl: fr_hold.dl, dyo: fr_hold.dyo,
+             h: 1'b1, buf_i: fr_hold.buf_i, p: fr_hold.p, last: fr_hold.seg_last,
              mv: fr_hold.mv, len: fr_hold.len, e0: fr_hold.e0};
       for (int c = 0; c < 8; c++) begin
         ga5[c] = d_hold[(8 + c) * ACW +: ACW];
@@ -296,7 +363,8 @@ module cv8_drain
         bd5[c] = bd_hold[8 + c];
       end
     end else begin
-      g5 = '{v: fr_d[4].v, pass: fr_d[4].pass, h: 1'b0, buf_i: fr_d[4].buf_i, p: fr_d[4].p,
+      g5 = '{v: fr_d[4].v, pass: fr_d[4].pass, k: fr_d[4].k, pmb: fr_d[4].pmb, dl: fr_d[4].dl,
+             dyo: fr_d[4].dyo, h: 1'b0, buf_i: fr_d[4].buf_i, p: fr_d[4].p,
              last: fr_d[4].seg_last && !fr_d[4].two, mv: fr_d[4].mv, len: fr_d[4].len,
              e0: fr_d[4].e0};
       for (int c = 0; c < 8; c++) begin
@@ -324,27 +392,28 @@ module cv8_drain
   logic [7:0][5:0]     s6, s7;
   logic [7:0][15:0]    o9;                 // int16, or int8 in the low byte
   logic [7:0][3:0]     dd9;                // scan pass: 1 + the element's largest fitting d, 0 = none
+  logic [7:0][6:0]     fm9;                // scan pass: bit d - 1 = the element fits at d (1 .. 7)
   always_ff @(posedge clk) begin
     if (rst) begin
       gp.v <= 1'b0; g6.v <= 1'b0; g7.v <= 1'b0; g8.v <= 1'b0; g9.v <= 1'b0;
     end else begin
       gp.v <= g5.v; g6.v <= gp.v; g7.v <= g6.v; g8.v <= g7.v; g9.v <= g8.v;
     end
-    {gp.pass, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0} <=
-      {g5.pass, g5.h, g5.buf_i, g5.p, g5.last, g5.mv, g5.len, g5.e0};
-    {g6.pass, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0} <=
-      {gp.pass, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0};
-    {g7.pass, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0} <=
-      {g6.pass, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0};
-    {g8.pass, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0} <=
-      {g7.pass, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0};
-    {g9.pass, g9.h, g9.buf_i, g9.p, g9.last, g9.mv, g9.len, g9.e0} <=
-      {g8.pass, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0};
+    {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0} <=
+      {g5.pass, g5.k, g5.pmb, g5.dl, g5.dyo, g5.h, g5.buf_i, g5.p, g5.last, g5.mv, g5.len, g5.e0};
+    {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0} <=
+      {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0};
+    {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0} <=
+      {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0};
+    {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0} <=
+      {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0};
+    {g9.pass, g9.k, g9.pmb, g9.dl, g9.dyo, g9.h, g9.buf_i, g9.p, g9.last, g9.mv, g9.len, g9.e0} <=
+      {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0};
     for (int c = 0; c < 8; c++) begin
       logic [5:0] sc;
       // RP — the scan: the floor shift s - 8; blocked output: s - d; else s
       sc      = !g5.pass ? ((gs5[c] < 6'd8) ? 6'd0 : gs5[c] - 6'd8)
-              : jyb ? gs5[c] - {3'b0, bd5[c]} : gs5[c];
+              : (jyb || jyc) ? gs5[c] - {3'b0, bd5[c]} : gs5[c];
       sp[c]   <= (sc > 6'd40) ? 6'd40 : sc;
       ap[c]   <= QW'(signed'(ga5[c]));
       // R0
@@ -365,6 +434,8 @@ module cv8_drain
         dd9[c] <= 4'd0;
         for (int d = 0; d < 8; d++)
           if (q >= -(QW'(257) <<< (7 - d)) && q <= (QW'(255) <<< (7 - d)) - QW'(1)) dd9[c] <= 4'(d + 1);
+        for (int d = 1; d < 8; d++)
+          fm9[c][d - 1] <= (q >= -(QW'(257) <<< (7 - d)) && q <= (QW'(255) <<< (7 - d)) - QW'(1));
       end
     end
   end
@@ -378,7 +449,7 @@ module cv8_drain
   always_ff @(posedge clk) begin
     if (rst) begin
       for (int m = 0; m < TM; m++) rmin[m] <= 4'd15;
-    end else if (g9.v && !g9.pass) begin
+    end else if (g9.v && !g9.pass && jyb) begin
       for (int c = 0; c < 8; c++) begin
         logic [3:0] mn, cur;
         cur = rmin[8 * g9.h + c];
@@ -393,6 +464,45 @@ module cv8_drain
     end
   end
 
+  // ---- pixel shifts (a channel-blocked y): pm[bank][p] ------------------------------
+  // The fits of a pixel's channels as a mask, bit d - 1 = every channel so far fits
+  // at d (a fit at d implies one at every smaller d: the masks are thermometers,
+  // their AND the block's, its top bit the block's d).  Sixteen lane RAMs (pixel
+  // p mod 16) of {bank, p / 16}: a scan group's mask (the AND over its valid
+  // lanes, at stage 9) is ANDed into the pixel's entry at stage 10 by the lane's
+  // own read-modify-write (the pixel's first group — tile 0, channels 0-7 —
+  // starts it); the output passes read it at stage 3, the emitter a whole word
+  // (16 pixels) per δ word.
+  function automatic logic [2:0] top_d(input logic [6:0] m);
+    for (int d = 7; d >= 1; d--) if (m[d - 1]) return 3'(d);
+    return 3'd0;
+  endfunction
+  logic [15:0][6:0] pm_rd3, pm_rde;
+  logic [4:0]       pm_ae;                 // the emitter's address {bank, word}
+  logic             pw_v, pw_first;        // stage 10: the write of a scan group
+  logic [3:0]       pw_l;
+  logic [4:0]       pw_a;
+  logic [6:0]       pw_m;
+  always_ff @(posedge clk) begin
+    logic [6:0] m;
+    m = 7'h7F;
+    for (int c = 0; c < 8; c++)
+      if (5'({g9.h, 3'(c)}) < g9.mv) m = m & fm9[c];
+    pw_v     <= g9.v && !g9.pass && jyc && !rst;
+    pw_first <= !g9.k && !g9.h;
+    pw_l     <= g9.p[3:0];
+    pw_a     <= {g9.pmb, g9.p[7:4]};
+    pw_m     <= m;
+  end
+  for (genvar q = 0; q < 16; q++) begin : g_pm
+    (* ram_style = "distributed" *) logic [6:0] mem [32];
+    always_ff @(posedge clk)
+      if (pw_v && pw_l == 4'(q)) mem[pw_a] <= (pw_first ? 7'h7F : mem[pw_a]) & pw_m;
+    assign pm_rd3[q] = mem[{fr_d[3].pmb, fr_d[3].p[7:4]}];
+    assign pm_rde[q] = mem[pm_ae];
+  end
+  assign pmd3 = top_d(pm_rd3[fr_d[3].p[3:0]]);
+
   // ---- scatter (stage 9 -> the banks' write registers) -----------------------------
   logic seg_done;                          // a segment's last scatter
   assign seg_done = g9.v && g9.pass && g9.last;
@@ -401,7 +511,8 @@ module cv8_drain
   seg_t sq_in, sq;
   logic sq_valid, sq_pop;
   logic [2:0] sq_n;
-  assign sq_in = '{buf_i: g9.buf_i, mv: g9.mv, len: g9.len, e0: g9.e0};
+  assign sq_in = '{buf_i: g9.buf_i, mv: g9.mv, len: g9.len, e0: g9.e0, dl: g9.dl, pmb: g9.pmb,
+                   dyo: g9.dyo};
   cv8_fifo #(.W($bits(seg_t)), .D(4), .BRAM(1'b0)) u_sq (
     .clk, .rst, .in_valid (seg_done), .in_ready (sq_in_ready), .in_data (sq_in),
     .out_valid (sq_valid), .out_ready (sq_pop), .out_data (sq), .count (sq_n)
@@ -456,6 +567,7 @@ module cv8_drain
   logic [31:0] e_e;                        // element offset of (channel e_m1, segment)
   logic [31:0] e_b;                        // its byte offset
   logic        e_go, e_runpush, e_dl;     // e_dl: this step is the channel's δ word
+  logic        e_dc, e_dc_done;            // a channel-blocked y: the segment's δ run (after its channels)
   logic        rd_v1, rd_v2, rd_v3, rd_dl1, rd_dl2, rd_dl3;
   logic [BW-1:0] dlw1, dlw2, dlw3;         // the δ word, rotated, beside the RAM read
   logic [3:0]  rd_rot1, rd_rot2, rd_rot3;
@@ -470,6 +582,8 @@ module cv8_drain
   assign e_go     = e_act && (32'(yq_n) + 32'(rd_v1) + 32'(rd_v2) + 32'(rd_v3) < 30) &&
                     ((e_j != 0 && !e_dl) || rq_in_ready);
   assign e_runpush = e_go && (e_j == 6'd0 || e_dl);
+  assign e_dc_done = e_go && e_dc && (e_j + 6'd1 == e_nw);
+  assign pm_ae     = {es.pmb, e_j[3:0]};
   // int16 channels 0-7 / 8-15 use words 0..31 of their row; int8 channels the
   // even half-rows {m1[3], m1[2:0], 0}: (m1 >> 3, m1 mod 8, word bit 4 = 0)
   assign t_raddr  = jy16 ? {es.buf_i, e_m1[3], e_m1[2:0], e_j[4:0]}
@@ -479,6 +593,7 @@ module cv8_drain
   always_ff @(posedge clk) begin
     if (rst) begin
       e_act <= 1'b0;
+      e_dc  <= 1'b0;
       full  <= '0;
       rd_v1 <= 1'b0;
       rd_v2 <= 1'b0;
@@ -491,13 +606,24 @@ module cv8_drain
         e_j   <= '0;
         e_nw  <= jy16 ? 6'((sq.len + 9'd7) >> 3) : 6'((sq.len + 9'd15) >> 4);
         e_e   <= sq.e0;
+        e_dc  <= 1'b0;
       end else if (e_go) begin
-        if (e_j + 6'd1 == e_nw && !jyb || e_dl) begin
+        if (e_dc) begin
+          // the δ run's words: 16 pixels each
+          if (e_j + 6'd1 == e_nw) begin
+            e_act <= 1'b0;
+            e_dc  <= 1'b0;
+            e_j   <= '0;
+          end else begin
+            e_j <= e_j + 6'd1;
+          end
+        end else if (e_j + 6'd1 == e_nw && !jyb || e_dl) begin
           e_j <= '0;
           e_e <= e_e + j.y_cs;                // the next channel (out_hw when dense)
           if (e_m1 + 5'd1 == es.mv) begin
-            e_act <= 1'b0;
             full[es.buf_i] <= 1'b0;
+            if (es.dl) e_dc  <= 1'b1;         // the segment's δ run follows
+            else       e_act <= 1'b0;
           end else begin
             e_m1 <= e_m1 + 5'd1;
           end
@@ -512,14 +638,17 @@ module cv8_drain
       rd_v2 <= rd_v1;
       rd_v3 <= rd_v2;
     end
-    rd_dl1 <= e_dl;
+    rd_dl1 <= e_dl || e_dc;
     rd_dl2 <= rd_dl1;
     rd_dl3 <= rd_dl2;
-    // the δ word: block q's byte in lane (q + e / 32) mod 16 (its run's alignment)
+    // the δ word: block q's byte in lane (q + e / 32) mod 16 (its run's alignment);
+    // a channel-blocked y's: pixel 16 j + q's in lane (q + dyo) mod 16
     for (int l = 0; l < NB; l++) begin
-      logic [3:0] q;
-      q = 4'(l) - e_e[8:5];
-      dlw1[l * 8 +: 8] <= (q < 4'd8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
+      logic [3:0] q, qp;
+      q  = 4'(l) - e_e[8:5];
+      qp = 4'(l) - es.dyo[3:0];
+      if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, top_d(pm_rde[qp])};
+      else      dlw1[l * 8 +: 8] <= (q < 4'd8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
     end
     dlw2 <= dlw1;
     dlw3 <= dlw2;
@@ -545,10 +674,11 @@ module cv8_drain
   // e / 32 of the dy plane
   logic [9:0]  e_lenb;
   logic [31:0] e_rb;
-  assign e_lenb = e_dl ? 10'((es.len + 9'd31) >> 5) : jy16 ? {es.len, 1'b0} : {1'b0, es.len};
-  assign e_rb   = e_dl ? {5'b0, e_e[31:5]} : e_b;
+  assign e_lenb = e_dc ? {1'b0, es.len} : e_dl ? 10'((es.len + 9'd31) >> 5)
+                : jy16 ? {es.len, 1'b0} : {1'b0, es.len};
+  assign e_rb   = e_dc ? es.dyo : e_dl ? {5'b0, e_e[31:5]} : e_b;
   cv8_fifo #(.W(43), .D(4), .BRAM(1'b0)) u_rq (
-    .clk, .rst, .in_valid (e_runpush), .in_ready (rq_in_ready), .in_data ({e_dl, e_rb, e_lenb}),
+    .clk, .rst, .in_valid (e_runpush), .in_ready (rq_in_ready), .in_data ({e_dl || e_dc, e_rb, e_lenb}),
     .out_valid (run_valid), .out_ready (run_ready), .out_data ({run_dl, run_e, run_len}), .count (rq_n)
   );
 

@@ -225,7 +225,7 @@ oracle `tb/verilator/m8_ref.h`, which is checked against the fixtures in the sam
 the C driver's register table; `make lint_matmul_i8_rtl` is its lint.
 
 ConvKernel8 (`kernels/conv_i8_rtl/`, [CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md))
-the same way: `TestConvI8Rtl` runs the 23 checked-in fixtures from `int8_spec` plus 200
+the same way: `TestConvI8Rtl` runs the 28 checked-in fixtures from `int8_spec` plus 200
 random jobs against the oracle `tb/verilator/cv8_ref.h`; `ConvI8RtlFixtures` regenerates
 the fixtures and compares; `ConvI8RtlDsp` runs `cv8_mac_chain` against Vivado's DSP48E2
 model; `ConvI8RtlDriver` checks the driver's register table; `make lint_conv_i8_rtl` is

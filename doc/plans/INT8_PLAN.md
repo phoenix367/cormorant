@@ -1082,7 +1082,7 @@ checked against the fixtures.
 | netlist equivalence (`tools/neteq`) | – (needs a job set of its own) |
 | **ConvKernel8**, step 1 of §10.3 | done: `kernels/conv_i8_rtl`, [CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md): 19 fixtures (the oracle = int8_spec on all) + 4 000 random jobs bit-exact, DSP48E2 check 0 mismatches; ideal-memory cycles at the int16 grid's (depthwise 64 ch 56² 78.0 k → 65.8 k); OOC at 300 MHz WNS +0.031 ns, 18.8 k LUT (int16 13.7 k), 36.4 k FF, 46 BRAM tiles (60), 50 URAM (48), 518 DSP |
 | ConvKernel8, step 2a: y blocked along pixels (P·V) | done: fmt b3, the dy plane at y's layout / 32; a scan pass per segment for the block shifts, then the output pass; 4 `requant_blocked` fixtures, 4 400 random jobs bit-exact; OOC 300 MHz WNS +0.050 ns, 22.1 k LUT (+3.3 k), 37.9 k FF |
-| ConvKernel8, step 2b: y blocked along channels | – |
+| ConvKernel8, step 2b: y blocked along channels (CNN i8b) | done: fmt b4, the dy plane `[N][C/32][H][W]` (a blocked x's layout); m-tiles in pairs, the scans' fit masks ANDed per pixel, the δ run after the pair; 5 fixtures, 6 900 random jobs bit-exact; OOC 300 MHz WNS +0.037 ns, 23.8 k LUT (+1.7 k), 38.4 k FF |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1153,7 +1153,7 @@ per output channel: `int8_spec.matmul` / `requant` over the im2col.
      - the C++ oracle on int8_spec's arithmetic;
      - fixtures from the Python spec (im2col + `matmul` / `requant`);
      - the Verilator gate, perf, OOC synthesis at 300 MHz.
-2. Blocked outputs: along pixels (2a, done), then along channels (2b).
+2. Blocked outputs: along pixels (2a, done), then along channels (2b, done).
 
 **Step 1, the design in detail** (`kernels/conv_i8_rtl`, done 2026-11-24, §10.2):
 - **Registers.**  The int16 map stays, plus:
@@ -1186,6 +1186,30 @@ per output channel: `int8_spec.matmul` / `requant` over the im2col.
     conflict-free.
   - The emitter rotates bytes onto the run's byte alignment.
   - The y writer works in byte lanes.
+
+**Step 2b, the design** (y blocked along channels: a CNN conv that only convs read):
+- **Registers:** fmt b4 (b3 and b4 exclusive; int8 dense y, no y pattern); the δ plane
+  at dy, `[N][ceil(C/32)][H][W]`, as ConvKernel8's x reads it.
+- **The fill's order.**  A block is 32 channels of a pixel, two m-tiles, so for each
+  pair of m-tiles (2b, 2b + 1) and each segment the fill runs:
+  1. a scan of tile 2b;
+  2. a scan of tile 2b + 1, absent for a lone last tile;
+  3. the output pass of tile 2b;
+  4. the output pass of tile 2b + 1.
+- **The scans.**  Each element's largest fitting d, at its own channel's shift.  The
+  minimum over the valid lanes goes into a per-pixel LUTRAM `pm[bank][p]` (read-modify-
+  write at the requantizer's last stage; a two-cycle pixel's second half reads the
+  first's write).  The output passes round at `s_c − pm[p]`.
+- **The δ run.**  After the pair's second output pass the emitter writes the segment's
+  per-pixel bytes, len of them, at `dy + (ni · nb + b) · out_hw + pixel`.
+- **Two pm banks** alternate by segment.  A scan waits until the emitter has written its
+  bank's previous δ run.
+
+**Step 2, the cost.**  A blocked y reads each segment twice, so it adds up to a second
+drain: +2.5 % (3×3, 256 ch, 7²) to +59 % (1×1, 32 ch, 56², drain-bound) along channels,
++6 to +80 % for the P·V along pixels (CONV_I8_RTL_KERNEL §Performance).  The scheduler
+prices it per layer; a follow-up can scan 16 channels a cycle (a floor shift and the
+comparisons, no rounding), which halves it for the two-cycle pixels.
 
 Then the rest of phase 2:
 - VectorOP / PoolingKernel at 16 int8 lanes with exponent pre-shifts;

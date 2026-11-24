@@ -15,6 +15,8 @@
 //   blocked y (fmt b3): per 32 pixels of a channel the largest d in [0, 7] at which
 //   every rne(acc / 2^(s - d)) fits int8 (none: 0, saturated) — int8_spec.requant_blocked;
 //   its byte at dy + e / 32 (e: the block's first element in y)
+//   blocked y (fmt b4): the same per 32 channels of a pixel (each at its own s); its byte
+//   at dy + (ni * ceil(oc / 32) + c / 32) * oh * ow + pixel
 //
 // Layouts: x NCHW (int8 or int16); the δ plane [N][ceil(C/32)][H][W] bytes;
 // weights int8 [out_ch][ic_tiles][kh][kw][16] (depthwise [out_ch][roundup(kh·kw, 16)]);
@@ -31,7 +33,8 @@ struct Cv8Job {
   uint32_t n = 1, ic = 1, h = 1, w = 1, oc = 1, oh = 1, ow = 1, kh = 1, kw = 1;
   uint32_t sh = 1, sw = 1, dh = 1, dw = 1, pt = 0, pl = 0, dwm = 0;
   uint32_t ycs = 0, ycn = 0, ygs = 0;      // the y channel pattern; 0 0 0 = dense NCHW
-  uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16, b3 y blocked
+  uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16,
+                                            // b3 / b4 y blocked along pixels / channels
   int32_t  xpad = 0;                        // 16-bit, the widened padding value
   uint64_t x = 0, wt = 0, b = 0, y = 0, d = 0, dy = 0;   // byte addresses
 };
@@ -41,6 +44,7 @@ inline uint32_t cv8_xb(const Cv8Job& t) { return cv8_xfmt(t) == 2 ? 2 : 1; }
 inline uint32_t cv8_yb(const Cv8Job& t) { return (t.fmt & 4) ? 2 : 1; }
 inline bool cv8_yblk(const Cv8Job& t) { return (t.fmt & 8) && !(t.fmt & 4); }
 inline uint64_t cv8_nyb(const Cv8Job& t) { return ((uint64_t)t.oh * t.ow + 31) / 32; }   // blocks per plane
+inline bool cv8_ycblk(const Cv8Job& t) { return (t.fmt & 16) && !(t.fmt & 8) && !(t.fmt & 4); }
 inline uint32_t cv8_ic_tiles(uint32_t ic) { return (ic + 15) / 16; }
 inline uint32_t cv8_nb(uint32_t ic) { return (ic + 31) / 32; }
 inline uint64_t cv8_per_m(const Cv8Job& t) { return (uint64_t)t.kh * t.kw * cv8_ic_tiles(t.ic) * 16; }
@@ -73,7 +77,7 @@ inline int64_t cv8_rne_shr(int64_t v, int s) {
 }
 
 // y[ni][m][oh][ow] as int32 values (the DDR image through `rd8`); a blocked y also
-// its blocks' d, dout[ni][m][block].
+// its blocks' d: dout[ni][m][block] (along pixels), dout[ni][block][pixel] (along channels).
 template <class Mem>
 void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                    std::vector<uint8_t>* dout = nullptr) {
@@ -81,9 +85,11 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
   const bool y16 = (t.fmt & 4) != 0;
   const uint64_t hw = (uint64_t)t.h * t.w, ohw = (uint64_t)t.oh * t.ow;
   out.assign((size_t)t.n * t.oc * ohw, 0);
-  const bool yblk = cv8_yblk(t);
-  if (dout) dout->assign((size_t)t.n * t.oc * cv8_nyb(t), 0);
-  std::vector<int64_t> accs(ohw);
+  const bool yblk = cv8_yblk(t), ycblk = cv8_ycblk(t);
+  const uint32_t nbc = cv8_nb(t.oc);
+  if (dout) dout->assign(ycblk ? (size_t)t.n * nbc * ohw : (size_t)t.n * t.oc * cv8_nyb(t), 0);
+  std::vector<int64_t> accs((size_t)t.oc * ohw);   // one image's accumulators, [m][pixel]
+  std::vector<int> sh(t.oc);
   // the widened input, [ni][c][ih][iw]
   std::vector<int32_t> xs((size_t)t.n * t.ic * hw);
   for (uint32_t ni = 0; ni < t.n; ni++)
@@ -101,13 +107,24 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
         xs[e] = v;
       }
   const int64_t xpad = (int16_t)(t.xpad & 0xFFFF);
-  for (uint32_t ni = 0; ni < t.n; ni++)
+  const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
+  auto fits_at = [&](uint32_t m, uint64_t q, int dd) {
+    const int64_t v = cv8_rne_shr(accs[(size_t)m * ohw + q], sh[m] - dd);
+    return v >= -128 && v <= 127;
+  };
+  auto put = [&](uint32_t ni, uint32_t m, uint64_t q, int d) {
+    int64_t v = cv8_rne_shr(accs[(size_t)m * ohw + q], sh[m] - d);
+    v = v < lo ? lo : v > hi ? hi : v;
+    out[((size_t)ni * t.oc + m) * ohw + q] = (int32_t)v;
+  };
+  for (uint32_t ni = 0; ni < t.n; ni++) {
     for (uint32_t m = 0; m < t.oc; m++) {
       const uint64_t pr = t.b + 8ull * m;
       const int32_t bias = (int32_t)(mem.rd8(pr) | (mem.rd8(pr + 1) << 8) | (mem.rd8(pr + 2) << 16) |
                                      ((uint32_t)mem.rd8(pr + 3) << 24));
       int s = mem.rd8(pr + 4) & 63;
       if (s > 40) s = 40;
+      sh[m] = s;
       const uint32_t c0 = t.dwm ? m : 0, c1 = t.dwm ? m + 1 : t.ic;
       for (uint32_t oy = 0; oy < t.oh; oy++)
         for (uint32_t ox = 0; ox < t.ow; ox++) {
@@ -122,27 +139,37 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                 const int64_t wv = (int8_t)mem.rd8(t.wt + cv8_w_index(t, m, c, khi, kwi));
                 acc += xv * wv;
               }
-          accs[(uint64_t)oy * t.ow + ox] = cv8_wrap40(acc);
+          accs[(size_t)m * ohw + (uint64_t)oy * t.ow + ox] = cv8_wrap40(acc);
         }
-      const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
+    }
+    if (ycblk) {                                   // blocks of 32 channels of a pixel
+      for (uint32_t b = 0; b < nbc; b++) {
+        const uint32_t m0 = 32 * b, m1 = std::min<uint32_t>(t.oc, m0 + 32);
+        for (uint64_t q = 0; q < ohw; q++) {
+          int d = 0;
+          for (int dd = 1; dd <= 7; dd++) {
+            bool fits = true;
+            for (uint32_t m = m0; m < m1 && fits; m++) fits = fits_at(m, q, dd);
+            if (fits) d = dd;
+          }
+          for (uint32_t m = m0; m < m1; m++) put(ni, m, q, d);
+          if (dout) (*dout)[((size_t)ni * nbc + b) * ohw + q] = (uint8_t)d;
+        }
+      }
+      continue;
+    }
+    for (uint32_t m = 0; m < t.oc; m++)
       for (uint64_t b0 = 0; b0 < ohw; b0 += (yblk ? 32 : ohw)) {
         const uint64_t b1 = std::min<uint64_t>(ohw, b0 + (yblk ? 32 : ohw));
         int d = 0;
         if (yblk)
           for (int dd = 1; dd <= 7; dd++) {
             bool fits = true;
-            for (uint64_t q = b0; q < b1 && fits; q++) {
-              const int64_t v = cv8_rne_shr(accs[q], s - dd);
-              fits = v >= -128 && v <= 127;
-            }
+            for (uint64_t q = b0; q < b1 && fits; q++) fits = fits_at(m, q, dd);
             if (fits) d = dd;
           }
-        for (uint64_t q = b0; q < b1; q++) {
-          int64_t v = cv8_rne_shr(accs[q], s - d);
-          v = v < lo ? lo : v > hi ? hi : v;
-          out[((size_t)ni * t.oc + m) * ohw + q] = (int32_t)v;
-        }
+        for (uint64_t q = b0; q < b1; q++) put(ni, m, q, d);
         if (yblk && dout) (*dout)[((size_t)ni * t.oc + m) * cv8_nyb(t) + b0 / 32] = (uint8_t)d;
       }
-    }
+  }
 }
