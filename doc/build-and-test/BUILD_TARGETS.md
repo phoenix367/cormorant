@@ -76,7 +76,7 @@ no hardware.
 | `TestConvRtl` | ConvKernel (RTL) | Verilator testbench of the SystemVerilog kernel; CTest runs it on the 66 checked-in fixtures and 200 random jobs checked against the C++ model — only if Verilator 5.x is found ([below](#rtl-convkernel-systemverilog)) |
 | `TestRowOpsRtl` | RowOpsKernel (RTL) | Verilator testbench of the SystemVerilog kernel; CTest runs it on the 43 checked-in RowOps fixtures, the descriptor-chain fixtures and random jobs and chains checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-rowopskernel-systemverilog)) |
 | `TestMatmulI8Rtl` | MatmulKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's MatmulKernel; CTest runs it on the 24 fixtures of `int8_spec` and 200 random cases checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-matmulkernel8-systemverilog-8-bit)) |
-| `TestConvI8Rtl` | ConvKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's ConvKernel; CTest runs it on the 19 fixtures of `int8_spec` and 200 random jobs checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-convkernel8-systemverilog-8-bit)) |
+| `TestConvI8Rtl` | ConvKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's ConvKernel; CTest runs it on the 23 fixtures of `int8_spec` and 200 random jobs checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-convkernel8-systemverilog-8-bit)) |
 
 | Aggregate | Description |
 |-----------|-------------|
@@ -326,7 +326,7 @@ The ConvKernel of the 8-bit configuration ([INT8_PLAN](../plans/INT8_PLAN.md) §
 
 | Target | Description |
 |--------|-------------|
-| `TestConvI8Rtl` | Verilator testbench `build/kernels/conv_i8_rtl/vl/Vtb` (in `all`); CTest runs the 19 checked-in fixtures (`hw/test_data/conv_i8_test_data/`) + 200 random jobs (`C8_RTL_RANDOM_CASES`) against the C++ oracle `tb/verilator/cv8_ref.h` under randomised AXI timing, and the oracle against the fixtures |
+| `TestConvI8Rtl` | Verilator testbench `build/kernels/conv_i8_rtl/vl/Vtb` (in `all`); CTest runs the 23 checked-in fixtures (`hw/test_data/conv_i8_test_data/`) + 200 random jobs (`C8_RTL_RANDOM_CASES`) against the C++ oracle `tb/verilator/cv8_ref.h` under randomised AXI timing, and the oracle against the fixtures |
 | `conv_i8_rtl_dsp_check` | `cv8_mac_chain`'s behavioural model against Vivado's DSP48E2 model (CTest `ConvI8RtlDsp`) |
 | `lint_conv_i8_rtl` | `verilator --lint-only -Wall` with `scripts/lint_waivers.vlt` |
 | `perf_conv_i8_rtl` | Cycle counts of the ConvKernel benchmarks (ideal memory) |

@@ -78,7 +78,7 @@ enum : uint8_t {
   R_KH = 0x78, R_KW = 0x80, R_SH = 0x88, R_SW = 0x90, R_DH = 0x98, R_DW = 0xA0,
   R_PT = 0xA8, R_PL = 0xB0, R_BIAS = 0xB8, R_DWM = 0xC0,
   R_YCS = 0xC8, R_YCN = 0xD0, R_YGS = 0xD8,             // the y channel pattern (RPU_PLAN §13.2)
-  R_FMT = 0xE0, R_XPAD = 0xE8, R_D = 0xF0,               // the 8-bit kernel's
+  R_FMT = 0xE0, R_XPAD = 0xE8, R_D = 0xF0, R_DY = 0xF8,  // the 8-bit kernel's
 };
 
 // ---------------------------------------------------------------------------
@@ -86,7 +86,7 @@ enum : uint8_t {
 // ---------------------------------------------------------------------------
 struct Case : Cv8Job {
   std::string label;
-  std::vector<uint8_t> xv, dv, wv, bv, yv;   // fixture data: the regions' bytes (empty: random)
+  std::vector<uint8_t> xv, dv, wv, bv, yv, dyv;   // fixture data: the regions' bytes (empty: random)
   int  data_mode = 0;
   bool no_oracle = false;                // zero-size job: must write nothing
 };
@@ -99,6 +99,8 @@ static uint64_t d_bytes(const Case& t) {
 static uint64_t w_bytes(const Case& t) { return cv8_w_bytes(t); }
 static uint64_t b_bytes(const Case& t) { return 8ull * t.oc; }
 static uint64_t y_elems(const Case& t) { return (uint64_t)t.n * t.oc * t.oh * t.ow; }
+// bytes from dy to one past the last δ byte (a blocked y: one per 32 elements of y)
+static uint64_t dy_span(const Case&);
 static uint64_t words_of(uint64_t bytes) { return (bytes + 15) / 16; }
 static bool y_pattern(const Case& t) { return cv8_y_pattern(t); }
 static uint64_t y_base(const Case& t, uint32_t ni, uint32_t c) { return cv8_y_base(t, ni, c); }
@@ -108,6 +110,10 @@ static uint64_t y_span(const Case& t) {
   uint64_t e = 0;
   for (uint32_t c = 0; c < t.oc; c++) e = std::max(e, y_base(t, 0, c) + (uint64_t)t.oh * t.ow);
   return e * cv8_yb(t);
+}
+static uint64_t dy_span(const Case& t) {
+  if (!cv8_yblk(t)) return 0;
+  return (y_span(t) + 31) / 32 + 1;
 }
 
 static bool in_contract(const Case& t) {
@@ -261,7 +267,7 @@ struct Tb {
       if (bmode == 2) bias = (int32_t)rng();
       int sft = s0 + U(-3, 3);
       if (U(0, 40) == 0) sft = U(0, 39);
-      sft = std::min(39, std::max(0, sft));
+      sft = std::min(39, std::max(cv8_yblk(t) ? 8 : 0, sft));   // a blocked y: shifts >= 8
       for (int k = 0; k < 4; k++) mem.wr8(r + k, (uint8_t)(bias >> (8 * k)));
       mem.wr8(r + 4, (uint8_t)sft);
       for (int k = 5; k < 8; k++) mem.wr8(r + k, 0);
@@ -282,13 +288,19 @@ struct Tb {
       fill(t);
     }
     for (uint64_t i = 0; i < 16 * yw; i++) mem.wr8(t.y + i, (uint8_t)(0xDE ^ (i & 1)));   // poison
+    for (uint64_t i = 0; i < dy_span(t) + 16; i++) mem.wr8(t.dy + i, 0xA5);
 
     // ---- the oracle on the same image ---------------------------------------------
     std::vector<int32_t> ref;
+    std::vector<uint8_t> dref;
     const bool expect_none = t.no_oracle || !in_contract(t);
     const uint32_t yb = cv8_yb(t);
     if (!skip_oracle && !expect_none) {
-      cv8_reference(mem, t, ref);
+      cv8_reference(mem, t, ref, &dref);
+      if (!t.dyv.empty())
+        for (size_t i = 0; i < dref.size(); i++)
+          if (i >= t.dyv.size() || t.dyv[i] != dref[i])
+            tb_fatal("%s: the oracle's delta disagrees with the specification at %zu", t.label.c_str(), i);
       if (!t.yv.empty()) {
         if (t.yv.size() < ref.size() * yb)
           tb_fatal("%s: y.hex has %zu bytes, expected %zu", t.label.c_str(), t.yv.size(), ref.size() * yb);
@@ -303,7 +315,7 @@ struct Tb {
 
     // ---- run ------------------------------------------------------------------------------
     mem.written.clear();
-    wr64(R_X, t.x); wr64(R_W, t.wt); wr64(R_B, t.b); wr64(R_Y, t.y); wr64(R_D, t.d);
+    wr64(R_X, t.x); wr64(R_W, t.wt); wr64(R_B, t.b); wr64(R_Y, t.y); wr64(R_D, t.d); wr64(R_DY, t.dy);
     lite.write(R_BATCH, t.n); lite.write(R_IN_CH, t.ic); lite.write(R_IN_H, t.h);
     lite.write(R_IN_W, t.w); lite.write(R_OUT_CH, t.oc); lite.write(R_OUT_H, t.oh);
     lite.write(R_OUT_W, t.ow); lite.write(R_KH, t.kh); lite.write(R_KW, t.kw);
@@ -316,7 +328,7 @@ struct Tb {
     if (lite.read(R_IN_CH) != t.ic || lite.read(R_Y) != (uint32_t)t.y || lite.read(R_DWM) != t.dwm ||
         lite.read(R_W + 4) != (uint32_t)(t.wt >> 32) || lite.read(R_DW) != t.dw ||
         lite.read(R_YCS) != t.ycs || lite.read(R_YCN) != t.ycn || lite.read(R_YGS) != t.ygs ||
-        lite.read(R_FMT) != t.fmt || lite.read(R_D) != (uint32_t)t.d)
+        lite.read(R_FMT) != t.fmt || lite.read(R_D) != (uint32_t)t.d || lite.read(R_DY) != (uint32_t)t.dy)
       tb_fatal("register read-back mismatch");
     if (!(lite.read(R_CTRL) & 4)) tb_fatal("kernel not idle before start");
 
@@ -372,6 +384,20 @@ struct Tb {
                                                  (unsigned long long)q, got, exp);
             if (got != exp) report(((uint64_t)ni * t.oc + c) * ohw + q, got, exp);
           }
+    if (!expect_none && !skip_oracle && cv8_yblk(t))   // a blocked y's δ bytes
+      for (uint32_t ni = 0; ni < t.n; ni++)
+        for (uint32_t c = 0; c < t.oc; c++)
+          for (uint64_t b = 0; b < cv8_nyb(t); b++) {
+            const uint64_t at = t.dy + (y_base(t, ni, c) + 32 * b) / 32;
+            const int32_t got = mem.rd8(at), exp = dref[((size_t)ni * t.oc + c) * cv8_nyb(t) + b];
+            if (got != exp || !mem.was_written(at)) {
+              if (bad < 5)
+                std::fprintf(stderr, "  MISMATCH %s delta [%u][%u][%llu] got=%d exp=%d%s\n", t.label.c_str(),
+                             ni, c, (unsigned long long)b, got, exp, mem.was_written(at) ? "" : " (not written)");
+              bad++;
+            }
+            mem.unmark(at);
+          }
     if (!expect_none)                                   // the planes the job writes (no gap)
       for (uint32_t ni = 0; ni < t.n; ni++)
         for (uint32_t c = 0; c < t.oc; c++)
@@ -416,6 +442,7 @@ static void place(Case& t, std::mt19937& rng) {
   t.wt = next(words_of(std::max<uint64_t>(w_bytes(t), t.wv.size())) + 1);
   t.b  = next(words_of(std::max<uint64_t>(b_bytes(t), t.bv.size())) + 1);
   t.y  = next(words_of(y_span(t)) + 1);
+  t.dy = next(words_of(dy_span(t)) + 1);
 }
 
 static uint32_t out_dim(uint32_t in, uint32_t pad0, uint32_t pad1, uint32_t k, uint32_t d, uint32_t s) {
@@ -432,12 +459,15 @@ static Case random_case(std::mt19937& rng) {
     t = Case();
     const uint32_t kind = U(0, 39);
     t.n    = (U(0, 5) == 0) ? U(2, 3) : 1;
-    const uint32_t shape = U(0, 11);
+    // a quarter of the jobs aim at a blocked y: out_w a multiple of 32 (the
+    // attention's P.V as a MatMul on ConvKernel, or a 'same' conv 32k wide)
+    const bool want_blk = (U(0, 3) == 0);
+    const uint32_t shape = want_blk ? (U(0, 2) == 0 ? 2 + U(2, 9) : 0) : U(0, 11);
     if (shape == 0) {                                    // MatMul on ConvKernel: 1 x kw, stride (1, kw)
       t.kh = 1; t.kw = U(1, 4); t.sh = 1; t.sw = t.kw;
       t.ic = 16 * U(1, 6) / t.kw; if (t.ic == 0) t.ic = 1;
       t.oc = U(2, 90);
-      t.h  = U(1, 12); t.w = t.kw * U(1, 40);
+      t.h  = U(1, 12); t.w = t.kw * ((want_blk || U(0, 2) == 0) ? 32 * U(1, 3) : U(1, 40));
     } else if (shape == 1) {                             // the same, wide: up to the channel bounds
       t.kh = 1; t.kw = U(1, 4); t.sh = 1; t.sw = t.kw;
       t.ic = (U(0, 1) ? 16 * U(1, 64) : U(17, 1024)) / t.kw; if (t.ic == 0) t.ic = 1;
@@ -460,7 +490,10 @@ static Case random_case(std::mt19937& rng) {
       t.w = (U(0, 5) == 0) ? U(65, 140) : ((U(0, 3) == 0) ? U(1, 9) : U(4, 40));
       const uint32_t rh = (t.kh - 1) * t.dh, rw = (t.kw - 1) * t.dw;
       t.pt = U(0, rh); t.pl = U(0, rw);
-      const uint32_t pb = U(0, rh), pr = U(0, rw);
+      uint32_t pb = U(0, rh), pr = U(0, rw);
+      if (want_blk) {                                    // stride 1 across, out_w = in_w = 32k
+        t.sw = 1; t.w = 32 * U(1, 3); pr = rw - t.pl;
+      }
       t.oh = out_dim(t.h, t.pt, pb, t.kh, t.dh, t.sh);
       t.ow = out_dim(t.w, t.pl, pr, t.kw, t.dw, t.sw);
     }
@@ -510,6 +543,12 @@ static Case random_case(std::mt19937& rng) {
   // the formats: x int8 static / blocked / int16, y int8 / int16; the padding
   // value: 0, the offset tensors' -128 * 2^7, or any 16-bit value
   t.fmt = U(0, 2) | (U(0, 1) << 2);
+  // a blocked y (blocks of 32 pixels): y int8, every plane's start and every
+  // chunk's first pixel on a block — out_w a multiple of 32, the y pattern's
+  // strides too
+  if (!t.no_oracle && in_contract(t) && t.ow % 32 == 0 &&
+      (!y_pattern(t) || ((t.ycs % 32) == 0 && (t.ygs % 32) == 0)) && U(0, 1) == 0)
+    t.fmt = (t.fmt & 3) | 8;
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
     case 1:  t.xpad = (int16_t)U(0, 65535); break;
@@ -566,6 +605,7 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
     t.wv = read_hex(dir + pre + "w.hex");
     t.bv = read_hex(dir + pre + "b.hex");
     t.yv = read_hex(dir + pre + "y.hex");
+    if (cv8_yblk(t)) t.dyv = read_hex(dir + pre + "dy.hex");
     out.push_back(std::move(t));
   }
   return out;

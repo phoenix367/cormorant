@@ -24,6 +24,7 @@ module cv8_ywriter
   output logic          run_ready,
   input  logic [31:0]   run_e,             // byte offset in y
   input  logic [9:0]    run_len,           // bytes
+  input  logic          run_dl,            // a δ run: at the dy plane (blocked y)
   input  logic          yw_valid,
   output logic          yw_ready,
   input  logic [BW-1:0] yw_data,
@@ -107,7 +108,7 @@ module cv8_ywriter
         r_nin   <= 6'((11'(run_len) + 11'd15) >> 4);
         r_nout  <= 6'((11'(run_e[3:0]) + 11'(run_len) + 11'd15) >> 4);
         r_k     <= '0;
-        r_waddr <= j.y_w + WA'(run_e[31:4]);
+        r_waddr <= (run_dl ? j.dy_w : j.y_w) + WA'(run_e[31:4]);
         r_brem  <= '0;
       end
     end else if (go) begin

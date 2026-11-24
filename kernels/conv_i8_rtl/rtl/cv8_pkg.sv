@@ -53,6 +53,8 @@ package cv8_pkg;
     logic [WA-1:0] x_w, w_w, b_w, y_w, d_w; // 16-byte word addresses (b: the parameter records, d: the δ plane)
     logic [1:0]  xfmt;                 // 0 int8 static, 1 int8 blocked, 2 int16
     logic        x16, y16;             // x / y are int16
+    logic        yblk;                 // y int8 in blocks of 32 pixels (step 2), its δ plane at dy_w
+    logic [WA-1:0] dy_w;
     logic [15:0] xpad;                 // a tap outside the input (widened domain)
     logic [31:0] d_img;                // δ-plane bytes of one image: ceil(in_ch / 32) * in_hw
     logic [31:0] batch, in_ch, in_h, in_w, out_ch, out_h, out_w;

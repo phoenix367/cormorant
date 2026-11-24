@@ -62,6 +62,7 @@ g.REGS = [
     ("fmt",          0xE0, 32, ("A_FMT",)),
     ("xpad",         0xE8, 32, ("A_XPAD",)),
     ("d",            0xF0, 64, ("A_D0", "A_D1")),
+    ("dy",           0xF8, 64, ("A_DY0", "A_DY1")),
 ]
 
 if __name__ == "__main__":

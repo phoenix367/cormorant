@@ -298,7 +298,7 @@ module cv8_core
   logic [31:0] r_batch, r_in_ch, r_in_h, r_in_w, r_out_ch, r_out_h, r_out_w, r_kh, r_kw;
   logic [31:0] r_sh, r_sw, r_dh, r_dw, r_pt, r_pl, r_has_bias, r_dwm;
   logic [31:0] r_ycs, r_ycn, r_ygs, r_fmt, r_xpad;
-  logic [63:0] r_d;
+  logic [63:0] r_d, r_dy;
 
   cv8_ctrl_s_axi u_ctrl (
     .clk, .rst (rst_c),
@@ -316,7 +316,7 @@ module cv8_core
     .kh (r_kh), .kw (r_kw), .stride_h (r_sh), .stride_w (r_sw), .dilation_h (r_dh),
     .dilation_w (r_dw), .pad_top (r_pt), .pad_left (r_pl), .has_bias (r_has_bias),
     .is_depthwise (r_dwm), .y_cs (r_ycs), .y_cn (r_ycn), .y_gs (r_ygs),
-    .fmt (r_fmt), .xpad (r_xpad), .d (r_d)
+    .fmt (r_fmt), .xpad (r_xpad), .d (r_d), .dy (r_dy)
   );
 
   // ===========================================================================
@@ -333,10 +333,10 @@ module cv8_core
   logic [31:0] q_sh, q_sw, q_dh, q_dw, q_pt, q_pl;
   logic [2:0]  q_kh, q_kw;
   logic        q_bias, q_dwm, q_kh_ok, q_kw_ok;
-  logic [WA-1:0] q_x, q_w, q_b, q_y, q_d;
+  logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy;
   logic [31:0] q_ycs, q_ycn, q_ygs;
   logic [1:0]  q_xfmt;
-  logic        q_y16;
+  logic        q_y16, q_yblk;
   logic [15:0] q_xpad;
   logic [31:0] d_img;
   logic [31:0] ma, mb, ma_q, mb_q, mp1, mp2, mp3;
@@ -455,6 +455,8 @@ module cv8_core
     if (tstate == T_IDLE) begin
       q_x <= r_x[WA+3:4];  q_w <= r_w[WA+3:4];  q_b <= r_b[WA+3:4];  q_y <= r_y[WA+3:4];
       q_d <= r_d[WA+3:4];
+      q_dy <= r_dy[WA+3:4];
+      q_yblk <= r_fmt[3] && !r_fmt[2];
       q_xfmt <= (r_fmt[1:0] == 2'd3) ? 2'd2 : r_fmt[1:0];
       q_y16  <= r_fmt[2];
       q_xpad <= r_xpad[15:0];
@@ -609,6 +611,7 @@ module cv8_core
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
     j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;
     j.d_img = d_img;
+    j.yblk = q_yblk;  j.dy_w = q_dy;
     j.batch = q_batch;  j.in_ch = q_in_ch;  j.in_h = q_in_h;  j.in_w = q_in_w;
     j.out_ch = q_out_ch;  j.out_h = q_out_h;  j.out_w = q_out_w;
     j.sh = q_sh;  j.sw = q_sw;  j.dh = q_dh;  j.dw = q_dw;  j.pt = q_pt;  j.pl = q_pl;
@@ -842,6 +845,7 @@ module cv8_core
   logic                 run_v, run_r, yw_v, yw_r;
   logic [31:0]          run_e;
   logic [9:0]           run_len;
+  logic                 run_dl;
   logic [BW-1:0]        yw_d;
   logic xl_idle, pa_idle, wl_idle, bi_idle, en_idle, dr_idle, yw_idle;
 
@@ -926,14 +930,14 @@ module cv8_core
     .dr_valid (dr_v), .dr_ready (dr_r), .dr,
     .d_ren, .d_par, .d_addr, .d_rdata, .d_free, .d_free_par,
     .sh_tile, .sh_vec,
-    .run_valid (run_v), .run_ready (run_r), .run_e, .run_len,
+    .run_valid (run_v), .run_ready (run_r), .run_e, .run_len, .run_dl,
     .yw_valid (yw_v), .yw_ready (yw_r), .yw_data (yw_d),
     .idle (dr_idle)
   );
 
   cv8_ywriter u_yw (
     .clk, .rst (urst_y), .j,
-    .run_valid (run_v), .run_ready (run_r), .run_e, .run_len,
+    .run_valid (run_v), .run_ready (run_r), .run_e, .run_len, .run_dl,
     .yw_valid (yw_v), .yw_ready (yw_r), .yw_data (yw_d),
     .awvalid (m_axi_gmem3_AWVALID), .awready (m_axi_gmem3_AWREADY),
     .awaddr  (m_axi_gmem3_AWADDR),  .awlen   (m_axi_gmem3_AWLEN),

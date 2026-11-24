@@ -8,7 +8,9 @@ hw/test_data/conv_i8_test_data/manifest.txt + test_NN_{x,d,w,b,y}.hex — the DD
 images of a job's regions (x, the δ plane of a blocked x, the int8 weights in
 their layout, the per-channel parameter records) and y as int8_spec computes it:
 ``matmul`` / ``matmul_w8a16`` over the im2col (blocks of 32 channels per tap),
-``requant`` per output channel.  The testbench runs them against the RTL and
+``requant`` per output channel — or, for a y blocked along pixels (fmt b3),
+``requant_blocked`` over each channel's pixels, its block shifts in dy.hex
+([N][out_ch][pixels / 32]; the job writes block b of a plane at dy + e / 32).  The testbench runs them against the RTL and
 against its own C++ oracle (tb/verilator/cv8_ref.h), so the oracle is checked
 against the specification by the same files.
 
@@ -18,7 +20,7 @@ Formats: 16 bytes a line as 32 hex digits, byte 0 first (a region's last line
 may be short).  Manifest, one line per case:
   idx batch in_ch in_h in_w out_ch out_h out_w kh kw sh sw dh dw pt pl fmt is_dw
       y_cs y_cn y_gs xpad label
-(fmt b1:0 x 0 int8 / 1 int8 blocked / 2 int16, b2 y int16; xpad the widened
+(fmt b1:0 x 0 int8 / 1 int8 blocked / 2 int16, b2 y int16, b3 y blocked; xpad the widened
 padding value; y.hex holds y dense NCHW, the job writes it with the y channel
 pattern y_cs / y_cn / y_gs when they are set).
 
@@ -146,7 +148,7 @@ def conv_spec(c):
 
 
 def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, dwm=False,
-               xfmt=XI8B, y16=False, unsigned=False, ypat=None, raw=False):
+               xfmt=XI8B, y16=False, unsigned=False, ypat=None, raw=False, yblk=False):
     kh, kw = (k, k) if isinstance(k, int) else k
     sh, sw = (s, s) if isinstance(s, int) else s
     dh, dw = (d, d) if isinstance(d, int) else d
@@ -157,7 +159,8 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
     if dwm:
         ic = oc
     c = dict(label=label, n=n, ic=ic, h=h, w=w, oc=oc, kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw,
-             pt=pt, pl=pl, oh=oh, ow=ow, dwm=int(dwm), xfmt=xfmt, y16=y16, xpad=0, ypat=ypat)
+             pt=pt, pl=pl, oh=oh, ow=ow, dwm=int(dwm), xfmt=xfmt, y16=y16, xpad=0, ypat=ypat,
+             yblk=yblk)
     lo, hi = (-32768, 32767) if y16 else (-128, 127)
     taps = kh * kw * (1 if dwm else ic)
     if raw:
@@ -223,6 +226,12 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         f_out += int(shift.min())
         shift = np.asarray(g, dtype=np.int64) - f_out
     c["shift"] = shift
+    if yblk:                                   # blocks of 32 pixels per channel
+        if (oh * ow) % 32 or shift.min() < 8:
+            raise ValueError(f"{label}: a blocked y needs whole blocks and shifts >= 8")
+        q, dd = s8.requant_blocked(acc.reshape(n, oc, oh * ow), np.asarray(g)[None, :, None], f_out)
+        c["y"], c["dy"] = q.reshape(n, oc, oh, ow), dd
+        return c
     c["y"] = s8.requant(acc, np.asarray(g)[None, :, None, None], f_out, lo, hi)
     return c
 
@@ -248,6 +257,14 @@ def build(rng):
     a(build_case(rng, "1x1_i8b_70_33", ic=70, oc=33, h=3, w=6, k=1))
     a(build_case(rng, "ypat_1x1_y16", ic=16, oc=32, h=1, w=20, k=1, xfmt=XI8, y16=True,
                  ypat=(64, 16, 24)))
+    # blocked y along pixels: the attention's P.V (a MatMul on ConvKernel, the
+    # probabilities blocked along the keys), merged into [T][H*HD] by the y pattern
+    a(build_case(rng, "pv_mm_on_conv_yblk", ic=16, oc=32, h=1, w=256, k=(1, 4), s=(1, 4), p=0,
+                 yblk=True))
+    a(build_case(rng, "pv_merge_ypat_yblk", ic=16, oc=32, h=1, w=256, k=(1, 4), s=(1, 4), p=0,
+                 yblk=True, ypat=(128, 16, 64)))
+    a(build_case(rng, "3x3_i8b_yblk_w32", ic=24, oc=20, h=3, w=32, yblk=True))
+    a(build_case(rng, "1x1_i8_yblk_two_segments", ic=16, oc=17, h=10, w=32, k=1, xfmt=XI8, yblk=True))
     a(build_case(rng, "raw_shifts_i8", ic=16, oc=40, h=3, w=5, k=1, xfmt=XI8, raw=True))
     a(build_case(rng, "raw_shifts_i8b_y16", ic=40, oc=40, h=2, w=3, k=3, y16=True, raw=True))
     a(build_case(rng, "raw_shifts_i16x", ic=8, oc=40, h=3, w=4, k=1, xfmt=XI16, y16=True, raw=True))
@@ -265,7 +282,7 @@ def emit(cases):
            "y_cs y_cn y_gs xpad label (scripts/gen_fixtures.py)"]
     files = {}
     for idx, c in enumerate(cases):
-        fmt = c["xfmt"] | (4 if c["y16"] else 0)
+        fmt = c["xfmt"] | (4 if c["y16"] else 0) | (8 if c["yblk"] else 0)
         xb, yb = (2 if c["xfmt"] == XI16 else 1), (2 if c["y16"] else 1)
         x = (c["x"].astype(np.int64).reshape(-1) & (0xFFFF if xb == 2 else 0xFF)).astype(
             np.uint16 if xb == 2 else np.uint8).view(np.uint8)
@@ -280,6 +297,8 @@ def emit(cases):
         ycs, ycn, ygs = c["ypat"] or (0, 0, 0)
         yby = (yv & (0xFFFF if yb == 2 else 0xFF)).astype(np.uint16 if yb == 2 else np.uint8).view(np.uint8)
         files[pre + "y.hex"] = hexlines(yby)
+        if c["yblk"]:
+            files[pre + "dy.hex"] = hexlines(c["dy"].astype(np.uint8).reshape(-1))
         man.append(" ".join(str(v) for v in (
             idx, c["n"], c["ic"], c["h"], c["w"], c["oc"], c["oh"], c["ow"], c["kh"], c["kw"],
             c["sh"], c["sw"], c["dh"], c["dw"], c["pt"], c["pl"], fmt, c["dwm"], ycs, ycn, ygs,
@@ -306,7 +325,7 @@ def main(argv=None):
     for f, t in files.items():
         with open(os.path.join(a.out, f), "w") as fh:
             fh.write(t)
-    print(f"{len(files) - 1} files, {sum(1 for f in files if f.endswith('y.hex'))} cases -> {a.out}")
+    print(f"{len(files) - 1} files, {sum(1 for f in files if f.endswith('_y.hex'))} cases -> {a.out}")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,9 @@
 //         xpad for a tap outside the input
 //   acc = bias + Σ_taps x' · w            (40 bits, wrapping)
 //   y   = sat(rne(acc / 2^s))             (per output channel; int8 or int16)
+//   blocked y (fmt b3): per 32 pixels of a channel the largest d in [0, 7] at which
+//   every rne(acc / 2^(s - d)) fits int8 (none: 0, saturated) — int8_spec.requant_blocked;
+//   its byte at dy + e / 32 (e: the block's first element in y)
 //
 // Layouts: x NCHW (int8 or int16); the δ plane [N][ceil(C/32)][H][W] bytes;
 // weights int8 [out_ch][ic_tiles][kh][kw][16] (depthwise [out_ch][roundup(kh·kw, 16)]);
@@ -20,6 +23,7 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -27,14 +31,16 @@ struct Cv8Job {
   uint32_t n = 1, ic = 1, h = 1, w = 1, oc = 1, oh = 1, ow = 1, kh = 1, kw = 1;
   uint32_t sh = 1, sw = 1, dh = 1, dw = 1, pt = 0, pl = 0, dwm = 0;
   uint32_t ycs = 0, ycn = 0, ygs = 0;      // the y channel pattern; 0 0 0 = dense NCHW
-  uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16
+  uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16, b3 y blocked
   int32_t  xpad = 0;                        // 16-bit, the widened padding value
-  uint64_t x = 0, wt = 0, b = 0, y = 0, d = 0;   // byte addresses
+  uint64_t x = 0, wt = 0, b = 0, y = 0, d = 0, dy = 0;   // byte addresses
 };
 
 inline int cv8_xfmt(const Cv8Job& t) { return (t.fmt & 3) == 3 ? 2 : (int)(t.fmt & 3); }
 inline uint32_t cv8_xb(const Cv8Job& t) { return cv8_xfmt(t) == 2 ? 2 : 1; }
 inline uint32_t cv8_yb(const Cv8Job& t) { return (t.fmt & 4) ? 2 : 1; }
+inline bool cv8_yblk(const Cv8Job& t) { return (t.fmt & 8) && !(t.fmt & 4); }
+inline uint64_t cv8_nyb(const Cv8Job& t) { return ((uint64_t)t.oh * t.ow + 31) / 32; }   // blocks per plane
 inline uint32_t cv8_ic_tiles(uint32_t ic) { return (ic + 15) / 16; }
 inline uint32_t cv8_nb(uint32_t ic) { return (ic + 31) / 32; }
 inline uint64_t cv8_per_m(const Cv8Job& t) { return (uint64_t)t.kh * t.kw * cv8_ic_tiles(t.ic) * 16; }
@@ -66,13 +72,18 @@ inline int64_t cv8_rne_shr(int64_t v, int s) {
   return (rem > half || (rem == half && (fl & 1))) ? fl + 1 : fl;
 }
 
-// y[ni][m][oh][ow] as int32 values (the DDR image through `rd8`).
+// y[ni][m][oh][ow] as int32 values (the DDR image through `rd8`); a blocked y also
+// its blocks' d, dout[ni][m][block].
 template <class Mem>
-void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out) {
+void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
+                   std::vector<uint8_t>* dout = nullptr) {
   const int xf = cv8_xfmt(t);
   const bool y16 = (t.fmt & 4) != 0;
   const uint64_t hw = (uint64_t)t.h * t.w, ohw = (uint64_t)t.oh * t.ow;
   out.assign((size_t)t.n * t.oc * ohw, 0);
+  const bool yblk = cv8_yblk(t);
+  if (dout) dout->assign((size_t)t.n * t.oc * cv8_nyb(t), 0);
+  std::vector<int64_t> accs(ohw);
   // the widened input, [ni][c][ih][iw]
   std::vector<int32_t> xs((size_t)t.n * t.ic * hw);
   for (uint32_t ni = 0; ni < t.n; ni++)
@@ -111,10 +122,27 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out) {
                 const int64_t wv = (int8_t)mem.rd8(t.wt + cv8_w_index(t, m, c, khi, kwi));
                 acc += xv * wv;
               }
-          int64_t q = cv8_rne_shr(cv8_wrap40(acc), s);
-          const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
-          q = q < lo ? lo : q > hi ? hi : q;
-          out[((size_t)ni * t.oc + m) * ohw + (uint64_t)oy * t.ow + ox] = (int32_t)q;
+          accs[(uint64_t)oy * t.ow + ox] = cv8_wrap40(acc);
         }
+      const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
+      for (uint64_t b0 = 0; b0 < ohw; b0 += (yblk ? 32 : ohw)) {
+        const uint64_t b1 = std::min<uint64_t>(ohw, b0 + (yblk ? 32 : ohw));
+        int d = 0;
+        if (yblk)
+          for (int dd = 1; dd <= 7; dd++) {
+            bool fits = true;
+            for (uint64_t q = b0; q < b1 && fits; q++) {
+              const int64_t v = cv8_rne_shr(accs[q], s - dd);
+              fits = v >= -128 && v <= 127;
+            }
+            if (fits) d = dd;
+          }
+        for (uint64_t q = b0; q < b1; q++) {
+          int64_t v = cv8_rne_shr(accs[q], s - d);
+          v = v < lo ? lo : v > hi ? hi : v;
+          out[((size_t)ni * t.oc + m) * ohw + q] = (int32_t)v;
+        }
+        if (yblk && dout) (*dout)[((size_t)ni * t.oc + m) * cv8_nyb(t) + b0 / 32] = (uint8_t)d;
+      }
     }
 }

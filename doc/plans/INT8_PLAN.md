@@ -1081,7 +1081,8 @@ checked against the fixtures.
 | OOC synthesis at 300 MHz, area | done: WNS +0.052 ns; 22.6 k LUT (int16 kernel 14.0 k), 18.9 k FF, 22 BRAM36 (38), 146 DSP (138) |
 | netlist equivalence (`tools/neteq`) | – (needs a job set of its own) |
 | **ConvKernel8**, step 1 of §10.3 | done: `kernels/conv_i8_rtl`, [CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md): 19 fixtures (the oracle = int8_spec on all) + 4 000 random jobs bit-exact, DSP48E2 check 0 mismatches; ideal-memory cycles at the int16 grid's (depthwise 64 ch 56² 78.0 k → 65.8 k); OOC at 300 MHz WNS +0.031 ns, 18.8 k LUT (int16 13.7 k), 36.4 k FF, 46 BRAM tiles (60), 50 URAM (48), 518 DSP |
-| ConvKernel8, step 2: blocked outputs | – |
+| ConvKernel8, step 2a: y blocked along pixels (P·V) | done: fmt b3, the dy plane at y's layout / 32; a scan pass per segment for the block shifts, then the output pass; 4 `requant_blocked` fixtures, 4 400 random jobs bit-exact; OOC 300 MHz WNS +0.050 ns, 22.1 k LUT (+3.3 k), 37.9 k FF |
+| ConvKernel8, step 2b: y blocked along channels | – |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1152,7 +1153,7 @@ per output channel: `int8_spec.matmul` / `requant` over the im2col.
      - the C++ oracle on int8_spec's arithmetic;
      - fixtures from the Python spec (im2col + `matmul` / `requant`);
      - the Verilator gate, perf, OOC synthesis at 300 MHz.
-2. Blocked outputs: along pixels, then along channels.
+2. Blocked outputs: along pixels (2a, done), then along channels (2b).
 
 **Step 1, the design in detail** (`kernels/conv_i8_rtl`, done 2026-11-24, §10.2):
 - **Registers.**  The int16 map stays, plus:

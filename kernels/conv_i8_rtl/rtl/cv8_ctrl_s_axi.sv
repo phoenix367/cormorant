@@ -16,8 +16,9 @@
 //   0xA8 pad_top  0xB0 pad_left  0xB8 has_bias  0xC0 is_depthwise
 //   0xC8 y_cs  0xD0 y_cn  0xD8 y_gs — the y channel pattern (RPU_PLAN §13.2;
 //   0 = the dense NCHW output of the HLS kernel)
-//   0xE0 fmt (b1:0 x: 0 int8, 1 int8 blocked, 2 int16; b2 y int16)
+//   0xE0 fmt (b1:0 x: 0 int8, 1 int8 blocked, 2 int16; b2 y int16; b3 y blocked along pixels)
 //   0xE8 xpad (a tap outside the input, in the widened domain)  0xF0/F4 d (δ plane)
+//   0xF8/FC dy (the δ plane of a blocked y: fmt b3, blocks of 32 pixels)
 //   (bias: the per-channel parameter records; has_bias is ignored)
 //
 // Like the HLS slave, AW and W are taken one after the other and every
@@ -84,7 +85,8 @@ module cv8_ctrl_s_axi (
   output logic [31:0] y_gs,
   output logic [31:0] fmt,
   output logic [31:0] xpad,
-  output logic [63:0] d
+  output logic [63:0] d,
+  output logic [63:0] dy
 );
   localparam logic [7:0] A_CTRL = 8'h00, A_GIE = 8'h04, A_IER = 8'h08, A_ISR = 8'h0C,
                           A_X0 = 8'h10, A_X1 = 8'h14, A_WEIGHT0 = 8'h1C, A_WEIGHT1 = 8'h20,
@@ -95,7 +97,8 @@ module cv8_ctrl_s_axi (
                           A_DIL_H = 8'h98, A_DIL_W = 8'hA0, A_PAD_TOP = 8'hA8,
                           A_PAD_LEFT = 8'hB0, A_HAS_BIAS = 8'hB8, A_IS_DW = 8'hC0,
                           A_Y_CS = 8'hC8, A_Y_CN = 8'hD0, A_Y_GS = 8'hD8,
-                          A_FMT = 8'hE0, A_XPAD = 8'hE8, A_D0 = 8'hF0, A_D1 = 8'hF4;
+                          A_FMT = 8'hE0, A_XPAD = 8'hE8, A_D0 = 8'hF0, A_D1 = 8'hF4,
+                          A_DY0 = 8'hF8, A_DY1 = 8'hFC;
 
   // Write channel ------------------------------------------------------------------
   typedef enum logic [1:0] {WR_IDLE, WR_DATA, WR_RESP} wst_t;
@@ -186,6 +189,7 @@ module cv8_ctrl_s_axi (
       fmt <= '0;
       xpad <= '0;
       d <= '0;
+      dy <= '0;
     end else begin
       int_irq <= int_gie && (|int_isr);
 
@@ -247,6 +251,8 @@ module cv8_ctrl_s_axi (
           A_XPAD: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) xpad[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_D0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) d[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_D1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) d[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_DY0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) dy[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_DY1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) dy[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           default: ;
         endcase
       end
@@ -319,6 +325,8 @@ module cv8_ctrl_s_axi (
         A_XPAD: rdata <= xpad;
         A_D0: rdata <= d[31:0];
         A_D1: rdata <= d[63:32];
+        A_DY0: rdata <= dy[31:0];
+        A_DY1: rdata <= dy[63:32];
         default: ;
       endcase
     end

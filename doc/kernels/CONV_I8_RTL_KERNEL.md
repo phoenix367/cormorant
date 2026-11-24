@@ -15,21 +15,22 @@ The grid is the maintainer's 512 MAC/cycle (INT8_PLAN §8 decision 2): today's 2
   half to even by a per-channel shift and saturated to int8 or int16.
 - **Reference:** bit-exact with `inference-scheduler/src/int8_spec.py`.
 
-**Status (2026-11-24):** step 1 of §10.3.
+**Status (2026-11-24):** steps 1 and 2a of §10.3.
 - **Supported:** inputs int8 (static or blocked) and int16; int8 weights; the
   per-channel records; static int8 / int16 outputs with the y channel pattern; the
-  padding value.
+  padding value; int8 outputs blocked along pixels (the attention's P·V, so the o_proj
+  input is blocked).  Blocks along channels (a conv that only convs read) are step 2b.
 - **Verified:** the testbench, the fixtures of the specification, the DSP48E2 check and
-  the random gate pass.  Out of context it closes 300 MHz (WNS +0.031 ns) in 18.8 k
-  LUT, 36.4 k FF, 46 BRAM tiles, 50 URAM and 518 DSP
-  ([Resources and timing](#resources-and-timing)).
-- **Not yet:** blocked outputs (step 2); a block design.
+  the random gate pass.  Out of context it closes 300 MHz (WNS +0.050 ns) in 22.1 k
+  LUT, 37.9 k FF, 46 BRAM tiles, 50 URAM and 518 DSP
+  ([Resources and timing](#resources-and-timing)).  Step 1 alone took 18.8 k LUT.
+- **Not yet:** outputs blocked along channels (step 2b); a block design.
 
 ## Building and testing
 
 ```bash
 make TestConvI8Rtl            # Verilator testbench (build/kernels/conv_i8_rtl/vl/Vtb)
-ctest -R ConvI8               # TestConvI8Rtl: 19 fixtures + 200 random jobs (~20 s);
+ctest -R ConvI8               # TestConvI8Rtl: 23 fixtures + 200 random jobs (~20 s);
                               # ConvI8RtlFixtures: the fixtures are int8_spec's;
                               # ConvI8RtlDsp: cv8_mac_chain against Vivado's DSP48E2 model;
                               # ConvI8RtlDriver: the driver's register table vs the RTL
@@ -58,9 +59,10 @@ pattern, the geometry contract, the sweep order and the m_axi bus parameters.
 
 | offset | register |
 |---|---|
-| 0xE0 | fmt: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16 |
+| 0xE0 | fmt: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16, b3 y int8 blocked along pixels |
 | 0xE8 | xpad: a tap outside the input, in the widened domain.  0, or −128 · 2^7 = −16384 for an offset (unsigned, `u − 128`) static x |
 | 0xF0 / 0xF4 | d: the δ plane of a blocked x |
+| 0xF8 / 0xFC | dy: the δ plane of a blocked y |
 
 `bias` (0x28) now addresses the per-channel parameter records, which are always read;
 `has_bias` (0xB8) is ignored.
@@ -76,6 +78,13 @@ pattern, the geometry contract, the sweep order and the m_axi bus parameters.
   bias is the accumulator's seed: it includes the offset of an unsigned x
   (`int8_spec.offset_bias`).
 - **y:** NCHW, or with the y channel pattern, int8 or int16.  Only y's bytes are written.
+- **A blocked y** (fmt b3, int8): every 32 consecutive pixels of a channel's plane share a
+  shift d.  Its byte is at `dy + e / 32`, e being the block's first element in y, so the
+  δ plane follows y's layout at 1/32 resolution.
+  - For the attention's P·V merged into `[T][H·HD]` by the y pattern, that is
+    `[T][H·HD/32]`: MatmulKernel8's A layout for the o_proj.
+  - The contract: every shift ≥ 8; every plane's start (`y_base`), and every chunk's
+    first pixel (out_w), a multiple of 32.  A plane's last block may be short.
 
 **Arithmetic:**
 
@@ -83,6 +92,9 @@ pattern, the geometry contract, the sweep order and the m_axi bus parameters.
           xpad for a tap outside the input
     acc = bias + Σ_taps x' · w             (40 bits, wrapping)
     y   = sat(rne(acc / 2^s))              (per output channel; s ≤ 39, a larger one acts as 40)
+    blocked y: per block, d = the largest d in [0, 7] at which every rne(acc / 2^(s − d))
+               fits int8 (none: 0, saturated); y = sat(rne(acc / 2^(s − d)))
+               — int8_spec.requant_blocked
 
 A depthwise conv sums each channel's own taps.  Its x is best static: a per-channel
 exponent folds into the channel's shift (`dwc`, INT8_PLAN §9.7).
@@ -131,6 +143,16 @@ differences:
   - A byte transposer of 16 banks at `{buffer, channel, word}`.  Byte b of channel
     m1's run is in bank `(m1 + b) mod 16` (int8) or `(2 (m1 mod 8) + b) mod 16` (int16).
   - The emitter rotates each word onto the run's byte alignment in y.
+  - **A blocked y** reads each segment twice:
+    - **Scan pass:** its groups take the floor shift s − 8 through the requantizer, which
+      then marks each element's largest fitting d.  From `t = floor(acc / 2^(s − 8))`,
+      d fits when `−257 · 2^(7−d) ≤ t ≤ 255 · 2^(7−d) − 1`.
+    - A per-(channel, block) minimum folds them into `bkd[buffer][channel][block]`
+      (2 × 16 × 8 × 3 bits).  An element that fits at no shift makes the block's d 0.
+    - **Output pass:** it starts 12 cycles after the scan's last read, once the scan's
+      last groups have landed, and rounds at s − d.
+    - The emitter follows each channel's y run with its δ run, the segment's block bytes
+      at `dy + e / 32`; the y writer takes the base from the run's `dl` flag.
 - **y writer (`cv8_ywriter`):** runs and lanes in bytes, a strobe per byte.
 
 ## Performance
@@ -161,14 +183,14 @@ and weight bytes matter more: ConvKernel's x path is what the CCI throttles
 xck26-sfvc784-2LV-c, out of context (`make synth_conv_i8_rtl`; Vivado 2025.2, place and
 route at 3.333 ns, 2026-11-24):
 
-| | ConvKernel8 | ConvKernel (AREA_PLAN §6) |
-|---|---:|---:|
-| LUT (of which LUTRAM) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
-| FF | 36.4 k | 36.2 k |
-| BRAM tiles | 46 (6 RAMB36 + 80 RAMB18) | 60 |
-| URAM | 50 | 48 |
-| DSP48E2 | 518 | 518 |
-| WNS at 300 MHz | +0.031 ns | +0.001 ns |
+| | ConvKernel8 (steps 1 + 2a) | step 1 | ConvKernel (AREA_PLAN §6) |
+|---|---:|---:|---:|
+| LUT (of which LUTRAM) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
+| FF | 37.9 k | 36.4 k | 36.2 k |
+| BRAM tiles | 46 (6 RAMB36 + 80 RAMB18) | 46 | 60 |
+| URAM | 50 | 50 | 48 |
+| DSP48E2 | 518 | 518 | 518 |
+| WNS at 300 MHz | +0.050 ns | +0.031 ns | +0.001 ns |
 
 **The first run missed by −0.204 ns.**  Three paths were too long:
 - the x loader's column select, from the column counter through an adder into the row
@@ -185,6 +207,15 @@ The fixes:
 The worst paths are now once-per-job or once-per-run arithmetic: the job FSM's ow-tile
 width, the x loader's run issue.
 
+**The blocked output (step 2a)** first missed by −1.19 ns: the group select, the block
+shift's lookup, the subtract and the rounding mask's decoder in one cycle.  The fixes:
+- the block shifts are looked up at stage 3, from the request (`bd4`, held with a
+  two-cycle pixel's word);
+- the requantizer has a fifth stage, RP, for the effective shift.
+
+**Its 3.3 k LUTs** are the scan's eight fits-comparisons per lane, the 768-bit block-shift
+file with its read muxes, and the δ word.
+
 **Where the extra LUTs are:**
 - the drain's requantizer (eight 42-bit lanes);
 - the 17 row buffers and the widening;
@@ -197,24 +228,31 @@ accumulators take 2 more URAM.
 ## Verification
 
 - **`TestConvI8Rtl`:**
-  - the 19 fixtures of `scripts/gen_fixtures.py`:
+  - the 23 fixtures of `scripts/gen_fixtures.py`:
     - layers built as the studies build them (`encode_weights`, `block_round_float`
       along channels, the output exponent from the result);
     - three raw ones: every shift 0–39, saturation, full-range biases;
     - shapes: standard and depthwise, the int16 stems, an unsigned x with `xpad`,
       dilation, a MatMul-on-ConvKernel shape, a batch, ow-tiles, m-groups, a 7 × 7
       depthwise (n_pos 49), the y pattern;
+    - four blocked outputs through `requant_blocked`: two P·V shapes (one merged by the
+      y pattern), a 3 × 3 conv, two segments of a channel;
   - 200 random jobs.
   - On 2026-11-24, 2 400 random jobs passed by hand, with every format and `xpad`
     choice: seeds 1–4 with random timing (2–4 with random reset state), 11 slow,
     12 fast.
   - After the timing fixes, 1 600 more passed: seeds 31 and 41 with random timing
     (41 with random reset state), 42 slow.
+  - With the blocked output (a quarter of the jobs aim at it, about a tenth qualify),
+    2 600 more passed: seeds 51, 52 and 61 with random timing (61 with random reset
+    state), 62 slow, 63 fast.
 - **`ConvI8RtlDsp`:** 199 899 cycles, 0 mismatches.
 - **Found on the way:**
   - the `xpad` flag a cycle early: the last pair's pixel 0 took the next beat's flag;
   - `ceil(n_pos / 16)` overflowing 6 bits at n_pos = 49, which made a 256-beat weight
-    burst cross 4 KiB.
+    burst cross 4 KiB;
+  - the scan's "fits at no shift" encoded as 8, which the block minimum ignored (the spec:
+    such a block takes d = 0).
 - **Not yet:** netlist equivalence (`tools/neteq`), a block design, the board.
 
 ## Source files
