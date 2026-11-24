@@ -46,7 +46,9 @@ package ro8_pkg;
   localparam logic [3:0] OP_COPY = 4'd1, OP_ADDX = 4'd2, OP_DEQUANT = 4'd3, OP_MULACT = 4'd4,
                          OP_NORM = 4'd5, OP_ROPE = 4'd6, OP_XPOSE = 4'd7, OP_TLOAD = 4'd8,
                          OP_FOLD = 4'd9, OP_GATE = 4'd10;
-  localparam logic [1:0] K_I16 = 2'd0, K_I32 = 2'd1, K_F32 = 2'd2;
+  // K_I8 (INT8_PLAN §10.10): C of the stream ops and ROPE as bytes saturated to [-127, 127];
+  // TRANSPOSE with A = C = K_I8 moves bytes
+  localparam logic [1:0] K_I16 = 2'd0, K_I32 = 2'd1, K_F32 = 2'd2, K_I8 = 2'd3;
   // Flags (register op bits).
   localparam int F_B_EN = 12, F_P_BCAST = 13, F_P_KEEP = 14, F_RELU = 15, F_NORM_LN = 16, F_SCALE = 17;
 
@@ -90,6 +92,13 @@ package ro8_pkg;
     if (x > 64'sd32767)  return 16'h7FFF;
     if (x < -64'sd32768) return 16'h8000;
     return x[15:0];
+  endfunction
+
+  // the int8 kind: symmetric, so the bytes serve as either ConvKernel8 operand
+  function automatic logic [7:0] sat8(input logic signed [63:0] x);
+    if (x > 64'sd127)  return 8'h7F;
+    if (x < -64'sd127) return 8'h81;
+    return x[7:0];
   endfunction
 
   function automatic logic [31:0] sat32(input logic signed [63:0] x);

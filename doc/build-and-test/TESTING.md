@@ -244,9 +244,10 @@ its lint.
 RowOpsKernel8 (`kernels/rowops_i8_rtl/`,
 [ROWOPS_I8_RTL_KERNEL](../kernels/ROWOPS_I8_RTL_KERNEL.md)), a copy of the RTL
 RowOpsKernel for the 8-bit build: `TestRowOpsI8Rtl` runs the RTL RowOpsKernel's fixtures,
-300 random cases and 300 random descriptor chains against the same oracle
-(`tb/verilator/rowops_ref.h`); `RowOpsI8RtlDriver` checks the driver's register table;
-`make lint_rowops_i8_rtl` is its lint.
+its own 19 int8 fixtures (`scripts/gen_fixtures.py`: the C kind `K_I8`), 300 random cases
+and 300 random descriptor chains against the same oracle (`tb/verilator/rowops_ref.h`);
+`RowOpsI8RtlFixtures` regenerates the int8 fixtures and compares; `RowOpsI8RtlDriver`
+checks the driver's register table; `make lint_rowops_i8_rtl` is its lint.
 
 PoolingKernel8 (`kernels/pool_i8_rtl/`,
 [POOL_I8_RTL_KERNEL](../kernels/POOL_I8_RTL_KERNEL.md)), a copy of the RTL PoolingKernel

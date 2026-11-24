@@ -25,8 +25,9 @@
 // fixtures: DIR/chains/manifest.txt + chain_NN_{mem,out}.hex (one segment).
 //
 // Usage:
-//   Vtb [--fixtures DIR] [--random N] [--chains N] [--seed S] [--timing fast|rand|slow]
+//   Vtb [--fixtures DIR]... [--random N] [--chains N] [--seed S] [--timing fast|rand|slow]
 //       [--case "op n c1 c2 [mode]"] [--perf] [--quiet] [--max-cycles N] [--trace FILE]
+// (--fixtures repeats: the RTL RowOpsKernel's set and the int8 set of scripts/gen_fixtures.py.)
 // (--case: an op code with the kinds / flags in its upper bits as the register
 // takes them; strides, parameters and data are chosen as for a random case.)
 // The single jobs (fixtures, --case, --perf, --random) run first, then the chains.
@@ -116,7 +117,7 @@ struct Chain {
 };
 
 static uint64_t round16(uint64_t b) { return (b + 15) & ~15ull; }
-static int kbytes(ro::Kind k) { return k == ro::I16 ? 2 : 4; }
+static int kbytes(ro::Kind k) { return k == ro::I8 ? 1 : k == ro::I16 ? 2 : 4; }
 
 // bytes of a stream from its base to the end of its last row's last word
 static uint64_t stream_extent(const ro::Job& j, uint64_t s1, uint64_t s2, uint64_t row_bytes) {
@@ -144,10 +145,11 @@ static void extents(Case& t) {
   }
   if (op == ro::XPOSE) {
     const uint32_t R = j.aux & 15, L = j.n;
-    t.ra.bytes = stream_extent(j, j.a_s1, j.a_s2, 0) + (uint64_t)(R ? R - 1 : 0) * j.b_s1 + round16(2ull * L);
+    const uint64_t eb = j.ck() == ro::I8 ? 1 : 2;               // bytes, or int16 elements
+    t.ra.bytes = stream_extent(j, j.a_s1, j.a_s2, 0) + (uint64_t)(R ? R - 1 : 0) * j.b_s1 + round16(eb * L);
     t.rb.bytes = 0;
     t.rc.bytes = (j.n && j.c1 && j.c2) ? ((uint64_t)(j.c2 - 1) * j.c_s2 + (uint64_t)(j.c1 - 1) * j.c_s1 +
-                                          (uint64_t)(L ? L - 1 : 0) * j.b_s2 + 2ull * R + 15) & ~15ull : 0;
+                                          (uint64_t)(L ? L - 1 : 0) * j.b_s2 + eb * R + 15) & ~15ull : 0;
     t.rp.bytes = 0;
     return;
   }
@@ -156,7 +158,8 @@ static void extents(Case& t) {
     t.rb.bytes = stream_extent(j, j.b_s1, j.b_s2, 8ull * (j.aux & 0xFFF));
   else
     t.rb.bytes = j.b_en() ? stream_extent(j, j.b_s1, j.b_s2, (uint64_t)kbytes(j.bk()) * j.n) : 0;
-  const ro::Kind ck = (op == ro::NORM || op == ro::ROPE) ? ro::I16 : j.ck();
+  // NORM writes int16; ROPE int16 or int8 (K_I8)
+  const ro::Kind ck = (op == ro::NORM || (op == ro::ROPE && j.ck() != ro::I8)) ? ro::I16 : j.ck();
   t.rc.bytes = stream_extent(j, j.c_s1, j.c_s2, (uint64_t)kbytes(ck) * j.n);
   t.rp.bytes = (op == ro::XPOSE) ? 0 : (j.p_bcast() ? 16 : 16ull * j.n);
 }
@@ -579,9 +582,12 @@ static void place(Case& t, std::mt19937& rng) {
   t.j.b = next(t.rb.bytes + 64);
   t.j.c = next(t.rc.bytes + 64);
   t.j.p = next(t.rp.bytes + 64);
-  // scattered granules may start anywhere (2-byte aligned); a contiguous run is a regular
-  // row geometry and needs the 16-byte alignment
-  if (t.j.code() == ro::XPOSE && t.j.b_s2 != 2 * (t.j.aux & 15)) t.j.c += 2 * (rng() % 8);
+  // scattered granules may start anywhere (2-byte aligned; bytes: any byte); a contiguous run
+  // is a regular row geometry and needs the 16-byte alignment
+  if (t.j.code() == ro::XPOSE) {
+    const uint32_t eb = t.j.ck() == ro::I8 ? 1 : 2;
+    if (t.j.b_s2 != eb * (t.j.aux & 15)) t.j.c += eb * (rng() % (16 / eb));
+  }
 }
 
 static uint32_t opword(uint32_t code, ro::Kind ak, ro::Kind bk, ro::Kind ck, bool ben, bool bcast,
@@ -623,8 +629,10 @@ static Case random_case(std::mt19937& rng, bool small = false) {
   t.params.assign(np, ro::Param{});
 
   if (code == ro::ADDX || code == ro::COPY) {
+    // C: int32, int16 or int8 (K_I8, INT8_PLAN §10.10)
+    const uint32_t cpick = U(0, 2);
     const ro::Kind ak = U(0, 1) ? ro::I32 : ro::I16, bk = U(0, 1) ? ro::I32 : ro::I16,
-                   ck = U(0, 1) ? ro::I32 : ro::I16;
+                   ck = cpick == 0 ? ro::I32 : cpick == 1 ? ro::I16 : ro::I8;
     const bool ben = code == ro::ADDX && U(0, 5) != 0;
     const bool relu = U(0, 3) == 0;
     // SCALE (RPU_PLAN §14.3): the sum times G inside the contract, |S| < 2^31 and
@@ -659,27 +667,29 @@ static Case random_case(std::mt19937& rng, bool small = false) {
     j.a_s1 = stride((uint64_t)kbytes(ak) * j.n); j.a_s2 = block_stride(j.a_s1);
     j.c_s1 = stride(4ull * j.n); j.c_s2 = block_stride(j.c_s1);
   } else if (code == ro::MULACT) {
-    j.op = opword(code, ro::I16, ro::I16, ro::I16, true, bcast);
+    const ro::Kind ck = U(0, 2) == 0 ? ro::I8 : ro::I16;      // int8: outputs ~8 bits coarser
+    j.op = opword(code, ro::I16, ro::I16, ck, true, bcast);
     for (auto& p : t.params) {
-      const uint32_t fg = U(8, 14), fu = U(8, 15), fo = U(5, 12);
+      const uint32_t fg = U(8, 14), fu = U(8, 15), fo = U(5, 12) - (ck == ro::I8 ? 5 : 0);
       p.sh_a = 14 - fg;
       p.sh_c = 20 + fu - fo;
     }
     j.a_s1 = stride(2ull * j.n); j.a_s2 = block_stride(j.a_s1);
     j.b_s1 = stride(2ull * j.n); j.b_s2 = block_stride(j.b_s1);
-    j.c_s1 = stride(2ull * j.n); j.c_s2 = block_stride(j.c_s1);
+    j.c_s1 = stride((uint64_t)kbytes(ck) * j.n); j.c_s2 = block_stride(j.c_s1);
   } else if (code == ro::GATE) {
     // tanh(a << sh_a) * sigma(b << sh_b) (RPU_PLAN §14.3): the shifts up to 16 (a << sh_a
     // within int32, the contract), the output shift around 48 - f_out (saturating below 33)
-    j.op = opword(code, ro::I16, ro::I16, ro::I16, true, bcast);
+    const ro::Kind ck = U(0, 2) == 0 ? ro::I8 : ro::I16;
+    j.op = opword(code, ro::I16, ro::I16, ck, true, bcast);
     for (auto& p : t.params) {
       p.sh_a = U(0, 2) ? U(4, 7) : U(0, 16);
       p.sh_b = U(0, 2) ? U(3, 6) : U(0, 16);
-      p.sh_c = U(0, 2) ? U(36, 42) : U(26, 52);
+      p.sh_c = U(0, 2) ? U(36, 42) + (ck == ro::I8 ? 6 : 0) : U(26, 52);
     }
     j.a_s1 = stride(2ull * j.n); j.a_s2 = block_stride(j.a_s1);
     j.b_s1 = stride(2ull * j.n); j.b_s2 = block_stride(j.b_s1);
-    j.c_s1 = stride(2ull * j.n); j.c_s2 = block_stride(j.c_s1);
+    j.c_s1 = stride((uint64_t)kbytes(ck) * j.n); j.c_s2 = block_stride(j.c_s1);
   } else if (code == ro::NORM) {
     const bool ln = U(0, 1);
     const ro::Kind ak = U(0, 1) ? ro::I32 : ro::I16;
@@ -712,7 +722,8 @@ static Case random_case(std::mt19937& rng, bool small = false) {
     const uint32_t HD = 16 * U(1, 8);                       // a multiple of 16 (the contract)
     j.n = HD * U(1, std::max<uint32_t>(1, std::min<uint32_t>(small ? 4 : 16, 4096 / HD)));
     t.params.assign(bcast ? 1 : j.n, ro::Param{});
-    j.op = opword(code, ro::I16, ro::I32, ro::I16, true, bcast);
+    const ro::Kind ck = U(0, 1) ? ro::I8 : ro::I16;            // q / k into the int8 caches
+    j.op = opword(code, ro::I16, ro::I32, ck, true, bcast);
     j.aux = HD;
     std::vector<int> fx(j.n);
     for (uint32_t c = 0; c < j.n; c++) fx[c] = bcast ? 12 : (int)U(9, 15);
@@ -722,11 +733,11 @@ static Case random_case(std::mt19937& rng, bool small = false) {
       const int fp = std::max(fx[c], f_rot);
       t.params[c].sh_a = (uint8_t)(fp - fx[c]);
       t.params[c].sh_b = (uint8_t)(fp - f_rot);
-      t.params[c].sh_c = (uint8_t)(fp + 23 - (int)U(5, 9));
+      t.params[c].sh_c = (uint8_t)(fp + 23 - (int)U(5, 9) + (ck == ro::I8 ? (int)U(5, 9) : 0));
     }
     j.a_s1 = stride(2ull * j.n); j.a_s2 = block_stride(j.a_s1);
     j.b_s1 = stride(8ull * HD);  j.b_s2 = block_stride(j.b_s1);
-    j.c_s1 = stride(2ull * j.n); j.c_s2 = block_stride(j.c_s1);
+    j.c_s1 = stride((uint64_t)kbytes(ck) * j.n); j.c_s2 = block_stride(j.c_s1);
   } else if (code == ro::FOLD) {
     // TtsPrep's shapes and their edges: rows of W = n columns w0 apart from s0 (halos,
     // negative starts), windows inside / across / outside the rows, reversed channels,
@@ -755,16 +766,18 @@ static Case random_case(std::mt19937& rng, bool small = false) {
     t.params.clear();
   } else {                                                      // XPOSE
     const uint32_t R = U(1, 8);
-    j.n = shape <= 1 ? U(1, 16) : U(1, small ? 160 : 512);
+    const ro::Kind ek = U(0, 2) == 0 ? ro::I8 : ro::I16;       // bytes (the int8 K image) or int16
+    const uint32_t eb = kbytes(ek);
+    j.n = shape <= 1 ? U(1, eb == 1 ? 32 : 16) : U(1, small ? 160 : eb == 1 ? 1024 : 512);
     j.c1 = U(1, 6); j.c2 = U(1, 3);
-    j.op = opword(code, ro::I16, ro::I16, ro::I16, false, false);
+    j.op = opword(code, ek, ro::I16, ek, false, false);
     j.aux = R;
-    j.b_s1 = stride(2ull * j.n);                                // the tile's source rows
+    j.b_s1 = stride((uint64_t)eb * j.n);                        // the tile's source rows
     j.a_s1 = (uint32_t)(j.b_s1 * R + 16 * U(0, 2));
     j.a_s2 = block_stride(j.a_s1);
     const bool contiguous = U(0, 1);
-    j.b_s2 = contiguous ? 2 * R : 2 * R + 2 * U(0, 6);          // granule stride (bytes)
-    j.c_s1 = (uint32_t)round16((uint64_t)j.b_s2 * j.n + 2 * R) + 16 * U(0, 1);
+    j.b_s2 = contiguous ? eb * R : eb * R + eb * U(0, 6);       // granule stride (bytes)
+    j.c_s1 = (uint32_t)round16((uint64_t)j.b_s2 * j.n + eb * R) + 16 * U(0, 1);
     j.c_s2 = block_stride(j.c_s1);
     t.params.clear();
   }
@@ -784,7 +797,7 @@ static void fixup_strides(Case& t) {
   if (j.a_s1 < rb(j.ak())) j.a_s1 = rb(j.ak());
   if (op == ro::ROPE) { if (j.b_s1 < round16(8ull * (j.aux & 0xFFF))) j.b_s1 = (uint32_t)round16(8ull * (j.aux & 0xFFF)); }
   else if (j.b_s1 < rb(j.bk())) j.b_s1 = rb(j.bk());
-  const ro::Kind ck = (op == ro::NORM || op == ro::ROPE) ? ro::I16 : j.ck();
+  const ro::Kind ck = (op == ro::NORM || (op == ro::ROPE && j.ck() != ro::I8)) ? ro::I16 : j.ck();
   if (j.c_s1 < rb(ck)) j.c_s1 = rb(ck);
   if (j.a_s2 < (uint64_t)j.a_s1 * j.c1) j.a_s2 = j.a_s1 * j.c1;
   if (j.b_s2 < (uint64_t)j.b_s1 * j.c1) j.b_s2 = j.b_s1 * j.c1;
@@ -1099,7 +1112,8 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
 
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
-  std::string fixtures, trace, timing = "rand", only;
+  std::vector<std::string> fixture_dirs;          // --fixtures, repeatable (the int16 and int8 sets)
+  std::string trace, timing = "rand", only;
   std::vector<std::string> one_cases;
   int n_random = 0, n_chains = 0;
   unsigned seed = 1;
@@ -1108,7 +1122,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&] { if (i + 1 >= argc) tb_fatal("missing value for %s", a.c_str()); return std::string(argv[++i]); };
-    if (a == "--fixtures") fixtures = next();
+    if (a == "--fixtures") fixture_dirs.push_back(next());
     else if (a == "--random") n_random = std::stoi(next());
     else if (a == "--chains") n_chains = std::stoi(next());
     else if (a == "--seed") seed = (unsigned)std::stoul(next());
@@ -1151,8 +1165,8 @@ int main(int argc, char** argv) {
   tb.reset();
 
   std::vector<Case> cases;
-  if (!fixtures.empty())
-    for (auto& t : load_fixtures(fixtures)) cases.push_back(std::move(t));
+  for (const auto& dir : fixture_dirs)
+    for (auto& t : load_fixtures(dir)) cases.push_back(std::move(t));
   for (const auto& one_case : one_cases) {
     // a random case of the given op code / kinds / flags, with the given shape
     std::istringstream is(one_case);
@@ -1226,8 +1240,8 @@ int main(int argc, char** argv) {
   for (int i = 0; i < n_random; i++) cases.push_back(random_case(crng));
 
   std::vector<Chain> chains;
-  if (!fixtures.empty())
-    for (auto& c : load_chain_fixtures(fixtures)) chains.push_back(std::move(c));
+  for (const auto& dir : fixture_dirs)
+    for (auto& c : load_chain_fixtures(dir)) chains.push_back(std::move(c));
   if (perf) {
     chains.push_back(perf_chain(chrng));
     chains.push_back(perf_chain_dequant(chrng));
@@ -1244,15 +1258,15 @@ int main(int argc, char** argv) {
   // the oracle builds; with fixtures, checked against the Python specification's tables.hex.
   {
     Case t = tload_case();
-    if (!fixtures.empty()) {
-      std::ifstream f(fixtures + "/tables.hex");
+    for (const auto& dir : fixture_dirs) {
+      std::ifstream f(dir + "/tables.hex");
       if (f) {
         std::vector<uint8_t> ref;
         std::string line;
         while (std::getline(f, line))
           for (size_t i = 0; i + 1 < line.size(); i += 2)
             ref.push_back((uint8_t)std::stoul(line.substr(i, 2), nullptr, 16));
-        if (ref != t.ra.img) tb_fatal("%s/tables.hex differs from the oracle's table image", fixtures.c_str());
+        if (ref != t.ra.img) tb_fatal("%s/tables.hex differs from the oracle's table image", dir.c_str());
       }
     }
     set_timing(perf ? "fast" : timing, crng);

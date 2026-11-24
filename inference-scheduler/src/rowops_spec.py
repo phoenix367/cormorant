@@ -37,6 +37,7 @@ import numpy as np
 
 I16_LO, I16_HI = -32768, 32767
 I32_LO, I32_HI = -2147483648, 2147483647
+I8_LO, I8_HI = -127, 127  # RowOpsKernel8's int8 outputs (K_I8): symmetric, as ConvKernel8's weights
 P1_BITS = 24          # the normalised value (x - mu) / sigma is kept at 2^-24
 BQ_BITS = 20          # beta as an int22 at 2^-20 (the parameter block's Bq')
 RM_BITS = 47          # rsqrt mantissa: 1/sqrt(Dm) * 2^47 for Dm in [2^30, 2^32)
@@ -58,6 +59,15 @@ def rne_shr(v, k: int):
 
 def sat16(v):
     return np.clip(v, I16_LO, I16_HI)
+
+
+def sat8(v):
+    """An int8 output (C kind K_I8, RowOpsKernel8 only; doc/plans/INT8_PLAN.md §10.10): the
+    op's int16 (or int32) result saturated again to [-127, 127].  The op's rounding is the
+    same (its shifts place the result at the int8 exponent), and saturations nest, so this
+    is the value saturated once; ReLU commutes with it.  Symmetric, so the bytes serve as
+    either ConvKernel8 operand (its weights are in [-127, 127])."""
+    return np.clip(v, I8_LO, I8_HI)
 
 
 def mul_shr_floor(a, m: int, k: int):
@@ -560,6 +570,7 @@ OP_COPY, OP_ADDX, OP_DEQUANT, OP_MULACT, OP_NORM, OP_ROPE, OP_XPOSE, OP_TLOAD = 
 OP_FOLD = 9
 OP_GATE = 10                  # RPU_PLAN §14.3
 K_I16, K_I32, K_F32 = 0, 1, 2
+K_I8 = 3                      # RowOpsKernel8: int8 C of the stream ops and ROPE, TRANSPOSE's bytes (sat8)
 F_B_EN, F_P_BCAST, F_P_KEEP, F_RELU, F_NORM_LN = 1 << 12, 1 << 13, 1 << 14, 1 << 15, 1 << 16
 F_SCALE = 1 << 17             # COPY / ADDX: the sum times G before the rounding (RPU_PLAN §14.3)
 N_MAX = 4096                  # elements per row
@@ -616,11 +627,12 @@ def table_image() -> bytes:
     return bytes(img)
 
 
-__all__ = ("rne_shr", "rne_shr_vec", "sat16", "mul_shr_floor", "rsqrt_bf", "rsqrt_table", "norm_params", "beta_bits",
+__all__ = ("rne_shr", "rne_shr_vec", "sat16", "sat8", "I8_LO", "I8_HI", "mul_shr_floor", "rsqrt_bf",
+           "rsqrt_table", "norm_params", "beta_bits",
            "rms_norm", "layer_norm", "rope_tables_raw", "rope", "sigmoid_table", "silu_q", "silu_mul",
            "bias_bits", "quant_bias", "BIAS_EXTRA", "bias_exp", "bias_params", "bias_round",
            "OP_COPY", "OP_ADDX", "OP_DEQUANT", "OP_MULACT", "OP_NORM", "OP_ROPE", "OP_XPOSE", "OP_TLOAD",
            "OP_FOLD", "FOLD_K", "FOLD_M_MAX", "FOLD_S_MAX", "FOLD_W_MAX", "fold_elem", "fold_recip",
            "fold_divisor", "fold", "fold_aux",
-           "K_I16", "K_I32", "K_F32", "F_B_EN", "F_P_BCAST", "F_P_KEEP", "F_RELU", "F_NORM_LN", "N_MAX",
+           "K_I16", "K_I32", "K_F32", "K_I8", "F_B_EN", "F_P_BCAST", "F_P_KEEP", "F_RELU", "F_NORM_LN", "N_MAX",
            "PARAM_BYTES", "TABLE_BYTES", "TABLE_WORDS", "opword", "param_block", "table_image")

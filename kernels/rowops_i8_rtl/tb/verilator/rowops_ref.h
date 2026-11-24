@@ -16,6 +16,10 @@
 // A descriptor chain (ROWOPS_RTL_KERNEL.md §1.6) is its jobs in order, each on the
 // memory as the previous ones left it (run_chain); the parameter RAM the unit keeps
 // between jobs and chains (P_KEEP) is modelled by PState.
+//
+// The int8 C kind I8 (INT8_PLAN §10.10, rowops_spec.sat8): the stream ops and ROPE
+// write their result saturated to [-127, 127], 16 bytes a word; TRANSPOSE with C = I8
+// moves bytes (rows of L bytes, granules of R bytes).
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -36,7 +40,7 @@ using i128 = __int128;
 
 enum Op : uint32_t { COPY = 1, ADDX = 2, DEQUANT = 3, MULACT = 4, NORM = 5, ROPE = 6, XPOSE = 7, TLOAD = 8,
                      FOLD = 9, GATE = 10 };
-enum Kind : uint32_t { I16 = 0, I32 = 1, F32 = 2 };
+enum Kind : uint32_t { I16 = 0, I32 = 1, F32 = 2, I8 = 3 };
 enum Flag : uint32_t { F_B_EN = 1u << 12, F_P_BCAST = 1u << 13, F_P_KEEP = 1u << 14,
                        F_RELU = 1u << 15, F_NORM_LN = 1u << 16, F_SCALE = 1u << 17 };
 
@@ -101,8 +105,8 @@ struct Mem {
     return (int32_t)((uint32_t)rd8(a) | ((uint32_t)rd8(a + 1) << 8) | ((uint32_t)rd8(a + 2) << 16) |
                      ((uint32_t)rd8(a + 3) << 24));
   }
-  i64 elem(u64 a, Kind k) const { return k == I16 ? rd16(a) : rd32(a); }
-  static int bytes(Kind k) { return k == I16 ? 2 : 4; }
+  i64 elem(u64 a, Kind k) const { return k == I8 ? (int8_t)rd8(a) : k == I16 ? rd16(a) : rd32(a); }
+  static int bytes(Kind k) { return k == I8 ? 1 : k == I16 ? 2 : 4; }
 };
 
 struct Write { u64 addr; std::vector<uint8_t> bytes; };
@@ -118,6 +122,7 @@ inline i128 rne_shr(i128 x, int k) {
 }
 inline i64 sat16(i128 x) { return x > 32767 ? 32767 : x < -32768 ? -32768 : (i64)x; }
 inline i64 sat32(i128 x) { return x > 2147483647 ? 2147483647 : x < -2147483648LL ? -2147483648LL : (i64)x; }
+inline i64 sat8(i128 x) { return x > 127 ? 127 : x < -127 ? -127 : (i64)x; }   // the I8 kind: symmetric
 
 inline const std::vector<uint32_t>& rsqrt_table() {
   static std::vector<uint32_t> t;
@@ -327,15 +332,17 @@ inline std::vector<Write> run(const Job& j, const Mem& m, PState* ps = nullptr) 
             i128 s = ((i128)x << q.sh_a) + ((i128)y << q.sh_b) + ((i128)q.bq << j.bq_sh);
             // SCALE (RPU_PLAN §14.3): S * G before the rounding (|S| < 2^31, 0 <= G < 2^25)
             i128 v = rne_shr(j.scale() ? s * (i128)q.g : s, q.sh_c);
-            r = ck == I16 ? sat16(v) : sat32(v);
+            r = ck == I16 ? sat16(v) : ck == I8 ? sat8(v) : sat32(v);
             if (j.relu() && r < 0) r = 0;
           } else if (op == DEQUANT) {
             r = (i64)float_bits(x, q.sh_c);
           } else if (op == GATE) {
             r = gate_q(x, y, q);
+            if (ck == I8) r = sat8(r);
           } else {                                          // MULACT
             i64 gv = x << q.sh_a;
             r = sat16(rne_shr((i128)silu_q(gv) * y, q.sh_c));
+            if (ck == I8) r = sat8(r);
           }
           vals[c] = r;
         }
@@ -390,9 +397,9 @@ inline std::vector<Write> run(const Job& j, const Mem& m, PState* ps = nullptr) 
           i64 cs = m.rd32(rb + 4ull * d), sn = m.rd32(rb + 4ull * (HD + d));
           i64 rot = d < half ? -x[c + half] : x[c - half];
           i128 s = (((i128)x[c] * cs) << q.sh_a) + (((i128)rot * sn) << q.sh_b);
-          vals[c] = sat16(rne_shr(s, q.sh_c));
+          vals[c] = ck == I8 ? sat8(rne_shr(s, q.sh_c)) : sat16(rne_shr(s, q.sh_c));
         }
-        out.push_back(row_write(rc, vals, I16));
+        out.push_back(row_write(rc, vals, ck == I8 ? I8 : I16));
       }
     return out;
   }
@@ -400,22 +407,24 @@ inline std::vector<Write> run(const Job& j, const Mem& m, PState* ps = nullptr) 
   if (op == XPOSE) {
     const uint32_t R = j.aux & 15, L = n;
     if (R == 0 || R > 8) return out;
+    const Kind ek = ck == I8 ? I8 : I16;            // bytes, or int16 elements
+    const u64 eb = (u64)Mem::bytes(ek);
     for (u64 i2 = 0; i2 < j.c2; i2++)
       for (u64 i1 = 0; i1 < j.c1; i1++) {
         const u64 ta = j.a + i2 * j.a_s2 + i1 * j.a_s1;
         const u64 tc = j.c + i2 * j.c_s2 + i1 * j.c_s1;
-        if (j.b_s2 == 2 * R) {
+        if (j.b_s2 == eb * R) {
           // contiguous granules: the tile is one run of L * R elements written as whole
           // words, the lanes past the last element zero (the stream ops' contract)
           Write w{tc, {}};
           for (uint32_t d = 0; d < L; d++)
-            for (uint32_t r = 0; r < R; r++) put(w.bytes, m.rd16(ta + (u64)r * j.b_s1 + 2ull * d), I16);
+            for (uint32_t r = 0; r < R; r++) put(w.bytes, m.elem(ta + (u64)r * j.b_s1 + eb * d, ek), ek);
           w.bytes.resize((w.bytes.size() + 15) & ~size_t(15), 0);
           out.push_back(std::move(w));
         } else
           for (uint32_t d = 0; d < L; d++) {
             Write w{tc + (u64)d * j.b_s2, {}};
-            for (uint32_t r = 0; r < R; r++) put(w.bytes, m.rd16(ta + (u64)r * j.b_s1 + 2ull * d), I16);
+            for (uint32_t r = 0; r < R; r++) put(w.bytes, m.elem(ta + (u64)r * j.b_s1 + eb * d, ek), ek);
             out.push_back(std::move(w));
           }
       }

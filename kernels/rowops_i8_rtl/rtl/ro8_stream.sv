@@ -37,6 +37,9 @@
 //   register, s17 the product or COPY / ADDX's sum (carried from s5),
 //   s18 - s19 the rounding, s20 saturation, relu -> pack.  DEQUANT's float
 //   is carried to s20 so every op leaves in order.
+//
+// C kind K_I8 (INT8_PLAN §10.10; not DEQUANT): s20 saturates to [-127, 127]
+// (rowops_spec.sat8) and the pack puts four groups in a word.
 // ---------------------------------------------------------------------------
 module ro8_stream
   import ro8_pkg::*;
@@ -80,7 +83,7 @@ module ro8_stream
   localparam int FW   = $clog2(CF_D);
 
   // Job constants -------------------------------------------------------------------------
-  logic        k_a32, k_b32, k_c16, k_s16, k_ben, k_relu, k_mul, k_deq, k_gate, k_scale, k_alt;
+  logic        k_a32, k_b32, k_c16, k_c8, k_s16, k_ben, k_relu, k_mul, k_deq, k_gate, k_scale, k_alt;
   logic [5:0]  k_bqsh;
   logic [31:0] k_n;
   always_ff @(posedge clk)
@@ -88,6 +91,7 @@ module ro8_stream
       k_a32   <= (ak == K_I32);
       k_b32   <= b_en && (bk == K_I32);
       k_c16   <= (ck == K_I16);
+      k_c8    <= (ck == K_I8) && (op != OP_DEQUANT);
       k_s16   <= (ck == K_I16) || (op == OP_MULACT) || (op == OP_GATE);   // sat16 at s20
       k_ben   <= b_en;
       k_relu  <= relu && (op != OP_MULACT) && (op != OP_GATE);          // COPY / ADDX
@@ -426,7 +430,8 @@ module ro8_stream
       c19  <= c18;
       // ---- s20: sat_C, relu (saturation keeps the sign: relu of r19's sign)
       if (k_deq) res[l] <= c19;
-      else       res[l] <= (k_relu && r19[63]) ? 32'd0 : k_s16 ? 32'(signed'(sat16(r19))) : sat32(r19);
+      else       res[l] <= (k_relu && r19[63]) ? 32'd0 : k_c8 ? 32'(signed'(sat8(r19))) :
+                           k_s16 ? 32'(signed'(sat16(r19))) : sat32(r19);
     end
 
     logic unused_lane;
@@ -436,20 +441,26 @@ module ro8_stream
   // Pack --------------------------------------------------------------------------------------
   // s20 results -> words.  int16 out: two groups per word (the first fills lanes
   // 0..3, the second 4..7; a row's last group flushes a half-filled word with the
-  // rest 0); int32 / float32: one group = a word.
+  // rest 0); int8: four groups per word (bytes 4g .. 4g + 3), likewise flushed;
+  // int32 / float32: one group = a word.
   logic          wv, half_pend;
   logic [BW-1:0] wd;
   logic [63:0]   wd_lo;
+  logic [1:0]    gq;                               // int8: groups in the pending word
+  logic [95:0]   wd_q;                             // int8: the pending word's groups
   logic [BW-1:0] packed_full;
   logic [63:0]   packed_half;
+  logic [31:0]   packed_q;
 
   always_comb begin
     packed_full = '0;
     packed_half = '0;
+    packed_q    = '0;
     for (int l = 0; l < PB; l++) begin
       if (l < int'(nval[NS-1])) begin
         packed_full[32*l +: 32] = res[l];
         packed_half[EW*l +: EW] = res[l][15:0];
+        packed_q[8*l +: 8]      = res[l][7:0];
       end
     end
   end
@@ -458,10 +469,26 @@ module ro8_stream
     if (rst || start) begin
       wv <= 1'b0;
       half_pend <= 1'b0;
+      gq <= '0;
     end else begin
       wv <= 1'b0;
       if (v[NS-1]) begin
-        if (k_c16) begin
+        if (k_c8) begin
+          logic [BW-1:0] w;
+          w = {packed_q, wd_q};                      // the group in quarter 3 ...
+          if (gq == 2'd3) begin
+            wv <= 1'b1;
+            wd <= w;
+            gq <= '0;
+          end else if (lastq[NS-1]) begin            // ... or a row ending on a part word
+            wv <= 1'b1;
+            wd <= BW'(w >> (32 * (3 - int'(gq))));
+            gq <= '0;
+          end else begin
+            wd_q <= w[127:32];                       // shift in: the oldest group ends in quarter 0
+            gq   <= gq + 2'd1;
+          end
+        end else if (k_c16) begin
           if (half_pend) begin                         // second half of the word
             wv <= 1'b1;
             wd <= {packed_half, wd_lo};

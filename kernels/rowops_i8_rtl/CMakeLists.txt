@@ -16,13 +16,15 @@ enable_testing()
 # (doc/plans/INT8_PLAN.md §10.7, doc/kernels/ROWOPS_I8_RTL_KERNEL.md): a copy
 # of the RTL RowOpsKernel (kernels/rowops_rtl, modules ro8_*, top RowOpsKernel8)
 # for the 8-bit bitstream, bit for bit inference-scheduler/src/rowops_spec.py.
-# It reads the RTL RowOpsKernel's fixtures (hw/test_data/rowops_test_data).
+# It reads the RTL RowOpsKernel's fixtures (hw/test_data/rowops_test_data) and its
+# own int8 ones (hw/test_data/rowops_i8_test_data, scripts/gen_fixtures.py: the C
+# kind K_I8 of INT8_PLAN §10.10).
 #
 # Targets (each one only when its tool is found):
 #   TestRowOpsI8Rtl          Verilator testbench (vl/Vtb); ctest runs the checked-in
-#                          fixtures (written from the Python specification, the chain
-#                          fixtures among them), random cases and random descriptor
-#                          chains against the C++ oracle (tb/verilator/rowops_ref.h)
+#                          fixtures of both sets (written from the Python specification,
+#                          the chain fixtures among them), random cases and random
+#                          descriptor chains against the C++ oracle (tb/verilator/rowops_ref.h)
 #   lint_rowops_i8_rtl        verilator --lint-only -Wall
 #   perf_rowops_i8_rtl        cycle counts of the shipped models' job shapes (ideal memory)
 #   rowops_i8_rtl_tb_fst      testbench with FST tracing (vlt/Vtb --trace F.fst)
@@ -45,6 +47,8 @@ set(R8_RTL_TB_SOURCES
 set(R8_RTL_WAIVERS "${R8_RTL_DIR}/scripts/lint_waivers.vlt")
 set(R8_RTL_FIXTURES "${R8_RTL_REPO}/hw/test_data/rowops_test_data"
     CACHE PATH "RowOpsKernel8 fixtures (manifest.txt + test_NN_*.hex) for TestRowOpsI8Rtl")
+set(R8_RTL_FIXTURES8 "${R8_RTL_REPO}/hw/test_data/rowops_i8_test_data"
+    CACHE PATH "RowOpsKernel8 int8 fixtures (scripts/gen_fixtures.py) for TestRowOpsI8Rtl")
 set(R8_RTL_RANDOM_CASES 300 CACHE STRING "TestRowOpsI8Rtl: random cases after the fixtures")
 set(R8_RTL_CHAIN_CASES 300 CACHE STRING "TestRowOpsI8Rtl: random descriptor chains after the random cases")
 set(R8_RTL_PERIOD 3.333 CACHE STRING "synth_rowops_i8_rtl: clock period in ns (OOC timing check)")
@@ -77,6 +81,16 @@ target_compile_options(rowops_i8_rtl_driver PRIVATE -Wall -Wextra -Werror)
 add_custom_target(driver_rowops_i8_rtl DEPENDS rowops_i8_rtl_driver)
 add_test(NAME RowOpsI8RtlDriver
          COMMAND "${Python3_EXECUTABLE}" "${R8_RTL_DIR}/scripts/gen_driver.py" --check)
+
+# The int8 fixtures, written from rowops_spec by scripts/gen_fixtures.py: checked
+# current (the spec's numpy needs the scheduler's venv or a numpy install).
+find_program(_r8_rtl_venv_py python3 HINTS "${R8_RTL_REPO}/inference-scheduler/.venv/bin" NO_DEFAULT_PATH)
+set(_r8_rtl_py "${Python3_EXECUTABLE}")
+if(_r8_rtl_venv_py)
+    set(_r8_rtl_py "${_r8_rtl_venv_py}")
+endif()
+add_test(NAME RowOpsI8RtlFixtures
+         COMMAND "${_r8_rtl_py}" "${R8_RTL_DIR}/scripts/gen_fixtures.py" --out "${R8_RTL_FIXTURES8}" --check)
 
 # ---------------------------------------------------------------------------
 # Verilator: lint and the C++ testbench
@@ -129,7 +143,7 @@ if(R8_RTL_VERILATOR)
         USES_TERMINAL VERBATIM)
 
     add_test(NAME TestRowOpsI8Rtl
-             COMMAND "${R8_RTL_TB}" --fixtures "${R8_RTL_FIXTURES}"
+             COMMAND "${R8_RTL_TB}" --fixtures "${R8_RTL_FIXTURES}" --fixtures "${R8_RTL_FIXTURES8}"
                      --random ${R8_RTL_RANDOM_CASES} --chains ${R8_RTL_CHAIN_CASES} --seed 1 --timing rand --quiet)
     message(STATUS "RowOpsKernel8 RTL: targets TestRowOpsI8Rtl, lint_rowops_i8_rtl, perf_rowops_i8_rtl, rowops_i8_rtl_tb_fst")
 else()

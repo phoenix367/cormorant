@@ -182,6 +182,9 @@ module ro8_core #(
     if (kind == K_I16) begin
       words = (n + 32'd7) >> 3;
       tail  = (n[2:0] == 3'd0) ? 4'd8 : {1'b0, n[2:0]};
+    end else if (kind == K_I8) begin                 // bytes: the tail in 16-bit lanes
+      words = (n + 32'd15) >> 4;
+      tail  = (n[3:0] == 4'd0) ? 4'd8 : 4'(({1'b0, n[3:0]} + 5'd1) >> 1);
     end else begin
       words = (n + 32'd3) >> 2;
       tail  = (n[1:0] == 2'd0) ? 4'd8 : {1'b0, n[1:0], 1'b0};
@@ -422,9 +425,16 @@ module ro8_core #(
                 (j_blocks != '0) && (j_n <= 32'(N_MAX)) &&
                 (!is_xpose || (j_aux[3:0] != '0 && j_n <= 32'd1024))) ||
                (is_fold && (j_n != '0) && (j_rows != '0) && (j_blocks != '0) && (j_aux[10:4] != '0));
-      xp_contig <= (j_bs2 == {27'b0, j_aux[3:0], 1'b0});
-      lr_words  <= 32'((ln_prod + 36'd7) >> 3);
-      lr_tail   <= (ln_prod[2:0] == 3'd0) ? 4'd8 : {1'b0, ln_prod[2:0]};
+      // TRANSPOSE: granules of R elements (2R bytes), or R bytes with C = K_I8
+      if (ck == K_I8) begin
+        xp_contig <= (j_bs2 == {28'b0, j_aux[3:0]});
+        lr_words  <= 32'((ln_prod + 36'd15) >> 4);
+        lr_tail   <= (ln_prod[3:0] == 4'd0) ? 4'd8 : 4'(({1'b0, ln_prod[3:0]} + 5'd1) >> 1);
+      end else begin
+        xp_contig <= (j_bs2 == {27'b0, j_aux[3:0], 1'b0});
+        lr_words  <= 32'((ln_prod + 36'd7) >> 3);
+        lr_tail   <= (ln_prod[2:0] == 3'd0) ? 4'd8 : {1'b0, ln_prod[2:0]};
+      end
       gb_words  <= is_rope ? 32'(j_aux[11:1]) : wb;
       gp_words  <= f_pbc ? 32'd1 : j_n;
     end
@@ -663,7 +673,7 @@ module ro8_core #(
 
   ro8_rope u_rp (
     .clk, .rst (urst_d), .start (start_q2), .en (go && is_rope),
-    .n (j_n), .nrows, .hd (j_aux[11:0]), .segs (div_q[12:0]),
+    .n (j_n), .c8 (ck == K_I8), .nrows, .hd (j_aux[11:0]), .segs (div_q[12:0]),
     .a_valid (a_valid && is_rope), .a_ready (rp_a_ready), .a_data,
     .b_valid (b_valid && !loading && is_rope), .b_ready (rp_b_ready), .b_data,
     .prm_idx (rp_prm_idx), .prm_q,
@@ -675,8 +685,8 @@ module ro8_core #(
 
   ro8_xpose u_xp (
     .clk, .rst (urst_d), .start (start_q2), .en (go && is_xpose),
-    .L (j_n), .R (j_aux[3:0]), .c1 (j_rows), .c2 (j_blocks), .c_base (j_c), .c_s1 (j_cs1), .c_s2 (j_cs2),
-    .g_stride (j_bs2),
+    .L (j_n), .R (j_aux[3:0]), .b8 (ck == K_I8), .c1 (j_rows), .c2 (j_blocks), .c_base (j_c),
+    .c_s1 (j_cs1), .c_s2 (j_cs2), .g_stride (j_bs2),
     .a_valid (a_valid && is_xpose), .a_ready (xp_a_ready), .a_data,
     .o_valid (xp_o_valid), .o_data (xp_o_data), .o_count (oq_count),
     .ext_en (xp_ext_en), .ext_valid (xp_ext_valid), .ext_ready (xp_ext_ready),

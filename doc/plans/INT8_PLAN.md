@@ -1663,9 +1663,61 @@ float 13.798; the `i8ob` rows are §9.9's):
    scores at least as well.
 
 **Next:**
-1. the row-ops int8 static outputs and byte TRANSPOSE (items 1–2);
+1. the row-ops int8 static outputs and byte TRANSPOSE (items 1–2): done, §10.10;
 2. then P1's mapping in the scheduler: the prefill and vision MatMuls on MatmulKernel8's
    GEMM.
+
+### 10.10 RowOpsKernel8's int8 outputs (2026-11-25)
+
+**The maintainer's choice:** after §10.9, the row-ops unit's int8 outputs, before P1's
+mapping.
+
+**What the dataflow needs from the unit** (§10.9): q and k from ROPE and V from COPY
+into the int8 caches, and TRANSPOSE of the int8 K rows into q·Kᵀ's image.  The linears
+read int16, so NORM and MULACT keep their int16 outputs and no block writer is built.
+
+**The C kind `K_I8` = 3** (op bits 9:8; `rowops_spec.K_I8`):
+- **COPY, ADDX, MULACT, GATE and ROPE:** the op's own rounding at the exponent its
+  shifts give, then `rowops_spec.sat8`, the int16 / int32 result saturated again to
+  [−127, 127].  Saturations nest and ReLU commutes with them, so this is the value
+  saturated once.  The range is symmetric because ConvKernel8's weights are (q of q·Kᵀ,
+  V of P·V).
+- **TRANSPOSE with A = C = `K_I8`:** bytes, rows of L ≤ 1 024 and granules of R.
+- **DEQUANT, NORM, FOLD:** outside the contract.
+
+**The hardware** (ROWOPS_I8_RTL_KERNEL §The int8 outputs):
+- **`ro8_stream` and `ro8_rope`:** saturate and pack four groups a word.
+- **`ro8_xpose`:** keeps its int16 load and tile buffer: granule d takes byte d mod 2 of
+  element d / 2, and the packer and strobes count bytes.
+
+**For the study (phase 3).**  The study's attention (`llm_study.Model.attn8_head`) rounds q
+and K to int8 from their int16 values, and clips q to [−128, 127].  The unit rounds ROPE's
+sum once, at the int8 exponent, and clips symmetrically.  V is the same both ways: the
+COPY rounds the int16 once, as the study does.  Phase 3 switches the study to the unit's
+arithmetic:
+- q, k = `sat8(rope(…, f8))`;
+- q clipped to [−127, 127].
+
+It then re-measures; the difference is one rounding of q and k.
+
+**Results:**
+- **Bit-exact:**
+  - the RTL RowOpsKernel's fixtures and 19 int8 fixtures from `rowops_spec`
+    (`kernels/rowops_i8_rtl/scripts/gen_fixtures.py`: the V cache's COPY with ties and
+    saturation, ROPE at HD 16 / 64 / 128, MULACT, GATE, the K image and byte TRANSPOSE's
+    edges);
+  - 3 100 random jobs (int8 C a third to a half of each op's) and 500 random chains, at
+    random, slow and fast timing.
+- **The int16 jobs' cycles are unchanged** (the committed testbench on the new RTL).
+- **Out of context at 300 MHz** (WNS +0.008 ns): 25.6 k LUT, against 24.4 k before.
+
+**The 8-bit design's budget** (§10.7) becomes about **91.4 k LUT**, against the 91.8 k
+that has routed here.  BRAM, URAM and DSP are unchanged (116.5 tiles, 59, 619).
+
+Still to come in phase 2, all needing LUTs beyond that margin, from §10.7's levers:
+- VectorOPKernel8's int8 P for P·V;
+- the channel-blocked CNN operands;
+- SiLU on int8 (§10.4).
 
 ## Sources
 

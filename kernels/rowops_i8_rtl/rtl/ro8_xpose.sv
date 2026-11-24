@@ -24,6 +24,11 @@
 // writes one element into every bank and a granule (element d of every row)
 // reads one from every bank.  A bank's read address is registered from the
 // next cycle's d, so the granule is in the banks' outputs when it issues.
+//
+// b8 (A = C = K_I8, INT8_PLAN §10.10): rows of L <= 1024 bytes, granules of R
+// bytes.  The load is the int16 one (a byte row is L/2 elements of two
+// bytes); granule d reads element d / 2 and takes its byte d mod 2, and the
+// packer and the strobes count bytes instead of elements.
 // ---------------------------------------------------------------------------
 module ro8_xpose
   import ro8_pkg::*;
@@ -34,6 +39,7 @@ module ro8_xpose
   input  logic          en,
   input  logic [31:0]   L,                // elements per row
   input  logic [3:0]    R,                // rows per tile
+  input  logic          b8,               // bytes (C kind K_I8)
   input  logic [31:0]   c1,               // tiles per block
   input  logic [31:0]   c2,               // blocks
   input  logic [63:0]   c_base,
@@ -66,15 +72,17 @@ module ro8_xpose
   logic [10:0] k_L;                       // L (<= 1024 when the job has work)
   logic [31:0] k_cs1, k_cs2, k_gs;
   logic [3:0]  k_R;
-  logic [7:0]  k_rw;                      // words per row (ceil(L / 8))
-  logic        k_contig;
+  logic [7:0]  k_rw;                      // words per row (ceil(L / 8), bytes ceil(L / 16))
+  logic        k_contig, k_b8;
+  logic [4:0]  k_gb;                      // the granule's bytes: 2R, or R
   always_ff @(posedge clk)
     if (start) begin
-      k_L <= L[10:0]; k_R <= R; k_cs1 <= c_s1; k_cs2 <= c_s2; k_gs <= g_stride;
-      k_rw <= 8'((L + 32'd7) >> 3);
-      k_contig <= (g_stride == {27'b0, R, 1'b0});
+      k_L <= L[10:0]; k_R <= R; k_cs1 <= c_s1; k_cs2 <= c_s2; k_gs <= g_stride; k_b8 <= b8;
+      k_rw <= b8 ? 8'((L + 32'd15) >> 4) : 8'((L + 32'd7) >> 3);
+      k_contig <= (g_stride == (b8 ? {28'b0, R} : {27'b0, R, 1'b0}));
+      k_gb <= b8 ? {1'b0, R} : {R, 1'b0};
       k_c1m1 <= c1 - 32'd1;
-      k_mask <= (32'd1 << {R, 1'b0}) - 32'd1;       // the granule's 2R bytes
+      k_mask <= (32'd1 << (b8 ? {1'b0, R} : {R, 1'b0})) - 32'd1;
     end
   logic [31:0] k_mask;
   // the step from a block's last tile to the next block: c_s2 - c_s1 * (c1 - 1), in
@@ -102,15 +110,17 @@ module ro8_xpose
   (* max_fanout = 64 *) logic [3:0]    lr;  // row being loaded
   (* max_fanout = 64 *) logic [7:0]    lw;  // word being loaded
   logic [10:0]   d, d_n;                    // granule being emitted, next cycle's
+  logic [9:0]    e_n;                       // the element next cycle's granule reads
+  assign e_n = k_b8 ? d_n[10:1] : d_n[9:0];
   for (genvar b = 0; b < R_MAX; b++) begin : g_tb
     (* ram_style = "block" *) logic [EW-1:0] mem [R_MAX * TW];
     logic [2:0]  wj, rr;                    // the loaded word's lane for bank b; the granule's row
     logic [EW-1:0] q;
     assign wj = 3'(b) - lr[2:0];
-    assign rr = 3'(b) - d_n[2:0];
+    assign rr = 3'(b) - e_n[2:0];
     always_ff @(posedge clk) begin
       if (tb_we) mem[{lr[2:0], lw[6:0]}] <= a_data[EW * wj +: EW];
-      q <= mem[{rr, d_n[9:3]}];
+      q <= mem[{rr, e_n[9:3]}];
     end
     assign tb_q[b] = q;
   end
@@ -193,34 +203,38 @@ module ro8_xpose
 
   // Granule read (stage 0) ------------------------------------------------------------------
   logic          g0_last;                           // the tile's last granule
-  logic [127:0]  g0;                                // the R elements (lanes r), the rest 0
+  logic [127:0]  g0;                                // the R elements / bytes (lanes r), the rest 0
   logic [47:0]   g0_addr;
   always_ff @(posedge clk) begin
     if (rst || start) g0_v <= 1'b0;
     else g0_v <= issue;
     g0_last <= (d + 11'd1 == k_L);
     g0_addr <= gran_addr;
+    g0 <= '0;
     for (int r = 0; r < R_MAX; r++)
-      g0[EW*r +: EW] <= (r < int'(k_R)) ? tb_q[3'(r) + d[2:0]] : 16'h0;
+      if (r < int'(k_R)) begin
+        if (k_b8) g0[8*r +: 8]   <= tb_q[3'(r) + d[3:1]][8*d[0] +: 8];
+        else      g0[EW*r +: EW] <= tb_q[3'(r) + d[2:0]];
+      end
   end
 
   // The beats of both modes come from one byte shifter, x = g0 << 8 shamt: the contiguous
-  // packer appends the granule at lane acc_n (shamt 2 acc_n <= 14), a scattered granule
-  // lands at its byte offset (shamt <= 15).  The first beat of a granule's (or a packed
+  // packer appends the granule at lane acc_n (shamt 2 acc_n <= 14; bytes: acc_n <= 15), a
+  // scattered granule lands at its byte offset (shamt <= 15).  The first beat of a granule's (or a packed
   // word's) pair is d0, the second acc: the packer's pending elements and a tile's overflow
   // (contiguous), the straddling granule's second word (scattered: granules every other
   // cycle, so it is read before the next one).
   logic [BW-1:0] d0;                                // the first beat
-  logic [BW-1:0] acc;                               // contiguous: up to 7 pending elements / the overflow
+  logic [BW-1:0] acc;                               // contiguous: up to 7 pending elements (15 bytes) / the overflow
   logic [3:0]    acc_n;
   logic [255:0]  x;
   always_comb begin
     logic [3:0] shamt;
-    shamt = k_contig ? {acc_n[2:0], 1'b0} : g0_addr[3:0];
+    shamt = !k_contig ? g0_addr[3:0] : k_b8 ? acc_n : {acc_n[2:0], 1'b0};
     x     = 256'(g0) << (8 * shamt);
   end
 
-  // Contiguous packer: R elements per granule into words of 8 ------------------------------
+  // Contiguous packer: R elements per granule into words of 8 (bytes: R into 16) ------------
   // a tile whose last granule overflowed a word: the overflow (in acc) goes out one cycle
   // after that word (no granule follows within three cycles: the next tile loads first)
   logic          pk_v, fl_p, fl_v;
@@ -237,17 +251,18 @@ module ro8_xpose
       fl_v <= fl_p;
       if (g0_v) begin
         logic [255:0] a;
-        logic [4:0]   n;
+        logic [4:0]   n, wl;                       // lanes pending with the granule; a word's
         a  = (k_contig ? 256'(acc) : 256'd0) | x;
         n  = {1'b0, acc_n} + {1'b0, k_R};
+        wl = k_b8 ? 5'd16 : 5'd8;
         d0 <= a[127:0];
         if (!k_contig) begin                        // scattered: the second word
           acc <= a[255:128];
-        end else if (n >= 5'd8) begin
+        end else if (n >= wl) begin
           pk_v  <= 1'b1;
           acc   <= a[255:128];
-          acc_n <= 4'(n - 5'd8);
-          if (g0_last && (n - 5'd8) != '0) begin  // the tile's last granule: flush follows
+          acc_n <= 4'(n - wl);
+          if (g0_last && (n - wl) != '0) begin    // the tile's last granule: flush follows
             acc_n <= '0;
             fl_p  <= 1'b1;
           end
@@ -279,7 +294,7 @@ module ro8_xpose
       logic [5:0]   nb;                             // bytes of the granule
       logic [31:0]  ss;
       o  = {1'b0, g0_addr[3:0]};
-      nb = {1'b0, k_R, 1'b0};
+      nb = {1'b0, k_gb};
       ss = k_mask << o;
       sc_s0    <= ss[15:0];
       sc_s1    <= ss[31:16];

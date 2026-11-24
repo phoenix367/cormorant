@@ -16,6 +16,10 @@
 // elements (half a word) per cycle through the four lanes.  HD is a
 // multiple of 16 (16 .. 128), so an element's rotation partner sits in the
 // same lane HD/16 words away.
+//
+// c8 (C kind K_I8, INT8_PLAN §10.10): y saturated to [-127, 127] instead
+// (rowops_spec.sat8), four groups a word; a segment is HD/4 groups, so words
+// never straddle one.
 // ---------------------------------------------------------------------------
 module ro8_rope
   import ro8_pkg::*;
@@ -25,6 +29,7 @@ module ro8_rope
   input  logic          start,
   input  logic          en,
   input  logic [31:0]   n,                // elements per row (a multiple of HD)
+  input  logic          c8,               // int8 output (K_I8)
   input  logic [31:0]   nrows,
   input  logic [11:0]   hd,
   input  logic [12:0]   segs,             // n / HD (the core's divider; n <= 4096)
@@ -53,12 +58,14 @@ module ro8_rope
 
   // Job constants ---------------------------------------------------------------------------
   logic [31:0] k_n;
+  logic        k_c8;
   logic [4:0]  k_sw, k_hw;                // words per segment (HD / 8), partner offset (HD / 16)
   logic [6:0]  k_bw;                      // B words per row (HD / 2, up to 64)
   logic [12:0] k_segs;                    // segments per row (n / HD)
   always_ff @(posedge clk)
     if (start) begin
       k_n    <= n;
+      k_c8   <= c8;
       k_sw   <= 5'(hd >> 3);
       k_hw   <= 5'(hd >> 4);
       k_bw   <= 7'(hd >> 1);
@@ -251,22 +258,30 @@ module ro8_rope
       shc6 <= p5.sh_c;
       ra7  <= rne_a(sum6, shc6);
       r8   <= rne_b(ra7);
-      y9[l] <= sat16(r8);
+      y9[l] <= k_c8 ? 16'(signed'(sat8(r8))) : sat16(r8);
     end
   end
 
-  // Output words: two groups per word (lanes 0..3 then 4..7; HD is a multiple of
-  // 16, so every word is whole) and credits ------------------------------------------------
+  // Output words: two groups per word (lanes 0..3 then 4..7), or four (int8: bytes
+  // 4g .. 4g + 3); HD is a multiple of 16, so every word is whole.  Credits -------------------
   logic          wv;
   logic [BW-1:0] wd;
   logic [NS-1:0] hq;                        // the half along the pipeline
+  logic [1:0]    gq;                        // int8: the group's quarter (groups leave in order)
   always_ff @(posedge clk) begin
     hq <= {hq[NS-2:0], h0};
-    if (rst || start) wv <= 1'b0;
-    else wv <= v[NS-1] && hq[NS-2];         // y9 is stage 9 data (v[9]); its half is hq[8]
+    if (rst || start) begin
+      wv <= 1'b0;
+      gq <= '0;
+    end else begin
+      // y9 is stage 9 data (v[9]); its half is hq[8]
+      wv <= v[NS-1] && (k_c8 ? (gq == 2'd3) : hq[NS-2]);
+      if (v[NS-1]) gq <= gq + 2'd1;
+    end
     if (v[NS-1]) begin
-      if (hq[NS-2]) for (int l = 0; l < PB; l++) wd[EW*(l + 4) +: EW] <= y9[l];
-      else          for (int l = 0; l < PB; l++) wd[EW*l +: EW]       <= y9[l];
+      if (k_c8)          for (int l = 0; l < PB; l++) wd[32*gq + 8*l +: 8] <= y9[l][7:0];
+      else if (hq[NS-2]) for (int l = 0; l < PB; l++) wd[EW*(l + 4) +: EW]  <= y9[l];
+      else               for (int l = 0; l < PB; l++) wd[EW*l +: EW]        <= y9[l];
     end
   end
 
