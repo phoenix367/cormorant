@@ -86,12 +86,14 @@ module cv8_bias
   assign ok     = loading && got == nw;
 
   // Beat b holds channels 2b, 2b + 1: m-tile b / 8, lane pair b mod 8.  Eight
-  // lane-pair RAMs of each kind, in two banks of LUT RAM: tiles 0..63 and
-  // 64..MAXMT-1 (BD1 deep; past MAXMT, where no sweep reads, any value).  The
-  // write goes through a register stage (its address replicated: it reaches
-  // every LUT of the RAM); the readers register their addresses.  The engine
-  // reads at the earliest two cycles after ok (a sweep starts the cycle after
-  // it, its first read address is registered), the last word lands one cycle
+  // lane-pair RAMs of each kind: the biases in block RAM (64 x 128, the
+  // m-tile the address; INT8_PLAN §10.7), the shifts in two banks of LUT RAM,
+  // tiles 0..63 and 64..MAXMT-1 (BD1 deep; past MAXMT, where no sweep reads,
+  // any value).  The write goes through a register stage (its address
+  // replicated: it reaches every LUT of the RAM); the readers register their
+  // addresses (the block RAMs in their address registers).  The engine reads
+  // at the earliest two cycles after ok (a sweep starts the cycle after it,
+  // its first read address is registered), the last word lands one cycle
   // after ok; the drain reads only after a chunk's sweeps.
   logic [7:0]      w_q;                    // the beat's lane pair, one-hot
   logic            w_b1;                   // bank 1
@@ -106,24 +108,22 @@ module cv8_bias
     w_sh   <= {rdata[96 +: 6], rdata[32 +: 6]};
   end
 
-  (* max_fanout = 64 *) logic [6:0] tile_q, s_tile_q;
-  always_ff @(posedge clk) begin
-    tile_q   <= tile;
-    s_tile_q <= s_tile;
-  end
+  (* max_fanout = 64 *) logic [6:0] s_tile_q;
+  always_ff @(posedge clk) s_tile_q <= s_tile;
 
   for (genvar q = 0; q < 8; q++) begin : g_q
-    logic [63:0] b0, b1;
+    (* ram_style = "block" *) logic [63:0] bmem [128];
+    logic [63:0] bq;
     logic [11:0] s0, s1;
-    cv8_lutram #(.W(64), .D(64)) u_b0 (
-      .clk, .we (w_q[q] && !w_b1), .waddr (w_addr), .wdata (w_bias), .raddr (tile_q[5:0]), .rdata (b0));
-    cv8_lutram #(.W(64), .D(BD1)) u_b1 (
-      .clk, .we (w_q[q] && w_b1), .waddr (w_addr[BA1-1:0]), .wdata (w_bias), .raddr (tile_q[BA1-1:0]), .rdata (b1));
+    always_ff @(posedge clk) begin
+      if (w_q[q]) bmem[{w_b1, w_addr}] <= w_bias;
+      bq <= bmem[tile];
+    end
     cv8_lutram #(.W(12), .D(64)) u_s0 (
       .clk, .we (w_q[q] && !w_b1), .waddr (w_addr), .wdata (w_sh), .raddr (s_tile_q[5:0]), .rdata (s0));
     cv8_lutram #(.W(12), .D(BD1)) u_s1 (
       .clk, .we (w_q[q] && w_b1), .waddr (w_addr[BA1-1:0]), .wdata (w_sh), .raddr (s_tile_q[BA1-1:0]), .rdata (s1));
-    assign vec[q * 64 +: 64]   = tile_q[6] ? b1 : b0;
+    assign vec[q * 64 +: 64]   = bq;
     assign s_vec[q * 12 +: 12] = s_tile_q[6] ? s1 : s0;
   end
 

@@ -570,7 +570,7 @@ static Case random_case(std::mt19937& rng) {
     t.fmt = t.fmt | 16;                                // with b2 (y int16): an int16 y, unblocked
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
-    case 1:  t.xpad = (t.fmt & 3) == 2 ? (int16_t)U(0, 65535) : (int16_t)(U(-128, 127) * 128); break;
+    case 1:  t.xpad = (t.fmt & 3) == 2 ? (int16_t)U(0, 65535) : (int16_t)(((int)U(0, 255) - 128) * 128); break;
     default: t.xpad = 0;
   }
   char buf[128];

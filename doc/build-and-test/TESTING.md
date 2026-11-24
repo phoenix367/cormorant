@@ -241,6 +241,13 @@ int8); `VectorOpI8RtlFixtures` regenerates the int8 fixtures and compares;
 `VectorOpI8RtlDriver` checks the driver's register table; `make lint_vectorop_i8_rtl` is
 its lint.
 
+RowOpsKernel8 (`kernels/rowops_i8_rtl/`,
+[ROWOPS_I8_RTL_KERNEL](../kernels/ROWOPS_I8_RTL_KERNEL.md)), a copy of the RTL
+RowOpsKernel for the 8-bit build: `TestRowOpsI8Rtl` runs the RTL RowOpsKernel's fixtures,
+300 random cases and 300 random descriptor chains against the same oracle
+(`tb/verilator/rowops_ref.h`); `RowOpsI8RtlDriver` checks the driver's register table;
+`make lint_rowops_i8_rtl` is its lint.
+
 The SystemVerilog ConvKernel (`kernels/conv_rtl/`,
 [CONV_RTL_KERNEL](../kernels/CONV_RTL_KERNEL.md)) likewise: `TestConvRtl`
 (in plain `make`) runs the 66 checked-in ConvKernel fixtures — the ones

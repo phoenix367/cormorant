@@ -59,13 +59,14 @@ module cv8_patch
   logic        ovl;                        // the writer may run a row ahead
 
   // the padding lanes and the codes of the sweep's taps: an int8 x's xpad is
-  // q * 2^7 (q its byte), an int16 x's splits into bytes as the x loader's
-  // lanes do (x = 256 * hi + lo, lo = sext(x[7:0]), hi = x[15:8] + x[7])
+  // q * 2^7 (q its byte: bits 14:7, bits 15 and 6:0 ignored), an int16 x's
+  // splits into bytes as the x loader's lanes do (x = 256 * hi + lo,
+  // lo = sext(x[7:0]), hi = x[15:8] + x[7])
   logic          jx16;
   logic [XW-1:0] xp8, xph, xpl;
   always_ff @(posedge clk) begin
     jx16 <= j.x16;
-    xp8  <= j.xpad[15:7];
+    xp8  <= {j.xpad[14], j.xpad[14:7]};     // a byte: an out-of-contract xpad cannot break the field bound
     xpl  <= {j.xpad[7], j.xpad[7:0]};
     xph  <= {j.xpad[15], j.xpad[15:8]} + XW'(j.xpad[7]);
   end

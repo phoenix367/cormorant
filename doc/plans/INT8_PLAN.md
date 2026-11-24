@@ -1089,6 +1089,7 @@ checked against the fixtures.
 | area pass, step 2: VectorOPKernel8 at 8 int8 lanes without DIV, MatmulKernel8's drain at four columns | done: −4.7 k LUT (VectorOPKernel8 → 11.9 k, MatmulKernel8 → 20.6 k); bit-exact (fixtures + 4 400 random jobs), 300 MHz OOC; the int8 VectorOP at the Q8.8 element rate, GEMMs whose drain shows 3–16 % slower, GEMV unchanged |
 | area pass, step 3: rounding by guard and sticky bits; ConvKernel8's δ word | done: −0.7 k LUT (ConvKernel8 → 20.0 k, MatmulKernel8 → 20.5 k); bit-exact (fixtures + 2 800 random jobs), 300 MHz OOC (ConvKernel8 WNS +0.018 ns) |
 | ConvKernel8 packed (§10.6): two MACs per DSP, the block shift on the 16-term sums | done: 512 MAC/cycle on 288 DSPs (was 512); 19.5 k LUT (−0.5 k), 29.8 k FF (−8.2 k), 294 DSP (−224); bit-exact (fixtures, 2 800 random jobs, the DSP48E2 check), 300 MHz OOC (WNS +0.020 ns); int8 jobs at the same cycles, W8A16 at half the MAC rate |
+| closing the LUT gap (§10.7): the camera path out of the 8-bit bitstream; RowOpsKernel8 (a copy) with TRANSPOSE's tile buffer in block RAM; ConvKernel8's biases in block RAM | done: RowOpsKernel8 24.4 k LUT (RowOpsKernel 27.2 k), ConvKernel8 18.2 k; bit-exact (RowOps fixtures + 4 135 random jobs and chains, ConvKernel8 fixtures + 3 600 random jobs); the 8-bit design ≈ 90.0 k LUT before PoolingKernel8 |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1410,6 +1411,73 @@ sum to shift.  Packing two panel rows per DSP would need a field split, a shift 
 40-bit adds in the fabric per DSP and cycle, unless the lane is rebuilt as a cascade
 along k as ConvKernel8's.  Its GEMMs mostly run on ConvKernel (`--matmul-on-conv`), and
 its GEMV is port-bound at 32 MAC/cycle either way.
+
+### 10.7 Closing the LUT gap
+
+After §10.6 the 8-bit kernels in place of the int16 ones put the design at about 101.5 k
+LUT, against the 91.8 k that has routed here (a build placed at 97.7 k did not).  The
+kernels' own logic had been cut by §10.5; what remained were memories in LUTs, which the
+8-bit design can now hold in block RAM (ConvKernel8 and MatmulKernel8 freed about 24
+tiles of the production design's 142), and the camera's capture path.
+
+**Decided (2026-11-24, the maintainer):**
+- **The MIPI capture path stays out of the 8-bit bitstream** (`cap_csi`, `cap_fb`,
+  `cap_smc`, `cap_fifo`, `cap_iic`: 7.4 k LUT, 10.0 k FF, 6 BRAM tiles, 1 URAM in
+  `b4e63457057a`).  The 8-bit block design is built without `bd_mipi_capture.tcl`;
+  `demo/camera` (the AR1335) stays on the int16 bitstream.
+- **RowOpsKernel8, a copy of the RTL RowOpsKernel, now** (`kernels/rowops_i8_rtl`,
+  modules `ro8_*`, [ROWOPS_I8_RTL_KERNEL](../kernels/ROWOPS_I8_RTL_KERNEL.md)).  The
+  production RowOpsKernel cannot take more block RAM (the production design places 142
+  of 144 tiles), and the 8-bit build needs its own copy anyway for NORM / MULACT / COPY's
+  int8 outputs (§10.4).
+
+**The changes:**
+- **TRANSPOSE's tile buffer** (RowOpsKernel8): eight 1024 × 16 block RAMs in a skewed
+  layout instead of eight 128-bit LUTRAMs.  Element d of row r lives in bank
+  `(r + d) mod 8`, so a loaded word writes one element into every bank and a granule
+  reads one from every bank.
+  - `ro8_xpose` 4.7 → 1.6 k LUT, +4 BRAM tiles.
+  - The same cycles, but tiles with one-word rows (L ≤ 8), whose emit waits one cycle.
+  - October's estimate (AREA_PLAN §6.1: "−2 k LUTRAM for 4 more BRAM tiles") assumed
+    this layout; a bank per row would have taken 16 tiles for its 128-bit writes.
+- **NORM's `P1 · G`** (RowOpsKernel8) in three register stages instead of two: with the
+  tile buffer in block RAM, Vivado's one-cycle sum of the cascaded partial products
+  missed 300 MHz by 0.21 ns.  A NORM job takes one more cycle.
+- **ConvKernel8's biases** (16 × 32 bits a word, 80 m-tiles) in eight 64 × 128 block RAMs
+  instead of LUTRAM banks, read at the same latency: 19.5 → 18.2 k LUT, +8 BRAM tiles.
+
+**Results** (out of context at 3.333 ns, 2026-11-24):
+- RowOpsKernel8: 24.4 k LUT, 22.1 k FF, 10 BRAM tiles, 9 URAM, 125 DSP.  WNS −0.003 ns on
+  the RTL RowOpsKernel's own worst path: a sigmoid table's URAM read into a register that
+  optimisation moves out of the URAM, at +0.002 ns in the int16 kernel.  It has ~0.7 ns
+  to spare at the block design's 4 ns.
+- ConvKernel8: 18.2 k LUT, 30.4 k FF, 52.5 BRAM tiles, WNS +0.023 ns.
+- Both bit-exact: the RowOps fixtures + 4 135 random jobs and chains; the ConvKernel8
+  fixtures + 3 600 random jobs.
+- **A bench fault on the way.**  The ConvKernel8 bench's new int8 `xpad` draw went through
+  an unsigned helper and drew bytes outside [−128, 127], which overflow the packed pair's
+  field: 1 of 800 jobs failed, out of the contract.  The draw is fixed, and the kernel
+  takes the byte from `xpad[14:7]`, so no register value can break the field.
+
+**The 8-bit design's budget** (the production design's blocks, the 8-bit kernels' out-of-
+context figures in place of the int16 ones):
+
+| | LUT | BRAM tiles | URAM | DSP |
+|---|---:|---:|---:|---:|
+| production `b4e63457057a` | 87.0 k | 142 | 58 | 845 |
+| ConvKernel8 for ConvKernel | +4.5 k | −7.5 | +2 | −224 |
+| MatmulKernel8 for MatmulKernel | +6.4 k | −16 | 0 | +8 |
+| VectorOPKernel8 for VectorOPKernel | +2.3 k | 0 | 0 | +8 |
+| RowOpsKernel8 for RowOpsKernel | −2.8 k | +4 | 0 | 0 |
+| the capture path out | −7.4 k | −6 | −1 | 0 |
+| **the 8-bit design** | **≈ 90.0 k** | **116.5 of 144** | **59 of 64** | **637 of 1 248** |
+
+That is within what has routed, before PoolingKernel8 and the int8 outputs of the
+row-ops unit and VectorOPKernel8 (§10.4), which must fit in the remaining ~2 k.  More
+room, if needed:
+- the sigmoid / rsqrt tables or MatmulKernel8's LUTRAM accumulators;
+- the 600 free DSPs, for the drains' wide adds;
+- 27 free BRAM tiles.
 
 ## Sources
 
