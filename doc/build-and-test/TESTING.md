@@ -231,6 +231,16 @@ the fixtures and compares; `ConvI8RtlDsp` runs `cv8_mac_chain` against Vivado's 
 model; `ConvI8RtlDriver` checks the driver's register table; `make lint_conv_i8_rtl` is
 its lint.
 
+VectorOPKernel8 (`kernels/vectorop_i8_rtl/`,
+[VECTOROP_I8_RTL_KERNEL](../kernels/VECTOROP_I8_RTL_KERNEL.md)), a copy of the RTL
+VectorOPKernel with an int8 mode: `TestVectorOpI8Rtl` runs the RTL VectorOPKernel's Q8.8
+fixtures and exhaustive cases against the C++ model, the 20 int8 fixtures from
+`int8_spec` against the oracle `tb/verilator/vo8_ref.h`, and 300 random jobs (a third
+int8); `VectorOpI8RtlFixtures` regenerates the int8 fixtures and compares;
+`VectorOpI8RtlActRom` / `VectorOpI8RtlSmxRom` check the copied tables;
+`VectorOpI8RtlDriver` checks the driver's register table; `make lint_vectorop_i8_rtl` is
+its lint.
+
 The SystemVerilog ConvKernel (`kernels/conv_rtl/`,
 [CONV_RTL_KERNEL](../kernels/CONV_RTL_KERNEL.md)) likewise: `TestConvRtl`
 (in plain `make`) runs the 66 checked-in ConvKernel fixtures — the ones

@@ -46,6 +46,8 @@ project(axi_kernels)
 #                           §10); not part of the int16 hardware build
 #   make TestConvI8Rtl    — ConvKernel8, its ConvKernel (kernels/conv_i8_rtl, Verilator;
 #                           INT8_PLAN §10.3)
+#   make TestVectorOpI8Rtl — VectorOPKernel8, its VectorOPKernel (kernels/vectorop_i8_rtl,
+#                           Verilator; INT8_PLAN §10.4)
 #
 # IP export targets (requires Vivado; every kernel's HLS synthesis was retired):
 #   make synthesize_<platform>              — all five kernel IPs
@@ -77,6 +79,7 @@ add_subdirectory(kernels/conv_rtl)
 add_subdirectory(kernels/rowops_rtl)
 add_subdirectory(kernels/matmul_i8_rtl)
 add_subdirectory(kernels/conv_i8_rtl)
+add_subdirectory(kernels/vectorop_i8_rtl)
 
 # The hardware build's VectorOPKernel is the SystemVerilog one
 # (kernels/vectorop_rtl; VLNV xilinx.com:hls:VectorOPKernel:1.0, the HLS
@@ -188,6 +191,9 @@ if(TARGET TestConvI8Rtl)
 endif()
 if(TARGET conv_i8_rtl_dsp_check)
     list(APPEND _AXI_TEST_TARGETS conv_i8_rtl_dsp_check)
+endif()
+if(TARGET TestVectorOpI8Rtl)
+    list(APPEND _AXI_TEST_TARGETS TestVectorOpI8Rtl)
 endif()
 if(TARGET conv_rtl_dsp_check)
     list(APPEND _AXI_TEST_TARGETS conv_rtl_dsp_check)

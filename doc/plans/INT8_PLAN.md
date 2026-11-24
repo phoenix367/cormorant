@@ -1083,6 +1083,8 @@ checked against the fixtures.
 | **ConvKernel8**, step 1 of §10.3 | done: `kernels/conv_i8_rtl`, [CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md): 19 fixtures (the oracle = int8_spec on all) + 4 000 random jobs bit-exact, DSP48E2 check 0 mismatches; ideal-memory cycles at the int16 grid's (depthwise 64 ch 56² 78.0 k → 65.8 k); OOC at 300 MHz WNS +0.031 ns, 18.8 k LUT (int16 13.7 k), 36.4 k FF, 46 BRAM tiles (60), 50 URAM (48), 518 DSP |
 | ConvKernel8, step 2a: y blocked along pixels (P·V) | done: fmt b3, the dy plane at y's layout / 32; a scan pass per segment for the block shifts, then the output pass; 4 `requant_blocked` fixtures, 4 400 random jobs bit-exact; OOC 300 MHz WNS +0.050 ns, 22.1 k LUT (+3.3 k), 37.9 k FF |
 | ConvKernel8, step 2b: y blocked along channels (CNN i8b) | done: fmt b4, the dy plane `[N][C/32][H][W]` (a blocked x's layout); m-tiles in pairs, the scans' fit masks ANDed per pixel, the δ run after the pair; 5 fixtures, 6 900 random jobs bit-exact; OOC 300 MHz WNS +0.037 ns, 23.8 k LUT (+1.7 k), 38.4 k FF |
+| **VectorOPKernel8**, step 1 of §10.4: the CNN int8 element-wise ops | done: `kernels/vectorop_i8_rtl`, [VECTOROP_I8_RTL_KERNEL](../kernels/VECTOROP_I8_RTL_KERNEL.md): the RTL VectorOPKernel copied (every Q8.8 mode) + an int8 mode, 16 lanes; 20 int8 fixtures (`int8_spec.vop8`, the study's exact rounding asserted) + the 212 Q8.8 ones + 3 100 random jobs bit-exact; ideal memory 64 k ADD 4 419 cycles (Q8.8 8 514); OOC 300 MHz WNS +0.104 ns, 19.4 k LUT (the int16 kernel 9.6 k), 16.7 k FF, 30 BRAM36, 35 DSP |
+| PoolingKernel8 (§10.4) | – |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1212,9 +1214,56 @@ prices it per layer; a follow-up can scan 16 channels a cycle (a floor shift and
 comparisons, no rounding), which halves it for the two-cycle pixels.
 
 Then the rest of phase 2:
-- VectorOP / PoolingKernel at 16 int8 lanes with exponent pre-shifts;
+- VectorOP / PoolingKernel at 16 int8 lanes with exponent pre-shifts (§10.4);
 - the row-ops unit's int8 / blocked outputs;
 - the softmax unit's blocked P.
+
+### 10.4 VectorOPKernel8 and PoolingKernel8
+
+**Decided (2026-11-24, the maintainer):**
+- **Separate copies,** `kernels/vectorop_i8_rtl` and `kernels/pool_i8_rtl`, as
+  MatmulKernel8 / ConvKernel8.  The 8-bit bitstream replaces the int16 kernels, so each
+  copy keeps every int16 mode (the Q8.8 ALU, activations, softmax; every pool mode) and
+  adds int8 modes; the production kernels stay untouched.
+- **The CNN int8 path first.**  The LLMs, BERT, the VLM and Piper keep VectorOP's
+  arithmetic at int16 and need its outputs written as int8 blocks (P, GELU into a
+  linear); only the CNNs (`onnx_i8`) need int8 operands and arithmetic in VectorOP and
+  Pool.  The block writer comes after.
+
+**What the CNNs need** (`onnx_i8`: the exact function of the exact operands, rne into the
+output's format):
+- VectorOP: Add (+ a fused Relu / Clip), Relu, Clip, a channel scale (Mul), SiLU; static,
+  offset (post-ReLU) and, under `i8bv` / `i8ba`, channel-blocked operands and outputs.
+- Pool: MaxPool (exact, the exponent shared), AveragePool / GlobalAveragePool (the exact
+  mean, rne).
+
+**Step 1, VectorOPKernel8's int8 element-wise ops (done 2026-11-24).**
+- **The spec:** `int8_spec.vop8`: each operand (signed, or offset u = q + 128) shifted
+  left by its pre-shift onto the finer grid (`vop8_shifts`, ≤ 15 bits apart), the exact
+  ADD / SUB / MUL or a alone, a clamp (Relu, Relu6, Clip), rne by the output's shift
+  (signed: a coarser or a finer grid), saturation to int8 or to [0, 255] as u − 128.
+  Checked against exact rational rounding on 3 000 random configurations.
+- **The hardware:** a 16-lane, 10-stage pipeline beside the Q8.8 ALU in `vo8_compute`;
+  the clamp's `min(max(v, lo), hi)` as one select through a job constant `min(lo, hi)`;
+  the rounding term a job constant; the output's tail bytes zeroed every `nw`-th word.
+  Registers fmt / shift / clip_lo / clip_hi at 0x84–0x9C (8 address bits).
+
+**The area budget.**  The 8-bit kernels so far add about 28.5 k LUT over the int16
+ones (MatmulKernel8 +8.6 k, ConvKernel8 +10.1 k, VectorOPKernel8 +9.8 k: its 16 int8
+lanes at about 600 LUT each).  The production design is 87.0 k of 117.1 k LUT (74 %), and
+a build placed at 97.7 k did not route.  As they stand the 8-bit kernels would take the
+design to about 115 k, so the 8-bit bitstream needs an area pass before its block design
+(the drains' requantizers, VectorOPKernel8's lanes, the int16 modes the 8-bit build can
+drop).
+
+**Next:**
+1. **PoolingKernel8:** MaxPool and the exact average on int8 (static or offset) at 16
+   lanes.
+2. Channel-blocked operands (the δ plane read beside each channel plane) and outputs
+   (two passes over a group of 32 planes, as ConvKernel8's scan): `i8bv` / `i8ba`.
+3. SiLU on int8 inputs, exact into int8 or blocks (YOLO's `i8ba`).
+4. The block writer: VectorOP's int16 results — softmax P (2^-14 → base 2^-6),
+   GELU into a linear — as int8 blocks of 32 contiguous elements.
 
 ## Sources
 

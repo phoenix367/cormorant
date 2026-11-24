@@ -41,6 +41,13 @@ layer whose input needs 16 bits while its weight bytes matter (the LM head).
 **Unsigned tensors.**  A static post-ReLU tensor holds u in [0, 255] stored as
 q = u - 128; the consumer adds 128 * sum_k w[k][n] to its accumulator (in the
 bias, ``offset_bias``), and the padding of such a tensor is -128.
+
+**Element-wise ops** (VectorOPKernel8's int8 mode, ``vop8``): static int8 or
+offset operands, each shifted left onto a common grid (``vop8_shifts``), the
+exact sum / difference / product, a clamp (Relu, Relu6, Clip), rne by the
+output's shift and saturation — the exact result rounded once, what the CNN
+study's VectorOP computes (``onnx_i8``: the exact function of the exact
+operands, rne into the output's format).
 """
 from __future__ import annotations
 
@@ -311,3 +318,75 @@ def offset_bias(wq, axis: int = 0, dmax: int = DELTA_MAX) -> np.ndarray:
     accumulator, at the accumulator's exponent: (128 * sum_k w[k][n]) << dmax;
     ``axis`` is the reduction axis of wq."""
     return (U8_OFFSET * np.asarray(wq, dtype=np.int64).sum(axis=axis)) << dmax
+
+
+# ------------------------------------------------------------------ element-wise (VectorOPKernel8)
+VOP8_ADD, VOP8_SUB, VOP8_MUL = 0, 1, 2      # any other op code: a alone (pass, unary)
+VOP8_SHIFT_MAX = 15                          # the operands' pre-shifts: 4 bits
+VOP8_SO_MIN, VOP8_SO_MAX = -32, 31           # the output's shift: 6 bits, signed
+I32_LO, I32_HI = -2 ** 31, 2 ** 31 - 1       # the clamp registers
+
+
+def vop8_load(q, offset: bool = False) -> np.ndarray:
+    """A stored int8 tensor's integers: q, or u = q + 128 for an offset (unsigned) one."""
+    q = np.asarray(q, dtype=np.int64)
+    return q + U8_OFFSET if offset else q
+
+
+def vop8_store(r, offset: bool = False) -> np.ndarray:
+    """An int8 output's stored bytes: r saturated to [-128, 127], or to [0, 255] and
+    stored as u - 128 (an offset tensor)."""
+    r = np.asarray(r, dtype=np.int64)
+    if offset:
+        return np.clip(r, 0, 2 * U8_OFFSET - 1) - U8_OFFSET
+    return np.clip(r, I8_LO, I8_HI)
+
+
+def vop8(op: int, A, B=None, sa: int = 0, sb: int = 0, so: int = 0,
+         lo: int = I32_LO, hi: int = I32_HI) -> np.ndarray:
+    """VectorOPKernel8's int8 mode on loaded integers A, B (``vop8_load``), before
+    the store's saturation:
+      v = (A << sa) + (B << sb)  (ADD),  (A << sa) - (B << sb)  (SUB),  A * B  (MUL),
+          A << sa  (any other op: unary);
+      v = min(max(v, lo), hi)                       (the clamp: Relu lo = 0, ...)
+      r = rne(v / 2^so)  (so >= 0),  v * 2^-so  (so < 0)."""
+    if not (0 <= sa <= VOP8_SHIFT_MAX and 0 <= sb <= VOP8_SHIFT_MAX
+            and VOP8_SO_MIN <= so <= VOP8_SO_MAX and I32_LO <= lo <= I32_HI and I32_LO <= hi <= I32_HI):
+        raise ValueError(f"vop8: a shift or bound out of range (sa {sa}, sb {sb}, so {so})")
+    A = np.asarray(A, dtype=np.int64)
+    if op == VOP8_MUL:
+        v = A * np.asarray(B, dtype=np.int64)
+    elif op in (VOP8_ADD, VOP8_SUB):
+        b = np.asarray(B, dtype=np.int64) << sb
+        v = (A << sa) + (b if op == VOP8_ADD else -b)
+    else:
+        v = A << sa
+    v = np.minimum(np.maximum(v, lo), hi)
+    return rne_shr(v, so) if so >= 0 else v << -so
+
+
+def vop8_shifts(op: int, fa: int, fb: int = 0, fo: int = 0) -> Tuple[int, int, int]:
+    """(sa, sb, so) for operands at exponents fa, fb and the output at fo: ADD / SUB
+    on the finer operand's grid F = max(fa, fb) (sa = F - fa, sb = F - fb, so =
+    F - fo), MUL at fa + fb, a unary op at fa.  The clamp's bounds are integers at
+    that grid (``vop8_grid``).  A pre-shift past VOP8_SHIFT_MAX or an output shift
+    out of range raises ValueError: the operands' grids are too far apart."""
+    if op == VOP8_MUL:
+        sa, sb, so = 0, 0, fa + fb - fo
+    elif op in (VOP8_ADD, VOP8_SUB):
+        F = max(fa, fb)
+        sa, sb, so = F - fa, F - fb, F - fo
+    else:
+        sa, sb, so = 0, 0, fa - fo
+    if max(sa, sb) > VOP8_SHIFT_MAX or not VOP8_SO_MIN <= so <= VOP8_SO_MAX:
+        raise ValueError(f"vop8: exponents {fa}, {fb} -> {fo} out of the kernel's shifts "
+                         f"(sa {sa}, sb {sb}, so {so})")
+    return sa, sb, so
+
+
+def vop8_grid(op: int, fa: int, fb: int = 0) -> int:
+    """The exponent of ``vop8``'s v (before the output shift): the clamp's bounds are
+    value * 2^grid, e.g. Relu6's hi = 6 * 2^grid (an integer for grid >= -1)."""
+    if op == VOP8_MUL:
+        return fa + fb
+    return max(fa, fb) if op in (VOP8_ADD, VOP8_SUB) else fa

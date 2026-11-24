@@ -1,0 +1,13 @@
+// Copyright 2026 Ivan Gubochkin
+// SPDX-License-Identifier: Apache-2.0
+
+`verilator_config
+// Port name fixed by the HLS interface contract.
+lint_off -rule SYMRSVDWORD -file "*/vo8_core.sv" -match "*interrupt*"
+lint_off -rule SYMRSVDWORD -file "*/VectorOPKernel8.v" -match "*interrupt*"
+// The geometry struct is shared: the write port's burst generator uses a subset of it.
+lint_off -rule UNUSEDSIGNAL -file "*/vo8_burstgen.sv" -match "*'g'*"
+// Partially used address vectors (16-byte aligned bases, word-aligned AXI-Lite addresses).
+lint_off -rule UNUSEDSIGNAL -file "*" -match "*Bits of signal are not used*"
+// Register slices whose lookahead output (head_data) the user does not need.
+lint_off -rule PINCONNECTEMPTY -file "*/vo8_*_port.sv" -match "*head_data*"
