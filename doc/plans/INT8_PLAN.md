@@ -1644,6 +1644,15 @@ float 13.798; the `i8ob` rows are §9.9's):
 - **P4** (2× faster, one ConvKernel8 mode) stays on record as the lever if the prefill
   time matters.
 
+**Conv-only, considered and declined (2026-11-25).**  Dropping MatmulKernel8 would free
+about 20.5 k LUT, 22 BRAM tiles and 146 DSP.  ConvKernel8 would then need:
+- P4 for the prefill;
+- a second x read port, so the decode GEMV keeps 32 MAC/cycle.  In swapped roles each
+  weight byte is used once, so one port gives 16;
+- the scheduler's padding of the shapes its MatMul lowering rejects.
+
+The maintainer kept MatmulKernel8 and P1.
+
 **The attention** (§9.2 – §9.3, both modes):
 - q (ROPE's output) static int8 per head, as ConvKernel8's conv weights of q·Kᵀ;
 - K / V caches static int8 per KV head (ROPE / COPY into the caches; prefill's TRANSPOSE
@@ -1756,6 +1765,90 @@ more RTL, so a routed figure replaces the out-of-context budget.
 So 92.0 k LUT is now the largest design that has routed here, with more slack than
 production's.  The remaining phase-2 items (§10.10) go beyond it, so each needs this run
 again.
+
+## 11. Phase 3 plan: the scheduler (2026-11-25)
+
+**The gate** (§7): every library generated for the 8-bit platform, bit-exact on
+`host_emu`.  No scheduler module uses `int8_spec` yet.
+
+### 11.1 What the scheduler assumes today
+
+1. **One element type per project.**
+   - `Data_t` / `INFERENCE_BYTES_PER_ELEM` (`codegen/_header.py`), an element-unit DMA
+     pool (`codegen/_core.py`), element-counted buffer APIs (`codegen/_buf_impl.py`).
+   - `TensorInfo.dma` (`i32` / `f32`) can only make a tensor wider than `Data_t`.
+2. **The driver calls are written by hand.**
+   - About 175 literal `X<Kernel>_Set_*` calls in `codegen/_source.py`'s run helpers.
+   - `kernels.KERNEL_REGISTRY` names the int16 drivers.
+   - MatmulKernel8 has `d` at 0x7C, where the GEMV path writes `a_to_b`.
+3. **`numeric.py`:**
+   - the rank-1 weight encoding (`f_w = f_out + 8 − f_in`);
+   - a 2-byte element check;
+   - no exponents on VectorOP or Pool nodes.
+4. **The kernels' arithmetic is int16:**
+   - in the simulator (`codegen/_simulate.py`: floor, int16 saturation, 32-bit wrap);
+   - in `llm_nodes._kernel_out`;
+   - in the `host_emu` C models (`test/host_emu.py`, which has no Pool model).
+5. **The platform is frozen at import.**
+   - The five `_*_hw_config.py` constants are imported by value.
+   - `"kv260"` is hard-coded in `perf_calls`, `perf_model`, `planning`, `rpu_policy`,
+     `host_model` and `perf_calibrate`.
+   - `perf_calls.FIELDS` has no format field.
+6. **Q8.8 in the frontends and LLM nodes:**
+   - `F = 8` (`graph_builder.py`, `stereo.py`);
+   - int16 saturation literals and `int16_t` host C in the `*_nodes.py`;
+   - `score_exp` / `pv_exp`.
+
+### 11.2 The design
+
+- **A second platform, `platforms/kv260_i8.json`**, selected by `AXI_PLATFORM` as today:
+  - a `config: "i8"` key the resolvers accept, with the 8-bit bounds;
+  - a registry of the 8-bit kernels (drivers `x…kernel8`, register words);
+  - `perf_models/kv260_i8/`, `bitstream_config_kv260_i8.json`.
+  - The int16 platform stays as it is, so every existing test keeps its meaning.
+- **Storage:** `Data_t` stays int16 and int8 tensors get a narrow storage kind, `i8`.
+  - An `i8` tensor takes `ceil(n / 2)` elements of the pool, its offsets in bytes.
+  - Under W8A16 most activations stay int16 (norm, linear outputs).  Only the caches,
+    q, P, the weights and the CNN activations are int8.
+- **The kernels' arithmetic from `int8_spec`, in one place.**
+  - The simulator and the nodes' references call it.
+  - The `host_emu` models are ported from the testbenches' C++ oracles (`m8_ref.h`,
+    `cv8_ref.h`, `vo8_ref.h`, `pl8_ref.h`, `rowops_ref.h`), which are bit-exact with
+    `int8_spec`.
+- **8-bit kernel nodes** (or 8-bit modes of the existing nodes) and run helpers per 8-bit
+  driver:
+  - parameter records (`{int32 bias, u8 shift}`);
+  - δ planes beside blocked tensors;
+  - the offset (`u − 128`) flags.
+- **Weights:** `int8_spec.encode_weights` per output channel, and the 8-bit packing:
+  MatmulKernel8's 64-column tiles, ConvKernel8's 16 byte-lanes.
+
+### 11.3 Steps, each gated (simulation == `int8_spec`, `host_emu` == simulation)
+
+1. **The platform and storage:** `kv260_i8.json`, the resolvers, the registry, the `i8`
+   kind, the pool in bytes for it.
+2. **One kernel at a time, on generated test models** (as `test/gen_*_models.py`):
+   1. MatmulKernel8 (W8A16 GEMV and GEMM, int8 A static / blocked);
+   2. ConvKernel8;
+   3. VectorOPKernel8;
+   4. PoolingKernel8 (a first `host_emu` Pool model);
+   5. RowOpsKernel8 (`K_I8`).
+3. **SmolLM2-135M, P1** (§10.9):
+   - the study's policy `…+i8a16` with the attention as the unit computes it (§10.10);
+   - its formats into the frontend;
+   - `llm_sched_check` (study == simulation) and `llm_host_emu` (C == simulation).
+   - P·V needs int8 P, which VectorOPKernel8 does not write yet (§10.10).  Either
+     ConvKernel8's x16 mode takes P as int16 (no RTL, a study check), or the block
+     writer is built first.
+4. **The CNNs:** `onnx_i8`'s formats (static, blocked, offset, `o16`) into `axi.numeric`;
+   LeNet, ResNet-18, MobileNets, YOLOv5n.
+5. **The other models:** SmolVLM, BERT, Moonshine, Piper, LightStereo-S, V-JEPA 2,
+   SmolVLA.
+6. **The cost models:** the 8-bit kernels' cycles from their testbenches until the board's
+   performance model (phase 4).
+
+**The maintainer's choices (2026-11-25):** the narrow `i8` storage kind; kernel by kernel,
+then SmolLM2-135M.
 
 ## Sources
 
