@@ -1084,12 +1084,12 @@ checked against the fixtures.
 | ConvKernel8, step 2a: y blocked along pixels (P·V) | done: fmt b3, the dy plane at y's layout / 32; a scan pass per segment for the block shifts, then the output pass; 4 `requant_blocked` fixtures, 4 400 random jobs bit-exact; OOC 300 MHz WNS +0.050 ns, 22.1 k LUT (+3.3 k), 37.9 k FF |
 | ConvKernel8, step 2b: y blocked along channels (CNN i8b) | done: fmt b4, the dy plane `[N][C/32][H][W]` (a blocked x's layout); m-tiles in pairs, the scans' fit masks ANDed per pixel, the δ run after the pair; 5 fixtures, 6 900 random jobs bit-exact; OOC 300 MHz WNS +0.037 ns, 23.8 k LUT (+1.7 k), 38.4 k FF |
 | **VectorOPKernel8**, step 1 of §10.4: the CNN int8 element-wise ops | done: `kernels/vectorop_i8_rtl`, [VECTOROP_I8_RTL_KERNEL](../kernels/VECTOROP_I8_RTL_KERNEL.md): the RTL VectorOPKernel copied (every Q8.8 mode) + an int8 mode, 16 lanes; 20 int8 fixtures (`int8_spec.vop8`, the study's exact rounding asserted) + the 212 Q8.8 ones + 3 100 random jobs bit-exact; ideal memory 64 k ADD 4 419 cycles (Q8.8 8 514); OOC 300 MHz WNS +0.104 ns, 19.4 k LUT (the int16 kernel 9.6 k), 16.7 k FF, 30 BRAM36, 35 DSP |
-| PoolingKernel8 (§10.4) | – |
 | area pass (§10.5), step 1: the requantizers and VectorOPKernel8's lanes | done: −8.0 k LUT (MatmulKernel8 22.6 → 21.9 k, ConvKernel8 23.8 → 20.6 k, VectorOPKernel8 19.4 → 15.3 k); all three bit-exact (fixtures + 7 800 random jobs), 300 MHz OOC |
 | area pass, step 2: VectorOPKernel8 at 8 int8 lanes without DIV, MatmulKernel8's drain at four columns | done: −4.7 k LUT (VectorOPKernel8 → 11.9 k, MatmulKernel8 → 20.6 k); bit-exact (fixtures + 4 400 random jobs), 300 MHz OOC; the int8 VectorOP at the Q8.8 element rate, GEMMs whose drain shows 3–16 % slower, GEMV unchanged |
 | area pass, step 3: rounding by guard and sticky bits; ConvKernel8's δ word | done: −0.7 k LUT (ConvKernel8 → 20.0 k, MatmulKernel8 → 20.5 k); bit-exact (fixtures + 2 800 random jobs), 300 MHz OOC (ConvKernel8 WNS +0.018 ns) |
 | ConvKernel8 packed (§10.6): two MACs per DSP, the block shift on the 16-term sums | done: 512 MAC/cycle on 288 DSPs (was 512); 19.5 k LUT (−0.5 k), 29.8 k FF (−8.2 k), 294 DSP (−224); bit-exact (fixtures, 2 800 random jobs, the DSP48E2 check), 300 MHz OOC (WNS +0.020 ns); int8 jobs at the same cycles, W8A16 at half the MAC rate |
 | closing the LUT gap (§10.7): the camera path out of the 8-bit bitstream; RowOpsKernel8 (a copy) with TRANSPOSE's tile buffer in block RAM; ConvKernel8's biases in block RAM | done: RowOpsKernel8 24.4 k LUT (RowOpsKernel 27.2 k), ConvKernel8 18.2 k; bit-exact (RowOps fixtures + 4 135 random jobs and chains, ConvKernel8 fixtures + 3 600 random jobs); the 8-bit design ≈ 90.0 k LUT before PoolingKernel8 |
+| **PoolingKernel8** (§10.8): MaxPool and the exact average on int8, no Lp | done: `kernels/pool_i8_rtl`, [POOL_I8_RTL_KERNEL](../kernels/POOL_I8_RTL_KERNEL.md); `int8_spec.pool8` (the finaliser's division checked exhaustively); 35 int8 fixtures + the Q8.8 ones (but Lp's) + 3 100 random jobs bit-exact; int8 at the Q8.8 element rate; OOC 300 MHz WNS +0.059 ns, 10.8 k LUT (PoolingKernel 10.7 k), 11 DSP (29) |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1262,8 +1262,8 @@ design to about 115 k, so the 8-bit bitstream needs an area pass before its bloc
 drop).
 
 **Next:**
-1. **PoolingKernel8:** MaxPool and the exact average on int8 (static or offset) at 16
-   lanes (after the area pass, §10.5).
+1. **PoolingKernel8:** MaxPool and the exact average on int8 (static or offset): done,
+   §10.8.
 2. Channel-blocked operands (the δ plane read beside each channel plane) and outputs
    (two passes over a group of 32 planes, as ConvKernel8's scan): `i8bv` / `i8ba`.
 3. SiLU on int8 inputs, exact into int8 or blocks (YOLO's `i8ba`).
@@ -1478,6 +1478,48 @@ room, if needed:
 - the sigmoid / rsqrt tables or MatmulKernel8's LUTRAM accumulators;
 - the 600 free DSPs, for the drains' wide adds;
 - 27 free BRAM tiles.
+
+### 10.8 PoolingKernel8
+
+**The maintainer's choice (2026-11-24):** after §10.7, PoolingKernel8, as a copy
+(`kernels/pool_i8_rtl`, modules `pl8_*`, VLNV `xilinx.com:hls:PoolingKernel8:1.0`) of the
+RTL PoolingKernel with its MAX and AVG on Q8.8 and an int8 mode.  Lp is left out (§10.5).
+
+**The specification** (`int8_spec.pool8`, the CNN study's `onnx_i8` pooling):
+- MaxPool exact: the output keeps the input's exponent;
+- AveragePool / GlobalAveragePool: `rne(S · 2^sh / d)` of the in-bounds taps' sum
+  (`pool8_div`), sh the output's exponent minus the input's (|sh| ≤ 8);
+- static or offset (`u − 128`) tensors in and out.
+
+The kernel divides as `pool8_div_hw`:
+1. a reciprocal estimate, `q0 = (S · ceil(2^25 / d)) >> (25 − sh)`, which is within one
+   of the floor for |S| < 2^14;
+2. the remainder brought into [0, den) by one step;
+3. rne from 2r against den.
+
+`test_int8_spec.py` checks it equals the exact rne for every window sum of up to 49
+signed or offset bytes, every d from 1 to 49 and every sh from −8 to 8.  It also checks
+`pool8` against the float computation, as `scripts/gen_fixtures.py` does for every
+fixture.
+
+**The hardware** (POOL_I8_RTL_KERNEL §Architecture): the Q8.8 datapath carries the
+int8 values as 16-bit lanes.
+- **The loader** reads an int8 run's bytes and an expander makes each DDR word two
+  line-buffer words, so the emitter and the reducer's accumulation are unchanged.
+- **The finaliser** has the int8 MAX and the division: two DSPs a lane, 10 stages.
+- **The writer's drain** packs an int8 word from two row-buffer reads, at the Q8.8
+  element rate.
+
+**Results** (2026-11-25):
+- bit-exact: the Q8.8 fixtures (but Lp's) against the C++ model, the 35 int8 fixtures,
+  3 100 random jobs (half int8) at every timing and with random reset state;
+- the int8 mode at the Q8.8 cycles on half the bytes;
+- out of context 300 MHz (WNS +0.059 ns): 10.8 k LUT, 10.8 k FF, 3 BRAM tiles, 11 DSP,
+  against the RTL PoolingKernel's 10.7 k LUT and 29 DSP.
+
+The 8-bit design's budget (§10.7) becomes about 90.2 k LUT, 116.5 BRAM tiles, 59 URAM
+and 619 DSP.  Left for phase 2 are the int8 outputs of the row-ops unit and VectorOPKernel8,
+and the channel-blocked operands (§10.4), within the remaining ~1.6 k LUT.
 
 ## Sources
 

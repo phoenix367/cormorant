@@ -6,7 +6,7 @@ machine without an FPGA.
 
 | Layer | Needs | What it validates |
 |-------|-------|-------------------|
-| 1. **Python unit tests** | nothing | Inference scheduler correctness — codegen, DAG, layout, simulation, host ops, Llama / ViT ops, planning (1984 tests); the chat app (335 tests) |
+| 1. **Python unit tests** | nothing | Inference scheduler correctness — codegen, DAG, layout, simulation, host ops, Llama / ViT ops, planning (1987 tests); the chat app (335 tests) |
 | 2. **HLS C-sim** | gcc/g++, CMake (Verilator for the RTL kernels) | Each kernel's C++ reference against per-test golden vectors, and the five SystemVerilog kernels in Verilator against the same fixtures (`ctest`) |
 | 3. **RTL behavioural sim** | Vitis, Vivado | Per-kernel test-stand testbenches and the block-design testbench in xsim (no board) |
 | 4. **On-device correctness** | KV260 over SSH, bitstream loaded | End-to-end model output checked against Python-simulated ground truth |
@@ -65,7 +65,7 @@ cd inference-scheduler
 # Generate all test models first (one-time step)
 .venv/bin/python test/gen_all_models.py
 
-# Run all 1984 tests in 98 modules (all pass; the first run downloads the
+# Run all 1987 tests in 98 modules (all pass; the first run downloads the
 # 435 MB bertsquad-12 model for test_bert_base.py; test_moonshine.py's
 # TestMoonshineTiny skips until demo/asr/scripts/asr_study.py fetch has fetched
 # the Moonshine checkpoints, none else — -rs prints the reason of every skip)
@@ -247,6 +247,14 @@ RowOpsKernel for the 8-bit build: `TestRowOpsI8Rtl` runs the RTL RowOpsKernel's 
 300 random cases and 300 random descriptor chains against the same oracle
 (`tb/verilator/rowops_ref.h`); `RowOpsI8RtlDriver` checks the driver's register table;
 `make lint_rowops_i8_rtl` is its lint.
+
+PoolingKernel8 (`kernels/pool_i8_rtl/`,
+[POOL_I8_RTL_KERNEL](../kernels/POOL_I8_RTL_KERNEL.md)), a copy of the RTL PoolingKernel
+with an int8 mode: `TestPoolI8Rtl` runs the RTL PoolingKernel's fixtures (but Lp's) against
+the C++ model, the 35 int8 fixtures from `int8_spec` against the oracle
+`tb/verilator/pl8_ref.h`, and 200 random jobs (half int8); `PoolI8RtlFixtures` regenerates
+the int8 fixtures and compares; `PoolI8RtlDriver` checks the driver's register table;
+`make lint_pool_i8_rtl` is its lint.
 
 The SystemVerilog ConvKernel (`kernels/conv_rtl/`,
 [CONV_RTL_KERNEL](../kernels/CONV_RTL_KERNEL.md)) likewise: `TestConvRtl`

@@ -48,6 +48,12 @@ exact sum / difference / product, a clamp (Relu, Relu6, Clip), rne by the
 output's shift and saturation — the exact result rounded once, what the CNN
 study's VectorOP computes (``onnx_i8``: the exact function of the exact
 operands, rne into the output's format).
+
+**Pooling** (PoolingKernel8's int8 mode, ``pool8``): MaxPool exact (the output
+keeps the input's exponent); AveragePool the exact mean rne into the output's
+format, ``rne(S * 2^sh / d)`` of the window sum S over d taps (``pool8_div``),
+which the kernel computes as a reciprocal estimate and one correction
+(``pool8_div_hw``, equal for every S, d and sh in range).
 """
 from __future__ import annotations
 
@@ -392,3 +398,89 @@ def vop8_grid(op: int, fa: int, fb: int = 0, fo: int = 0) -> int:
     if op == VOP8_MUL:
         return fa + fb
     return max(fa, fb, fo) if op in (VOP8_ADD, VOP8_SUB) else max(fa, fo)
+
+
+# ---------------------------------------------------------------------------
+# PoolingKernel8's int8 mode (doc/plans/INT8_PLAN.md §10.8): a static or offset
+# int8 tensor in, a static or offset int8 tensor out.
+POOL8_MAX, POOL8_AVG = 0, 1
+POOL8_SH_MAX = 8                    # |sh| (the output's exponent minus the input's)
+POOL8_RK = 25                       # the reciprocal's bits: R(d) = ceil(2^25 / d) <= 2^25
+POOL8_D_MAX = 49                    # the taps of a window (7 x 7)
+
+
+def pool8_div(S, d, sh: int) -> np.ndarray:
+    """rne(S * 2^sh / d), exactly (integers S, d >= 1; |sh| <= POOL8_SH_MAX)."""
+    S = np.asarray(S, dtype=np.int64)
+    d = np.asarray(d, dtype=np.int64)
+    num = S << max(sh, 0)
+    den = d << max(-sh, 0)
+    q = np.floor_divide(num, den)
+    r = num - q * den
+    up = (2 * r > den) | ((2 * r == den) & (q & 1 == 1))
+    return q + up
+
+
+def pool8_recip(d) -> np.ndarray:
+    """The finaliser's reciprocal table: ceil(2^POOL8_RK / d) (0 for d = 0)."""
+    d = np.asarray(d, dtype=np.int64)
+    return np.where(d > 0, -((-(1 << POOL8_RK)) // np.maximum(d, 1)), 0)
+
+
+def pool8_div_hw(S, d, sh: int) -> np.ndarray:
+    """pool8_div as PoolingKernel8's finaliser computes it: q0 = (S * R(d)) >> (RK - sh)
+    (within one of floor(S 2^sh / d) for |S| < 2^14, |sh| <= 8), the remainder
+    r = S 2^max(sh,0) - q0 d 2^max(-sh,0) brought into [0, den) by one step, then
+    rne from 2r against den (ties to even).  d = 0 (no tap) gives 0."""
+    S = np.asarray(S, dtype=np.int64)
+    d = np.asarray(d, dtype=np.int64)
+    num = S << max(sh, 0)
+    den = d << max(-sh, 0)
+    q0 = (S * pool8_recip(d)) >> (POOL8_RK - sh)
+    r = num - q0 * den
+    lo, hi = r < 0, r >= den
+    q1 = q0 - lo + hi
+    r1 = r + np.where(lo, den, 0) - np.where(hi, den, 0)
+    up = (2 * r1 > den) | ((2 * r1 == den) & (q1 & 1 == 1))
+    return np.where(d > 0, q1 + up, 0)
+
+
+def pool8(x, kh: int, kw: int, sh: int = 1, sw: int = 1, pt: int = 0, pl: int = 0,
+          oh: int = None, ow: int = None, dh: int = 1, dw: int = 1, mode: int = POOL8_MAX,
+          x_off: bool = False, y_off: bool = False, shift: int = 0,
+          count_include_pad: bool = False) -> np.ndarray:
+    """PoolingKernel8's int8 mode on stored bytes x [N, C, H, W] (int8, or offset u - 128)
+    -> the stored bytes of y [N, C, oh, ow]:
+      MAX  v = the largest in-bounds tap (none: the output's low end)
+      AVG  v = pool8_div(S, d, shift): S the in-bounds taps' sum, d = kh * kw with
+           count_include_pad, else the in-bounds taps (a tap outside the input adds 0)
+    over the loaded integers (vop8_load: q, or u = q + 128), then vop8_store (saturation
+    to int8, or to [0, 255] stored as u - 128).  oh / ow default to the unpadded-right
+    output size: (H + pt - (kh - 1) dh - 1) // sh + 1."""
+    if mode not in (POOL8_MAX, POOL8_AVG) or abs(shift) > POOL8_SH_MAX:
+        raise ValueError(f"pool8: mode {mode} / shift {shift} out of range")
+    v = vop8_load(x, x_off)
+    N, C, H, W = v.shape
+    if oh is None:
+        oh = (H + pt - (kh - 1) * dh - 1) // sh + 1
+    if ow is None:
+        ow = (W + pl - (kw - 1) * dw - 1) // sw + 1
+    out = np.zeros((N, C, oh, ow), np.int64)
+    for i in range(oh):
+        for jj in range(ow):
+            taps, cnt = [], 0
+            for a in range(kh):
+                for b in range(kw):
+                    ih, iw = i * sh - pt + a * dh, jj * sw - pl + b * dw
+                    if 0 <= ih < H and 0 <= iw < W:
+                        taps.append(v[:, :, ih, iw])
+                        cnt += 1
+            if mode == POOL8_MAX:
+                r = np.max(taps, axis=0) if taps else np.full((N, C), -(1 << 40), np.int64)
+            else:
+                S = np.sum(taps, axis=0) if taps else np.zeros((N, C), np.int64)
+                d = kh * kw if count_include_pad else cnt
+                r = pool8_div_hw(S, np.full((N, C), d), shift)
+            out[:, :, i, jj] = r
+    return vop8_store(out, y_off)
+

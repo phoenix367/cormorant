@@ -318,5 +318,61 @@ class TestUnsignedOffset(unittest.TestCase):
         self.assertTrue(np.all((s8.to_offset(u) >= -128) & (s8.to_offset(u) <= 127)))
 
 
+class TestPool8(unittest.TestCase):
+
+    def test_division_hw_equals_exact(self):
+        # every window sum of up to 49 offset bytes (and of signed ones), every d, every shift
+        S = np.arange(-49 * 128, 49 * 255 + 1, dtype=np.int64)
+        for sh in range(-s8.POOL8_SH_MAX, s8.POOL8_SH_MAX + 1):
+            for d in range(1, s8.POOL8_D_MAX + 1):
+                np.testing.assert_array_equal(s8.pool8_div_hw(S, d, sh), s8.pool8_div(S, d, sh),
+                                              err_msg=f"d {d} sh {sh}")
+
+    def test_division_is_rne_of_the_exact_quotient(self):
+        from fractions import Fraction
+        rng = np.random.default_rng(3)
+        for _ in range(3000):
+            S, d, sh = int(rng.integers(-6272, 12496)), int(rng.integers(1, 50)), int(rng.integers(-8, 9))
+            q = Fraction(S) * Fraction(2) ** sh / d
+            fl = q.numerator // q.denominator
+            rem = q - fl
+            want = fl + (1 if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and fl % 2) else 0)
+            self.assertEqual(int(s8.pool8_div(S, d, sh)), want)
+
+    def test_pool_against_float(self):
+        # the CNN study's semantics: max over the in-bounds taps, the exact mean rne
+        rng = np.random.default_rng(5)
+        for _ in range(60):
+            kh, kw = int(rng.integers(1, 8)), int(rng.integers(1, 8))
+            sh_, sw = int(rng.integers(1, 3)), int(rng.integers(1, 3))
+            pt, pl = int(rng.integers(0, kh)), int(rng.integers(0, kw))
+            H, W = int(rng.integers(kh, 12)), int(rng.integers(kw, 12))
+            x_off, y_off = bool(rng.integers(0, 2)), bool(rng.integers(0, 2))
+            mode = int(rng.integers(0, 2))
+            shift = int(rng.integers(-3, 4)) if mode == s8.POOL8_AVG else 0
+            cip = bool(rng.integers(0, 2))
+            x = rng.integers(-128, 128, size=(1, 3, H, W))
+            y = s8.pool8(x, kh, kw, sh_, sw, pt, pl, mode=mode, x_off=x_off, y_off=y_off,
+                         shift=shift, count_include_pad=cip)
+            v = x + (128 if x_off else 0)
+            oh, ow = y.shape[2:]
+            for i in range(oh):
+                for j in range(ow):
+                    vals, cnt = [], 0
+                    for a in range(kh):
+                        for b in range(kw):
+                            ih, iw = i * sh_ - pt + a, j * sw - pl + b
+                            if 0 <= ih < H and 0 <= iw < W:
+                                vals.append(v[0, :, ih, iw].astype(np.float64))
+                                cnt += 1
+                    if mode == s8.POOL8_MAX:
+                        f = np.max(vals, axis=0)
+                    else:
+                        f = np.sum(vals, axis=0) / (kh * kw if cip else cnt) * 2.0 ** shift
+                    lo, hi = (0, 255) if y_off else (-128, 127)
+                    want = np.clip(s8.rne_float(f), lo, hi) - (128 if y_off else 0)
+                    np.testing.assert_array_equal(y[0, :, i, j], want)
+
+
 if __name__ == "__main__":
     unittest.main()
