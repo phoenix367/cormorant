@@ -1,0 +1,120 @@
+// Copyright 2026 Ivan Gubochkin
+// SPDX-License-Identifier: Apache-2.0
+
+// ---------------------------------------------------------------------------
+// cv8_ref.h — the C++ oracle of ConvKernel8 (doc/plans/INT8_PLAN.md §10.3):
+// int8_spec's convolution (inference-scheduler/src/int8_spec.py: matmul over
+// the im2col, requant) on a job's DDR image, through the kernel's layouts.
+// The testbench checks the RTL against it, and it against the fixtures of
+// scripts/gen_fixtures.py.
+//
+//   x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16)
+//         xpad for a tap outside the input
+//   acc = bias + Σ_taps x' · w            (40 bits, wrapping)
+//   y   = sat(rne(acc / 2^s))             (per output channel; int8 or int16)
+//
+// Layouts: x NCHW (int8 or int16); the δ plane [N][ceil(C/32)][H][W] bytes;
+// weights int8 [out_ch][ic_tiles][kh][kw][16] (depthwise [out_ch][roundup(kh·kw, 16)]);
+// parameters 8 bytes per output channel {int32 bias, uint8 shift}; y NCHW with
+// the y channel pattern, int8 or int16.
+// ---------------------------------------------------------------------------
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+struct Cv8Job {
+  uint32_t n = 1, ic = 1, h = 1, w = 1, oc = 1, oh = 1, ow = 1, kh = 1, kw = 1;
+  uint32_t sh = 1, sw = 1, dh = 1, dw = 1, pt = 0, pl = 0, dwm = 0;
+  uint32_t ycs = 0, ycn = 0, ygs = 0;      // the y channel pattern; 0 0 0 = dense NCHW
+  uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16
+  int32_t  xpad = 0;                        // 16-bit, the widened padding value
+  uint64_t x = 0, wt = 0, b = 0, y = 0, d = 0;   // byte addresses
+};
+
+inline int cv8_xfmt(const Cv8Job& t) { return (t.fmt & 3) == 3 ? 2 : (int)(t.fmt & 3); }
+inline uint32_t cv8_xb(const Cv8Job& t) { return cv8_xfmt(t) == 2 ? 2 : 1; }
+inline uint32_t cv8_yb(const Cv8Job& t) { return (t.fmt & 4) ? 2 : 1; }
+inline uint32_t cv8_ic_tiles(uint32_t ic) { return (ic + 15) / 16; }
+inline uint32_t cv8_nb(uint32_t ic) { return (ic + 31) / 32; }
+inline uint64_t cv8_per_m(const Cv8Job& t) { return (uint64_t)t.kh * t.kw * cv8_ic_tiles(t.ic) * 16; }
+inline uint64_t cv8_dw_stride(const Cv8Job& t) { return ((uint64_t)t.kh * t.kw + 15) / 16 * 16; }
+inline uint64_t cv8_w_bytes(const Cv8Job& t) { return t.dwm ? t.oc * cv8_dw_stride(t) : t.oc * cv8_per_m(t); }
+// byte index of weight (m, c, khi, kwi) (c: the input channel; depthwise: c = m, unused)
+inline uint64_t cv8_w_index(const Cv8Job& t, uint32_t m, uint32_t c, uint32_t khi, uint32_t kwi) {
+  if (t.dwm) return (uint64_t)m * cv8_dw_stride(t) + khi * t.kw + kwi;
+  return (uint64_t)m * cv8_per_m(t) + (uint64_t)(c / 16) * t.kh * t.kw * 16 + (khi * t.kw + kwi) * 16 + c % 16;
+}
+inline bool cv8_y_pattern(const Cv8Job& t) { return t.ycs || t.ycn || t.ygs; }
+// element offset of image ni's channel c: (c mod y_cn) * y_cs + (c div y_cn) * y_gs
+inline uint64_t cv8_y_base(const Cv8Job& t, uint32_t ni, uint32_t c) {
+  const uint64_t hw = (uint64_t)t.oh * t.ow, cs = t.ycs ? t.ycs : hw;
+  const uint64_t cb = t.ycn ? (uint64_t)(c % t.ycn) * cs + (uint64_t)(c / t.ycn) * t.ygs : c * cs;
+  return (uint64_t)ni * t.oc * hw + cb;
+}
+
+inline int64_t cv8_wrap40(int64_t v) {
+  const int64_t M = (int64_t)1 << 40;
+  v &= M - 1;
+  return (v >= (M >> 1)) ? v - M : v;
+}
+
+inline int64_t cv8_rne_shr(int64_t v, int s) {
+  if (s == 0) return v;
+  const int64_t fl = v >> s;
+  const int64_t rem = v - (fl << s), half = (int64_t)1 << (s - 1);
+  return (rem > half || (rem == half && (fl & 1))) ? fl + 1 : fl;
+}
+
+// y[ni][m][oh][ow] as int32 values (the DDR image through `rd8`).
+template <class Mem>
+void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out) {
+  const int xf = cv8_xfmt(t);
+  const bool y16 = (t.fmt & 4) != 0;
+  const uint64_t hw = (uint64_t)t.h * t.w, ohw = (uint64_t)t.oh * t.ow;
+  out.assign((size_t)t.n * t.oc * ohw, 0);
+  // the widened input, [ni][c][ih][iw]
+  std::vector<int32_t> xs((size_t)t.n * t.ic * hw);
+  for (uint32_t ni = 0; ni < t.n; ni++)
+    for (uint32_t c = 0; c < t.ic; c++)
+      for (uint64_t p = 0; p < hw; p++) {
+        const uint64_t e = ((uint64_t)ni * t.ic + c) * hw + p;
+        int32_t v;
+        if (xf == 2) {
+          v = (int16_t)(mem.rd8(t.x + 2 * e) | (mem.rd8(t.x + 2 * e + 1) << 8));
+        } else {
+          const int dl = (xf == 1)
+              ? (mem.rd8(t.d + ((uint64_t)ni * cv8_nb(t.ic) + c / 32) * hw + p) & 7) : 0;
+          v = (int32_t)(int8_t)mem.rd8(t.x + e) * (1 << (7 - dl));
+        }
+        xs[e] = v;
+      }
+  const int64_t xpad = (int16_t)(t.xpad & 0xFFFF);
+  for (uint32_t ni = 0; ni < t.n; ni++)
+    for (uint32_t m = 0; m < t.oc; m++) {
+      const uint64_t pr = t.b + 8ull * m;
+      const int32_t bias = (int32_t)(mem.rd8(pr) | (mem.rd8(pr + 1) << 8) | (mem.rd8(pr + 2) << 16) |
+                                     ((uint32_t)mem.rd8(pr + 3) << 24));
+      int s = mem.rd8(pr + 4) & 63;
+      if (s > 40) s = 40;
+      const uint32_t c0 = t.dwm ? m : 0, c1 = t.dwm ? m + 1 : t.ic;
+      for (uint32_t oy = 0; oy < t.oh; oy++)
+        for (uint32_t ox = 0; ox < t.ow; ox++) {
+          int64_t acc = bias;
+          for (uint32_t c = c0; c < c1; c++)
+            for (uint32_t khi = 0; khi < t.kh; khi++)
+              for (uint32_t kwi = 0; kwi < t.kw; kwi++) {
+                const int64_t ih = (int64_t)oy * t.sh - t.pt + (int64_t)khi * t.dh;
+                const int64_t iw = (int64_t)ox * t.sw - t.pl + (int64_t)kwi * t.dw;
+                const int64_t xv = (ih < 0 || ih >= t.h || iw < 0 || iw >= t.w)
+                    ? xpad : xs[((uint64_t)ni * t.ic + c) * hw + (uint64_t)ih * t.w + iw];
+                const int64_t wv = (int8_t)mem.rd8(t.wt + cv8_w_index(t, m, c, khi, kwi));
+                acc += xv * wv;
+              }
+          int64_t q = cv8_rne_shr(cv8_wrap40(acc), s);
+          const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
+          q = q < lo ? lo : q > hi ? hi : q;
+          out[((size_t)ni * t.oc + m) * ohw + (uint64_t)oy * t.ow + ox] = (int32_t)q;
+        }
+    }
+}

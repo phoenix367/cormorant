@@ -1080,6 +1080,8 @@ checked against the fixtures.
 | lint, Verilator gate (fixtures + random), perf | done: 24 fixtures (the oracle = int8_spec on all) + random cases bit-exact; GEMV 30.6–31.5 MAC/cycle (int16 kernel 15.4–15.9), GEMM 95–124 |
 | OOC synthesis at 300 MHz, area | done: WNS +0.052 ns; 22.6 k LUT (int16 kernel 14.0 k), 18.9 k FF, 22 BRAM36 (38), 146 DSP (138) |
 | netlist equivalence (`tools/neteq`) | – (needs a job set of its own) |
+| **ConvKernel8**, step 1 of §10.3 | done: `kernels/conv_i8_rtl`, [CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md): 19 fixtures (the oracle = int8_spec on all) + 4 000 random jobs bit-exact, DSP48E2 check 0 mismatches; ideal-memory cycles at the int16 grid's (depthwise 64 ch 56² 78.0 k → 65.8 k); OOC at 300 MHz WNS +0.031 ns, 18.8 k LUT (int16 13.7 k), 36.4 k FF, 46 BRAM tiles (60), 50 URAM (48), 518 DSP |
+| ConvKernel8, step 2: blocked outputs | – |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1151,6 +1153,38 @@ per output channel: `int8_spec.matmul` / `requant` over the im2col.
      - fixtures from the Python spec (im2col + `matmul` / `requant`);
      - the Verilator gate, perf, OOC synthesis at 300 MHz.
 2. Blocked outputs: along pixels, then along channels.
+
+**Step 1, the design in detail** (`kernels/conv_i8_rtl`, done 2026-11-24, §10.2):
+- **Registers.**  The int16 map stays, plus:
+  - 0xE0 `fmt`: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16;
+  - 0xE8 `xpad`;
+  - 0xF0 / 0xF4 `d`, the δ plane.
+
+  `bias` addresses the parameter records, which are always read; `has_bias` is ignored.
+- **Sequencer.**  A sweep also carries `d_cbase = (ni · ceil(in_ch/32) + ct/2) · in_hw`.
+- **x loader (`cv8_xload`).**
+  - Runs count bytes.  A row's δ run is a 17th row buffer, and each column's δ shifts
+    all 16 channels.
+  - It emits 16-bit `x'` columns.
+  - The line buffer and patch are unchanged, except that a tap outside the input takes
+    `xpad` (a mux before the patch FIFO) and other masked lanes take 0.
+- **Weights.**  A position is one 16-lane beat; there are no half tiles, so `pmw =
+  n_pos · ic_tiles`.  Depthwise packs 16 positions to a beat.
+- **Parameters (`cv8_bias`).**  The bias RAM holds 32-bit lanes for the seeds; the 6-bit
+  shifts sit in a per-m-tile RAM for the drain.
+- **Engine.**
+  - Weight-cache lanes are 8 bits.
+  - Seeds are the sign-extended bias (no `<< 8`).
+  - Accumulators are 40-bit lanes (640-bit words).
+  - MAC chains: an 8-bit weight on A, the 16-bit patch on B, P kept at 40 bits.
+- **Drain.**
+  - Eight channels a cycle: rne by the channel's shift, saturated to int8 or int16.
+  - A byte transposer of 16 banks × 8 bits at `{buf, channel, word}`.  Byte b of
+    channel m1's run is in bank `(m1 + b) mod 16` for int8 and `(2·(m1 mod 8) + b) mod
+    16` for int16, so both the fill's eight channels and the emitter's 16 bytes are
+    conflict-free.
+  - The emitter rotates bytes onto the run's byte alignment.
+  - The y writer works in byte lanes.
 
 Then the rest of phase 2:
 - VectorOP / PoolingKernel at 16 int8 lanes with exponent pre-shifts;
