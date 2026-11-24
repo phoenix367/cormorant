@@ -23,14 +23,22 @@ class TestRpuLanes(unittest.TestCase):
     }
 
     def test_reg_words_match_driver_generators(self):
+        """Both kernel sets: the int16 kernels' and the 8-bit platform's
+        (kernels/<k>_i8_rtl/scripts/gen_driver.py, doc/plans/INT8_PLAN.md §11)."""
         import re
+        from src.kernels import registry
         root = os.path.join(os.path.dirname(__file__), "..", "..")
-        for kd in KERNEL_REGISTRY.values():
-            src = open(os.path.join(root, self._GEN[kd.name])).read()
-            regs = re.findall(r'\(\s*"[a-z_0-9]+",\s*(0x[0-9a-fA-F]+),\s*(\d+)', src)
-            self.assertTrue(regs, kd.name)
-            end = max(int(o, 16) + (8 if int(w) > 32 else 4) for o, w in regs)
-            self.assertEqual(kd.rpu_reg_words, (end - 0x10) // 4, kd.name)
+        for config in ("i16", "i8"):
+            for kd in registry(config).values():
+                gen = self._GEN[kd.name]
+                if config == "i8":
+                    gen = gen.replace("_rtl/", "_i8_rtl/")
+                src = open(os.path.join(root, gen)).read()
+                regs = re.findall(r'\(\s*"[a-z_0-9]+",\s*(0x[0-9a-fA-F]+),\s*(\d+)', src)
+                self.assertTrue(regs, kd.name)
+                end = max(int(o, 16) + (8 if int(w) > 32 else 4) for o, w in regs)
+                self.assertEqual(kd.rpu_reg_words, (end - 0x10) // 4, (config, kd.name))
+                self.assertLessEqual(kd.rpu_reg_words, 60, (config, kd.name))   # RPU_REG_WORDS_MAX
 
     def test_lanes_are_the_registry_order(self):
         lanes = [kd.rpu_lane for kd in KERNEL_REGISTRY.values()]

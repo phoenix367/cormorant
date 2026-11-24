@@ -347,10 +347,14 @@ def clearly_faster(cand: Tuple[float, float], base: Tuple[float, float], min_gai
     return tc * (1.0 + ec) < tb * (1.0 - eb) * (1.0 - min_gain)
 
 
-def default_model_path(bitstream_id: Optional[str], platform: str = "kv260") -> Optional[Path]:
+def default_model_path(bitstream_id: Optional[str], platform: Optional[str] = None) -> Optional[Path]:
+    """perf_models/<platform>/<bitstream_id>.json (platform: the current one,
+    ``AXI_PLATFORM`` / ``kv260``), or None when it does not exist."""
     if not bitstream_id:
         return None
-    p = Path(__file__).resolve().parent.parent / "perf_models" / platform / f"{bitstream_id}.json"
+    from . import platform_config
+    p = (Path(__file__).resolve().parent.parent / "perf_models" / (platform or platform_config.name())
+         / f"{bitstream_id}.json")
     return p if p.exists() else None
 
 

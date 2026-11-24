@@ -129,8 +129,9 @@ class PlanError(RuntimeError):
 
 def resolve_perf_model(opts: PlanOptions):
     """The PerfModel planning uses: ``opts.perf_model``, else the model of the
-    bitstream named in bitstream_config_kv260.json
-    (perf_models/kv260/<bitstream-id>.json).  Loaded once per path."""
+    bitstream named in bitstream_config_<platform>.json
+    (perf_models/<platform>/<bitstream-id>.json; the platform ``AXI_PLATFORM`` /
+    ``kv260``).  Loaded once per path."""
     from .perf_calls import local_bitstream_id
     from .perf_model import PerfModel, default_model_path
     path = opts.perf_model
@@ -138,10 +139,12 @@ def resolve_perf_model(opts: PlanOptions):
         bid = local_bitstream_id()
         p = default_model_path(bid)
         if p is None:
+            from . import platform_config
+            pf = platform_config.name()
             raise PlanError(
                 "--plan: no performance model"
-                + (f" for bitstream {bid} (perf_models/kv260/{bid}.json)" if bid else
-                   " (bitstream_config_kv260.json names no built bitstream)")
+                + (f" for bitstream {bid} (perf_models/{pf}/{bid}.json)" if bid else
+                   f" (bitstream_config_{pf}.json names no built bitstream)")
                 + "; run perf_calibrate.py all, or pass --perf-model")
         path = str(p)
     if path not in _MODELS:

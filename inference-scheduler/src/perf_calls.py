@@ -114,9 +114,12 @@ def bitstream_id(bit_path: Path) -> str:
 
 def _bitstream_config(config: Optional[Path]) -> Tuple[Path, dict]:
     """The ``bitstream`` section of ``bitstream_config_<platform>.json``
-    (default: the KV260 one next to this package); {} when it is missing."""
+    (default: the current platform's next to this package, ``AXI_PLATFORM`` /
+    ``kv260``); {} when it is missing."""
     import json
-    cfg = Path(config) if config else Path(__file__).resolve().parent.parent / "bitstream_config_kv260.json"
+    from . import platform_config
+    cfg = Path(config) if config else (Path(__file__).resolve().parent.parent
+                                       / f"bitstream_config_{platform_config.name()}.json")
     try:
         return cfg, json.loads(cfg.read_text())["bitstream"]
     except (OSError, KeyError, ValueError):

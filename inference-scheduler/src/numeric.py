@@ -13,7 +13,12 @@ a JSON object
      "state":     [tensor, ...],
      "layout":    {tensor: [G, D]},
      "test_fill": {tensor: int},
+     "dma":       {tensor: "i32" | "f32" | "i8"},
      "engine":    {MatMul output: "conv" | "matmul"}}
+
+(``dma``: a DMA tensor stored wider than Data_t, int32 or float32, or narrower,
+int8, one byte an element; ``i8`` only on the 8-bit platform,
+doc/plans/INT8_PLAN.md §11.2.)
 
 * ``exp`` — power-of-two exponents: a fixed-point tensor stores raw int16
   with value ``raw * 2^-f`` (f = 8 is ap_fixed<16,8> itself).  The kernels
@@ -66,6 +71,7 @@ from typing import Dict
 
 import numpy as np
 
+from . import platform_config
 from .nodes import SchedulerError
 
 METADATA_KEY = "axi.numeric"
@@ -76,7 +82,9 @@ class NumericError(SchedulerError):
     pass
 
 
-DMA_KINDS = ("i32", "f32")      # int32 at a power-of-two exponent; float32 (the unit's DEQUANT output)
+# int32 at a power-of-two exponent; float32 (the unit's DEQUANT output); int8 (the
+# 8-bit platform's narrow storage kind, doc/plans/INT8_PLAN.md §11.2: one byte an element)
+DMA_KINDS = ("i32", "f32", "i8")
 
 
 def empty() -> dict:
@@ -128,6 +136,9 @@ def apply(tensors: dict, meta: dict, dtype) -> None:
         t = _get(tensors, name, "dma")
         if kind not in DMA_KINDS:
             raise NumericError(f"dma tensor '{name}': kind {kind!r} not in {DMA_KINDS}")
+        if kind == "i8" and not platform_config.is_i8():
+            raise NumericError(f"dma tensor '{name}': kind 'i8' needs the 8-bit platform "
+                               f"(AXI_PLATFORM={platform_config.name()})")
         if t.host is not None:
             raise NumericError(f"tensor '{name}': both a host and a dma kind")
         t.dma = kind

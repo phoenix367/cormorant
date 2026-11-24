@@ -1850,6 +1850,22 @@ again.
 **The maintainer's choices (2026-11-25):** the narrow `i8` storage kind; kernel by kernel,
 then SmolLM2-135M.
 
+### 11.4 Progress
+
+**Step 1, the platform and storage (2026-11-25): done.**
+- **`platforms/kv260_i8.json`** (`"config": "i8"`; MatmulKernel8's 64-column tiles; the
+  flags `vectorop.div`, `pool.lp`, `rowops.i8`) and **`src/platform_config.py`**, read
+  at call time.
+- **`kernels.KERNEL_REGISTRY` follows the platform:** the 8-bit drivers (`x<kernel>8`)
+  under the same names, lanes and bases.  `test_kernels` checks both sets' register
+  words against their driver generators: 36, 38, 60, 43 and 27 words, ConvKernel8's
+  exactly the R5 recorder's 60.
+- **The `dma: "i8"` kind:** one byte an element, `ceil(n / 2)` Data_t; only on the 8-bit
+  platform.
+- **CMake:** `synthesize_kv260_i8` packages the 8-bit IPs.
+- **The perf-model, host-model and bitstream-config defaults follow the platform.**
+- **Tests:** `test_platform_i8.py`; the scheduler suite 1 997 passed.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

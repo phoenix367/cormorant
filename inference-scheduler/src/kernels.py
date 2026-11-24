@@ -11,14 +11,22 @@ To add a new kernel:
 
 Everything else — driver file selection, CMakeLists, inference_init() signature,
 UIO device name macros — is derived automatically from the registry.
+
+The 8-bit platform (``platforms/kv260_i8.json``, ``src/platform_config.py``)
+carries the 8-bit kernels under the same names: their entries differ in the
+driver (``x<kernel>8``), its C type and the register map's length.
+``KERNEL_REGISTRY`` resolves to the current platform's set at each lookup.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass
-from typing import List, Tuple
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Dict, Iterator, List, Tuple
+
+from . import platform_config
 
 
-__all__ = ["KernelDesc", "KERNEL_REGISTRY"]
+__all__ = ["KernelDesc", "KERNEL_REGISTRY", "registry"]
 
 
 @dataclass(frozen=True)
@@ -260,7 +268,7 @@ or re-run inference_scheduler.py with:
 # To add a new kernel, append a new entry here.
 # ---------------------------------------------------------------------------
 
-KERNEL_REGISTRY: dict = {
+_I16_REGISTRY: Dict[str, KernelDesc] = {
     "VectorOPKernel": KernelDesc(
         name="VectorOPKernel",
         rpu_lane=0,
@@ -319,6 +327,69 @@ KERNEL_REGISTRY: dict = {
 }
 
 
+# ---------------------------------------------------------------------------
+# The 8-bit configuration's kernels (doc/plans/INT8_PLAN.md §10): the same
+# names, lanes, bases and UIO names; their drivers are kernels/<k>_i8_rtl/
+# scripts/gen_driver.py's (x<kernel>8, X<Kernel>8), their register maps longer.
+# ---------------------------------------------------------------------------
+
+_I8_DRIVER = {   # name -> (driver prefix, C type, argument words from 0x10, the kernel's directory)
+    "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 36, "vectorop_i8_rtl", "VectorOPKernel8"),
+    "MatmulKernel":   ("xmatmulkernel8", "XMatmulkernel8", 38, "matmul_i8_rtl", "MatmulKernel8"),
+    "ConvKernel":     ("xconvkernel8", "XConvkernel8", 60, "conv_i8_rtl", "ConvKernel8"),
+    "PoolKernel":     ("xpoolingkernel8", "XPoolingkernel8", 43, "pool_i8_rtl", "PoolingKernel8"),
+    "RowOpsKernel":   ("xrowopskernel8", "XRowopskernel8", 27, "rowops_i8_rtl", "RowOpsKernel8"),
+}
+
+
+def _i8_files(prefix: str) -> Tuple[str, ...]:
+    return (f"{prefix}.h", f"{prefix}_hw.h", f"{prefix}.c", f"{prefix}_sinit.c", f"{prefix}_linux.c")
+
+
+def _i8_readme(prefix: str, c_type: str, kdir: str, ip: str) -> str:
+    files = "\n".join(f"  {f}" for f in _i8_files(prefix))
+    return (f"# driver/\n\nPlace {c_type} driver sources here before building.\n\n"
+            f"Required files:\n{files}\n\n"
+            f"These are {ip}'s driver (the 8-bit configuration, doc/plans/INT8_PLAN.md),\n"
+            f"written by kernels/{kdir}/scripts/gen_driver.py.  Generate them in the\n"
+            f"axi_demo build directory (build/):\n\n  make driver_{kdir}\n\n"
+            f"then copy them from\n\n  <axi_demo>/build/kernels/{kdir}/driver/{ip}_v1_0/src/\n")
+
+
+_I8_REGISTRY: Dict[str, KernelDesc] = {
+    name: replace(kd, driver_prefix=_I8_DRIVER[name][0], c_type=_I8_DRIVER[name][1],
+                  rpu_reg_words=_I8_DRIVER[name][2], driver_files=_i8_files(_I8_DRIVER[name][0]),
+                  driver_readme=_i8_readme(*_I8_DRIVER[name][:2], *_I8_DRIVER[name][3:]))
+    for name, kd in _I16_REGISTRY.items()
+}
+
+
+def registry(config: str = None) -> Dict[str, KernelDesc]:
+    """The kernel set of a configuration (``"i16"`` / ``"i8"``; default: the
+    current platform's, ``platform_config.config()``)."""
+    return _I8_REGISTRY if (config or platform_config.config()) == "i8" else _I16_REGISTRY
+
+
+class _PlatformRegistry(Mapping):
+    """``KERNEL_REGISTRY``: the current platform's kernel set, resolved at each
+    lookup (importers hold this object, so a platform switch reaches them)."""
+
+    def __getitem__(self, name: str) -> KernelDesc:
+        return registry()[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(registry())
+
+    def __len__(self) -> int:
+        return len(registry())
+
+    def __repr__(self) -> str:
+        return f"KERNEL_REGISTRY({platform_config.config()}: {list(registry())})"
+
+
+KERNEL_REGISTRY: Mapping = _PlatformRegistry()
+
+
 def all_driver_files() -> List[str]:
     """All driver file names across all registered kernels (for multi-kernel projects)."""
     files: List[str] = []
@@ -338,7 +409,8 @@ def mixed_driver_readme(kernel_names: List[str]) -> str:
         kd = KERNEL_REGISTRY[name]
         rtl = {"MatmulKernel": "matmul", "VectorOPKernel": "vectorop", "PoolKernel": "pool",
                "ConvKernel": "conv", "RowOpsKernel": "rowops"}.get(kd.name)
-        source = (f"make driver_{rtl}_rtl (the SystemVerilog kernel's driver)"
+        suffix = "_i8_rtl" if kd.driver_prefix.endswith("8") else "_rtl"
+        source = (f"make driver_{rtl}{suffix} (the SystemVerilog kernel's driver)"
                   if rtl else f"Vitis HLS synthesis output for {kd.name}")
         sections.append(
             f"## {kd.name} driver\n\n"

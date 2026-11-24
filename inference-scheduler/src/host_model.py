@@ -119,8 +119,10 @@ def observations_from_profile(graph, layers: Iterable[dict]) -> List[Tuple[objec
     return out
 
 
-def default_host_model_path(platform: str = "kv260") -> Path:
-    return Path(__file__).resolve().parent.parent / "perf_models" / platform / "host.json"
+def default_host_model_path(platform: str = None) -> Path:
+    """perf_models/<platform>/host.json (platform: the current one, ``AXI_PLATFORM`` / ``kv260``)."""
+    from . import platform_config
+    return Path(__file__).resolve().parent.parent / "perf_models" / (platform or platform_config.name()) / "host.json"
 
 
 __all__ = ("FEATURES", "is_host_op", "signature", "features", "HostModel",

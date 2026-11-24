@@ -64,6 +64,7 @@ AXI_PLATFORM=zcu102 .venv/bin/python inference_scheduler.py model.onnx
 | `part` | yes | — | Xilinx device part string passed to `set_part` |
 | `board` | no | *(none)* | Board identifier passed to `set_part -board` |
 | `clock` | no | *(none)* | Informational: the target clock (MHz) of the retired Vitis HLS synthesis.  The RTL IPs' out-of-context checks use their own period (`<K>_RTL_PERIOD`, 3.333 ns); the block design runs the kernels at 250 MHz from an MMCM (`hw/cormorant_hw_128/scripts/bd_kernel_clock.tcl`, [FMAX_250_PLAN](../plans/FMAX_250_PLAN.md)) |
+| `config` | no | `"i16"` | The kernel set the platform's bitstream carries: `"i16"`, the int16 kernels; `"i8"`, the 8-bit configuration's kernels (MatmulKernel8, ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8; [INT8_PLAN](../plans/INT8_PLAN.md) §10–§11).  It selects the scheduler's kernel registry (`src/kernels.py`: the `x<kernel>8` drivers), allows the narrow `dma: "i8"` storage kind, and gives CMake's `synthesize_<name>` the 8-bit IPs ([§The 8-bit platform](#the-8-bit-platform-kv260_i8json)) |
 | `kernels.conv` | yes | — | ConvKernel compile-time bounds — [§ConvKernel](#kernelsconv) |
 | `kernels.matmul` | yes | — | MatmulKernel compile-time bounds — [§MatmulKernel](#kernelsmatmul) |
 | `kernels.pool` | yes | — | PoolingKernel compile-time bounds — [§PoolingKernel](#kernelspool) |
@@ -206,6 +207,25 @@ Read by the scheduler only (`inference-scheduler/src/_rowops_hw_config.py`).
 | `chains` | bool | The unit runs descriptor chains ([RPU_PLAN §13.3](../plans/RPU_PLAN.md)): the `chain` / `chain_n` registers, one Start for up to 16 jobs read from DDR.  When true (and `unit`) the scheduler issues a multi-job row-ops node as one chain and puts the decode attention prep on the unit; when false each job is its own Start.  Bitstreams up to `de968ccc45da` lack it; `33a799febc56` (A2) has it.  `AXI_ROWOPS_CHAINS=0` / `1` overrides it |
 | `gate` | bool | The unit has op 10, GATE ([RPU_PLAN §14.3](../plans/RPU_PLAN.md)): tanh(a) · σ(b) from its sigmoid table.  When true (and `unit`) Piper's `TtsGate`s run there (`GateRoNode`, the specification `rowops_spec.gate`: within one LSB of libm's, so the library's specification becomes `chunk_forward(gate_q=True)`, recorded as `gate_q` in `project.json`).  Bitstreams up to `33a799febc56` lack it; `04259a7af917` has it.  `AXI_ROWOPS_GATE=0` / `1` overrides it |
 | `scale` | bool | The unit's COPY / ADDX take the SCALE flag (op bit 17: the sum times the column's G before the rounding).  When true (and `unit`) Piper's ÷ 3 stage averages run there, split into T = y0 + y1 (int32) and (T + y2) / 3 (`PiperChunkFrontend(split_avg=True)`, bit-exact).  Bitstreams up to `33a799febc56` lack it; `04259a7af917` has it.  `AXI_ROWOPS_SCALE=0` / `1` overrides it |
+
+---
+
+## The 8-bit platform (`kv260_i8.json`)
+
+`platforms/kv260_i8.json` (`"config": "i8"`) describes the 8-bit configuration's
+bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
+`AXI_PLATFORM=kv260_i8`; `src/platform_config.py` reads it at call time.
+- **Bounds:** the int16 platform's, but MatmulKernel8's packed tiles of 64 columns
+  (`matmul.tile_m`).
+- **Capability flags of its own** (`platform_config.kernel_flag`):
+  - `vectorop.div: false` (VectorOPKernel8 has no DIV);
+  - `pool.lp: false` (PoolingKernel8 has no Lp);
+  - `rowops.i8: true` (RowOpsKernel8's int8 C kind `K_I8`).
+- **The same kernel names, lanes, AXI bases and UIO names**, with the 8-bit drivers
+  (`make driver_<k>_i8_rtl`).
+- **No bitstream yet:** no `bitstream_config_kv260_i8.json` or
+  `perf_models/kv260_i8/`, so `--plan` refuses and the R5 policy uses its analytic
+  estimates.
 
 ---
 

@@ -89,7 +89,10 @@ class TensorInfo:
     #      (4 bytes per element, e.g. a transformer's residual stream on the
     #      row-ops unit, doc/plans/HOSTOPS_PLAN.md §6).  Its DMA buffer holds
     #      2 Data_t per element (alloc_numel); only the row-ops kernel nodes
-    #      and the LLM host ops touch it.  None = Data_t elements.
+    #      and the LLM host ops touch it.  "f32" — the unit's DEQUANT output.
+    #      "i8" — the 8-bit platform's int8 storage (one byte an element,
+    #      ceil(n / 2) Data_t; doc/plans/INT8_PLAN.md §11.2).  None = Data_t
+    #      elements.
     dma:       Optional[str] = None
     # is_state: persistent across inference_run() calls (and shared by the
     #      entries of a multi-entry project); init_data = its initial VALUE
@@ -121,13 +124,16 @@ class TensorInfo:
 
     @property
     def dma_elem_bytes(self) -> int:
-        """Bytes per element in the DMA buffer (2 for Data_t, 4 for dma i32)."""
-        return 4 if self.dma in ("i32", "f32") else 2
+        """Bytes per element in the DMA buffer (2 for Data_t, 4 for dma i32 /
+        f32, 1 for dma i8: the 8-bit platform's int8 tensors)."""
+        return 4 if self.dma in ("i32", "f32") else 1 if self.dma == "i8" else 2
 
     @property
     def alloc_numel(self) -> int:
         """The DMA buffer's size in Data_t elements: numel, twice that for a
-        dma i32 tensor."""
+        dma i32 / f32 tensor, half (rounded up) for a dma i8 one."""
+        if self.dma == "i8":
+            return (self.numel + 1) // 2
         return self.numel * (2 if self.dma in ("i32", "f32") else 1)
 
     def exp_full(self, default: int) -> np.ndarray:

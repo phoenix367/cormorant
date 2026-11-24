@@ -1,0 +1,53 @@
+{
+  "description": "Xilinx KV260 Starter Kit, the 8-bit configuration (doc/plans/INT8_PLAN.md): MatmulKernel8, ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8",
+  "part": "xck26-sfvc784-2LV-c",
+  "board": "xilinx.com:kv260_som:part0:1.4",
+  "clock": 150,
+  "config": "i8",
+  "kernels": {
+    "conv": {
+      "impl":                    "rtl",
+      "tile_m":                  16,
+      "tile_ic":                 16,
+      "max_kh":                  7,
+      "max_kw":                  7,
+      "max_in_ch":               1024,
+      "max_out_ch":              1280,
+      "max_line_buf_cols":       64,
+      "max_line_buf_rows":       16,
+      "max_acc_persist_entries": 65536,
+      "max_m_per_group":         4,
+      "y_pattern":               true
+    },
+    "matmul": {
+      "impl":   "rtl",
+      "tile_n":   4,
+      "tile_m":  64,
+      "tile_k": 256,
+      "max_k": 4096,
+      "gemv_max_m": 4096
+    },
+    "vectorop": {
+      "activations": true,
+      "softmax": true,
+      "div": false
+    },
+    "rowops": {
+      "unit": true,
+      "fold": true,
+      "chains": true,
+      "gate": true,
+      "scale": true,
+      "i8": true
+    },
+    "pool": {
+      "tile_c":            8,
+      "max_kh":            7,
+      "max_kw":            7,
+      "max_line_buf_rows": 16,
+      "max_line_buf_cols": 64,
+      "ow_parallel":       2,
+      "lp":                false
+    }
+  }
+}

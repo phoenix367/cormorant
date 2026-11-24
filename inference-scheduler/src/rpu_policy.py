@@ -115,8 +115,8 @@ def estimate_us(c, mhz: Optional[float] = None) -> float:
 
 
 def _default_perf_model():
-    """The performance model of the bitstream bitstream_config_kv260.json names
-    (as --plan resolves it), or None."""
+    """The performance model of the bitstream the platform's
+    bitstream_config_<platform>.json names (as --plan resolves it), or None."""
     from .perf_calls import local_bitstream_id
     from .perf_model import PerfModel, default_model_path
     try:

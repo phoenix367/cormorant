@@ -238,13 +238,19 @@ endif()
 foreach(_PF IN LISTS AXI_PLATFORM_FILES)
     get_filename_component(_pname "${_PF}" NAME_WE)
 
+    # "config": "i8" (platforms/kv260_i8.json): the 8-bit configuration's kernels
+    # (doc/plans/INT8_PLAN.md), else the int16 ones
+    file(READ "${_PF}" _pjson)
+    string(JSON _pcfg ERROR_VARIABLE _pcfg_err GET "${_pjson}" config)
+    if(_pcfg STREQUAL "i8")
+        set(_pkgs package_vectorop_i8_rtl package_conv_i8_rtl package_matmul_i8_rtl
+                  package_pool_i8_rtl package_rowops_i8_rtl)
+    else()
+        set(_pkgs package_vectorop_rtl package_conv_rtl package_matmul_rtl
+                  package_pool_rtl package_rowops_rtl)
+    endif()
     add_custom_target("synthesize_${_pname}"
-        DEPENDS
-            package_vectorop_rtl
-            package_conv_rtl
-            package_matmul_rtl
-            package_pool_rtl
-            package_rowops_rtl
+        DEPENDS ${_pkgs}
         COMMENT "IP export: the five kernels' IPs for platform '${_pname}' (SystemVerilog, Vivado)"
     )
     message(STATUS "axi_kernels: aggregate target 'synthesize_${_pname}'")
