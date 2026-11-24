@@ -17,14 +17,14 @@ Formats: 16 bytes a line as 32 hex digits, byte 0 first (a region's last line
 may be short).  Manifest, one line per case:
   idx size op outer a_inc b_inc fmt shift clip_lo clip_hi label
 (fmt b0 the int8 mode, b1 / b2 / b3 a / b / c offset uint8; shift b3:0 sa,
-b11:8 sb, b21:16 so signed).
+b11:8 sb, b20:16 so).
 
 Most cases are layers as the CNN study builds them (onnx_i8: the residual
 adds, a fused Relu / Relu6, a channel scale, the bias of a broadcast): float
 tensors rounded at their exponents, the shifts from ``vop8_shifts``, and every
 result asserted equal to the exact value rounded half to even into the output's
 format (the study's write_float); the raw ones take any shift, ties, a clamp
-with lo > hi, and the tails of short runs.
+with lo > hi or past v's 25 bits, and the tails of short runs.
 """
 import argparse
 import importlib.util
@@ -67,12 +67,13 @@ def encode(rng, shape, f, unsigned, scale=1.0):
 def exact_check(c, A, B, fa, fb, fo):
     """the study's semantics: rne(exact value * 2^fo), saturated into c's format"""
     lo, hi = c["clip"]
-    g = s8.vop8_grid(c["op"], fa, fb)
+    g = s8.vop8_grid(c["op"], fa, fb, fo)
     for i in np.ndindex(A.shape):
         a = Fraction(int(A[i])) * Fraction(2) ** -fa
         b = Fraction(int(B[i])) * Fraction(2) ** -fb if B is not None else Fraction(0)
         v = {ADD: a + b, SUB: a - b, MUL: a * b}.get(c["op"], a)
-        v = min(max(v, Fraction(lo) * Fraction(2) ** -g), Fraction(hi) * Fraction(2) ** -g)
+        sat = lambda x: min(max(x, -2 ** 24), 2 ** 24 - 1)    # the bounds at v's 25 bits
+        v = min(max(v, Fraction(sat(lo)) * Fraction(2) ** -g), Fraction(sat(hi)) * Fraction(2) ** -g)
         x = v * Fraction(2) ** fo
         fl = x.numerator // x.denominator
         rem = x - fl
@@ -91,7 +92,7 @@ def build_case(rng, label, op, size, outer=1, a_inc=0, b_inc=0, fa=5, fb=5, fo=5
         sa, sb, so = raw
     else:
         sa, sb, so = s8.vop8_shifts(op, fa, fb, fo)
-    g = s8.vop8_grid(op, fa, fb)
+    g = s8.vop8_grid(op, fa, fb, fo)
     if clip == "relu":
         c["clip"] = (0, s8.I32_HI)
     elif clip == "relu6":
@@ -101,7 +102,7 @@ def build_case(rng, label, op, size, outer=1, a_inc=0, b_inc=0, fa=5, fb=5, fo=5
     else:
         c["clip"] = clip
     c["fmt"] = 1 | (2 if oa else 0) | (4 if ob else 0) | (8 if oc else 0)
-    c["shift"] = sa | (sb << 8) | ((so & 63) << 16)
+    c["shift"] = sa | (sb << 8) | (so << 16)
     # the operands, [outer][size], and the regions' images
     if raw is not None:
         qa = rng.integers(-128, 128, size=(outer, size))
@@ -152,9 +153,10 @@ def build(rng):
     a(build_case(rng, "add_bcast_replay_4096", ADD, 4096, 3, 4096, 0, fa=5, fb=5, fo=6))
     # raw registers: any shift, ties, saturation, lo > hi, short tails
     a(build_case(rng, "raw_so1_ties", ADD, 61, 1, raw=(0, 0, 1)))
-    a(build_case(rng, "raw_so_neg5", SUB, 45, 2, 48, 64, raw=(3, 0, -5)))
+    a(build_case(rng, "raw_so0_preshift", SUB, 45, 2, 48, 64, raw=(3, 0, 0)))
     a(build_case(rng, "raw_so31_max_shifts", ADD, 33, 1, raw=(15, 15, 31)))
-    a(build_case(rng, "raw_so_neg32", MUL, 17, 1, raw=(0, 0, -32), oa=True, ob=True))
+    a(build_case(rng, "raw_so24_mul", MUL, 17, 1, raw=(0, 0, 24), oa=True, ob=True))
+    a(build_case(rng, "raw_clip_past_25_bits", ADD, 40, 1, raw=(15, 15, 20), clip=(2 ** 28, 2 ** 29)))
     a(build_case(rng, "raw_mul_so13_u8", MUL, 200, 1, raw=(0, 0, 13), oa=True, ob=True, oc=True))
     a(build_case(rng, "raw_clip_lo_gt_hi", ADD, 50, 1, raw=(2, 1, 2), clip=(900, -300)))
     a(build_case(rng, "raw_clip_window", SUB, 90, 2, 96, 96, raw=(4, 3, 3), clip=(-1500, 2500)))

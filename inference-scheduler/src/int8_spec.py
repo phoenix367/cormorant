@@ -323,8 +323,9 @@ def offset_bias(wq, axis: int = 0, dmax: int = DELTA_MAX) -> np.ndarray:
 # ------------------------------------------------------------------ element-wise (VectorOPKernel8)
 VOP8_ADD, VOP8_SUB, VOP8_MUL = 0, 1, 2      # any other op code: a alone (pass, unary)
 VOP8_SHIFT_MAX = 15                          # the operands' pre-shifts: 4 bits
-VOP8_SO_MIN, VOP8_SO_MAX = -32, 31           # the output's shift: 6 bits, signed
-I32_LO, I32_HI = -2 ** 31, 2 ** 31 - 1       # the clamp registers
+VOP8_SO_MAX = 31                             # the output's shift: 5 bits (right only)
+VOP8_V_BITS = 25                             # v's range: (255 << 15) * 2 < 2^24, the clamp's bounds
+I32_LO, I32_HI = -2 ** 31, 2 ** 31 - 1       # the clamp registers (int32)
 
 
 def vop8_load(q, offset: bool = False) -> np.ndarray:
@@ -348,11 +349,13 @@ def vop8(op: int, A, B=None, sa: int = 0, sb: int = 0, so: int = 0,
     the store's saturation:
       v = (A << sa) + (B << sb)  (ADD),  (A << sa) - (B << sb)  (SUB),  A * B  (MUL),
           A << sa  (any other op: unary);
-      v = min(max(v, lo), hi)                       (the clamp: Relu lo = 0, ...)
-      r = rne(v / 2^so)  (so >= 0),  v * 2^-so  (so < 0)."""
-    if not (0 <= sa <= VOP8_SHIFT_MAX and 0 <= sb <= VOP8_SHIFT_MAX
-            and VOP8_SO_MIN <= so <= VOP8_SO_MAX and I32_LO <= lo <= I32_HI and I32_LO <= hi <= I32_HI):
+      v = min(max(v, lo'), hi')     the clamp (Relu lo = 0, ...), its bounds saturated to
+                                    v's 25-bit range: lo' = clip(lo, -2^24, 2^24 - 1)
+      r = rne(v / 2^so)             (so in [0, 31]: a finer output comes from the pre-shifts)."""
+    if not (0 <= sa <= VOP8_SHIFT_MAX and 0 <= sb <= VOP8_SHIFT_MAX and 0 <= so <= VOP8_SO_MAX
+            and I32_LO <= lo <= I32_HI and I32_LO <= hi <= I32_HI):
         raise ValueError(f"vop8: a shift or bound out of range (sa {sa}, sb {sb}, so {so})")
+    vlo, vhi = -2 ** (VOP8_V_BITS - 1), 2 ** (VOP8_V_BITS - 1) - 1
     A = np.asarray(A, dtype=np.int64)
     if op == VOP8_MUL:
         v = A * np.asarray(B, dtype=np.int64)
@@ -361,32 +364,31 @@ def vop8(op: int, A, B=None, sa: int = 0, sb: int = 0, so: int = 0,
         v = (A << sa) + (b if op == VOP8_ADD else -b)
     else:
         v = A << sa
-    v = np.minimum(np.maximum(v, lo), hi)
-    return rne_shr(v, so) if so >= 0 else v << -so
+    v = np.minimum(np.maximum(v, min(max(lo, vlo), vhi)), min(max(hi, vlo), vhi))
+    return rne_shr(v, so)
 
 
 def vop8_shifts(op: int, fa: int, fb: int = 0, fo: int = 0) -> Tuple[int, int, int]:
     """(sa, sb, so) for operands at exponents fa, fb and the output at fo: ADD / SUB
-    on the finer operand's grid F = max(fa, fb) (sa = F - fa, sb = F - fb, so =
-    F - fo), MUL at fa + fb, a unary op at fa.  The clamp's bounds are integers at
-    that grid (``vop8_grid``).  A pre-shift past VOP8_SHIFT_MAX or an output shift
-    out of range raises ValueError: the operands' grids are too far apart."""
+    and a unary op on the grid F = max(fa, fb, fo) (sa = F - fa, sb = F - fb, so = F -
+    fo: a finer output through the pre-shifts), MUL at fa + fb (fo <= fa + fb).  The
+    clamp's bounds are integers at that grid (``vop8_grid``).  A pre-shift past
+    VOP8_SHIFT_MAX, or a MUL output finer than its product, raises ValueError."""
     if op == VOP8_MUL:
         sa, sb, so = 0, 0, fa + fb - fo
-    elif op in (VOP8_ADD, VOP8_SUB):
-        F = max(fa, fb)
-        sa, sb, so = F - fa, F - fb, F - fo
     else:
-        sa, sb, so = 0, 0, fa - fo
-    if max(sa, sb) > VOP8_SHIFT_MAX or not VOP8_SO_MIN <= so <= VOP8_SO_MAX:
+        F = vop8_grid(op, fa, fb, fo)
+        sa, sb, so = F - fa, (F - fb if op in (VOP8_ADD, VOP8_SUB) else 0), F - fo
+    if max(sa, sb) > VOP8_SHIFT_MAX or not 0 <= so <= VOP8_SO_MAX:
         raise ValueError(f"vop8: exponents {fa}, {fb} -> {fo} out of the kernel's shifts "
                          f"(sa {sa}, sb {sb}, so {so})")
     return sa, sb, so
 
 
-def vop8_grid(op: int, fa: int, fb: int = 0) -> int:
-    """The exponent of ``vop8``'s v (before the output shift): the clamp's bounds are
-    value * 2^grid, e.g. Relu6's hi = 6 * 2^grid (an integer for grid >= -1)."""
+def vop8_grid(op: int, fa: int, fb: int = 0, fo: int = 0) -> int:
+    """The exponent of ``vop8``'s v (before the output shift): fa + fb for MUL, else
+    max(fa, fb, fo) (fb for ADD / SUB only).  The clamp's bounds are value * 2^grid,
+    e.g. Relu6's hi = 6 * 2^grid (an integer for grid >= -1)."""
     if op == VOP8_MUL:
         return fa + fb
-    return max(fa, fb) if op in (VOP8_ADD, VOP8_SUB) else fa
+    return max(fa, fb, fo) if op in (VOP8_ADD, VOP8_SUB) else max(fa, fo)

@@ -381,18 +381,32 @@ module cv8_drain
   //   R0: the rounding mask 2^(s-1) - 1 and the bit acc[s] (s >= 1; both 0
   //       for s = 0 and in the scan)
   //   R1: b = a + mask + acc[s]
-  //   R2: q = b >>> s
-  //   R3: saturate to int8 / int16
+  //   R2: q = b >>> s, its low 16 bits; u = L(b) + s, L(b) the leading sign
+  //       bits of b (1 .. QW): q's bits QW-1 .. j are all equal iff u >= QW - j
+  //   R3: saturate to int8 (q[QW-1:7] all equal) / int16 (q[QW-1:15]); the
+  //       scan's fits from u and 10-bit windows of q
   // — floor() of the biased value rounds half to even (int8_spec.rne_shr).
   localparam int QW = ACW + 2;
   grp_t                gp, g6, g7, g8, g9;
-  logic [7:0][QW-1:0]  ap, a6, hm6, b7, q8;
+  logic [7:0][QW-1:0]  ap, a6, hm6, b7;
+  logic [7:0][15:0]    q8;                 // q's low 16 bits
+  logic [7:0][6:0]     u8;                 // L(b) + s
+  logic [7:0]          sg8;                // q's sign
   logic [7:0][5:0]     sp;
   logic [7:0]          bit6;
   logic [7:0][5:0]     s6, s7;
   logic [7:0][15:0]    o9;                 // int16, or int8 in the low byte
-  logic [7:0][3:0]     dd9;                // scan pass: 1 + the element's largest fitting d, 0 = none
   logic [7:0][6:0]     fm9;                // scan pass: bit d - 1 = the element fits at d (1 .. 7)
+
+  // the leading sign bits of a QW-bit value (1 .. QW)
+  function automatic logic [6:0] lsb_count(input logic [QW-1:0] b);
+    logic [QW-2:0] x;
+    logic [6:0]    n;
+    x = b[QW-2:0] ^ {(QW-1){b[QW-1]}};
+    n = 7'(QW);
+    for (int i = 0; i < QW - 1; i++) if (x[i]) n = 7'(QW - 1 - i);
+    return n;
+  endfunction
   always_ff @(posedge clk) begin
     if (rst) begin
       gp.v <= 1'b0; g6.v <= 1'b0; g7.v <= 1'b0; g8.v <= 1'b0; g9.v <= 1'b0;
@@ -423,42 +437,51 @@ module cv8_drain
       bit6[c] <= (sp[c] != 6'd0) && gp.pass && ap[c][sp[c]];
       b7[c]   <= QW'(signed'(a6[c]) + signed'(hm6[c]) + QW'(bit6[c]));
       s7[c]   <= s6[c];
-      q8[c]   <= QW'(signed'(b7[c]) >>> s7[c]);
+      q8[c]   <= 16'(signed'(b7[c]) >>> s7[c]);
+      u8[c]   <= lsb_count(b7[c]) + {1'b0, s7[c]};
+      sg8[c]  <= b7[c][QW-1];
       begin
-        logic signed [QW-1:0] q;
-        q = signed'(q8[c]);
-        if (jy16) o9[c] <= (q > QW'(32767)) ? 16'h7FFF : (q < -QW'(32768)) ? 16'h8000 : 16'(q);
-        else      o9[c] <= {8'h00, (q > QW'(127)) ? 8'h7F : (q < -QW'(128)) ? 8'h80 : 8'(q)};
+        logic signed [9:0] x;
+        // q fits int16 / int8: its bits QW-1 .. 15 / 7 all equal
+        if (jy16) o9[c] <= (u8[c] >= 7'(QW - 15)) ? q8[c] : sg8[c] ? 16'h8000 : 16'h7FFF;
+        else      o9[c] <= {8'h00, (u8[c] >= 7'(QW - 7)) ? q8[c][7:0] : sg8[c] ? 8'h80 : 8'h7F};
         // the scan: t = floor(acc / 2^(s - 8)) fits at d when
-        // -257 * 2^(7 - d) <= t <= 255 * 2^(7 - d) - 1 (rne at s - d into int8)
-        dd9[c] <= 4'd0;
-        for (int d = 0; d < 8; d++)
-          if (q >= -(QW'(257) <<< (7 - d)) && q <= (QW'(255) <<< (7 - d)) - QW'(1)) dd9[c] <= 4'(d + 1);
-        for (int d = 1; d < 8; d++)
-          fm9[c][d - 1] <= (q >= -(QW'(257) <<< (7 - d)) && q <= (QW'(255) <<< (7 - d)) - QW'(1));
+        // -257 * 2^(7 - d) <= t <= 255 * 2^(7 - d) - 1 (rne at s - d into int8), i.e.
+        // t >>> k in [-257, 254] (k = 7 - d): its bits above 9 all equal (t's from
+        // 9 + k up) and its low 10 bits in range
+        for (int d = 1; d < 8; d++) begin
+          x = signed'(q8[c][(16 - d) -: 10]);
+          fm9[c][d - 1] <= (u8[c] >= 7'(QW - 16 + d)) && (x >= -10'sd257) && (x <= 10'sd254);
+        end
       end
     end
   end
 
-  // ---- block shifts (blocked y): the scan's per-(channel, block) minimum ----------
-  // Channel 8h + c of a scan group folds its element's 1 + d (0: none fits)
-  // into rmin (15: no element yet); at the block's last pixel (p mod 32 = 31,
-  // or the segment's last) the block's d is min - 1, or 0 when an element fits
-  // at no shift (saturated) — in bkd[buffer][channel][block].
-  logic [TM-1:0][3:0]         rmin;
+  // ---- block shifts (blocked y): the scan's per-(channel, block) fit mask ----------
+  // Channel 8h + c of a scan group ANDs its element's fit mask (bit d - 1: it
+  // fits at d) into rmsk (all ones: no element yet); at the block's last pixel
+  // (p mod 32 = 31, or the segment's last) the block's d is the mask's top bit,
+  // or 0 when an element fits at no shift (saturated) — in
+  // bkd[buffer][channel][block].  The masks are thermometers (a fit at d implies
+  // one at every smaller d), so their AND is the block's.
+  function automatic logic [2:0] top_d(input logic [6:0] m);
+    for (int d = 7; d >= 1; d--) if (m[d - 1]) return 3'(d);
+    return 3'd0;
+  endfunction
+
+  logic [TM-1:0][6:0]         rmsk;
   always_ff @(posedge clk) begin
     if (rst) begin
-      for (int m = 0; m < TM; m++) rmin[m] <= 4'd15;
+      for (int m = 0; m < TM; m++) rmsk[m] <= 7'h7F;
     end else if (g9.v && !g9.pass && jyb) begin
       for (int c = 0; c < 8; c++) begin
-        logic [3:0] mn, cur;
-        cur = rmin[8 * g9.h + c];
-        mn  = (dd9[c] < cur) ? dd9[c] : cur;
+        logic [6:0] mk;
+        mk = rmsk[8 * g9.h + c] & fm9[c];
         if (g9.p[4:0] == 5'd31 || g9.p + 9'd1 == g9.len) begin
-          bkd[g9.buf_i][8 * g9.h + c][g9.p[7:5]] <= (mn == 4'd0 || mn > 4'd8) ? 3'd0 : 3'(mn - 4'd1);
-          rmin[8 * g9.h + c] <= 4'd15;
+          bkd[g9.buf_i][8 * g9.h + c][g9.p[7:5]] <= top_d(mk);
+          rmsk[8 * g9.h + c] <= 7'h7F;
         end else begin
-          rmin[8 * g9.h + c] <= mn;
+          rmsk[8 * g9.h + c] <= mk;
         end
       end
     end
@@ -473,10 +496,6 @@ module cv8_drain
   // own read-modify-write (the pixel's first group — tile 0, channels 0-7 —
   // starts it); the output passes read it at stage 3, the emitter a whole word
   // (16 pixels) per δ word.
-  function automatic logic [2:0] top_d(input logic [6:0] m);
-    for (int d = 7; d >= 1; d--) if (m[d - 1]) return 3'(d);
-    return 3'd0;
-  endfunction
   logic [15:0][6:0] pm_rd3, pm_rde;
   logic [4:0]       pm_ae;                 // the emitter's address {bank, word}
   logic             pw_v, pw_first;        // stage 10: the write of a scan group

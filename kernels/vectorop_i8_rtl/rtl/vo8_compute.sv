@@ -4,24 +4,27 @@
 // ---------------------------------------------------------------------------
 // vo8_compute — the element-wise op on the a / b word streams, 8 lanes per
 // cycle (a 6-stage pipeline: input registers, then add / sub / DSP multiply,
-// product register, op select + saturation, ReLU / ReLU6 activation), and
-// OP_DIV one lane per cycle through vo8_div (as the HLS kernel); then both
-// through vo8_act (LeakyReLU / SiLU / GELU / GELU tanh, 7 cycles).  Unary ops
+// product register, op select + saturation, ReLU / ReLU6 activation), then
+// vo8_act (LeakyReLU / SiLU / GELU / GELU tanh, 7 cycles).  OP_DIV is not in
+// VectorOPKernel8 (no 8-bit library divides; INT8_PLAN §10.5): op 3 reads b
+// and passes a.  Unary ops
 // (op >= 4, the activation ops 6..9 among them: the pass op plus their
 // activation) take no b words.  Results go to a small FIFO; a word enters a
 // pipeline only when the FIFO has room for it and for every word already in
 // flight.
 //
-// The int8 mode (i8; INT8_PLAN §10.4, int8_spec.vop8): 16 lanes per cycle
-// through a 10-stage pipeline beside the Q8.8 one —
+// The int8 mode (i8; INT8_PLAN §10.4, int8_spec.vop8): 8 lanes, a word's two
+// halves in two cycles (the input registers hold it), through a 10-stage
+// pipeline beside the Q8.8 one —
 //   S2 the loaded integers A, B (signed, or u = q + 128: fmt b1 / b2)
 //   S3 A << sa, B << sb; the DSP product A * B (M register)
 //   S4 the sum / difference; the product (P register)
 //   S5 v: ADD, SUB, MUL or A << sa (any other op: unary, no b words)
-//   S6 v against the clamp's bounds   S7 the clamp
-//   S8 + 2^(so-1) - 1 + v[so] (so > 0)   S9 >>> so, or << -so (so < 0)
-//   S10 saturation to int8 or to [0, 255] stored as u - 128 (fmt b3); the bytes
-//       of a run's last word past its `size` zeroed (every nw-th word)
+//   S6 v against the clamp's bounds (saturated to v's 25 bits)   S7 the clamp
+//   S8 + 2^(so-1) - 1 + v[so] (so > 0)   S9 >>> min(so, 25)
+//   S10 saturation to int8 or to [0, 255] stored as u - 128 (fmt b3) into the
+//       word's half; the bytes of a run's last word past its `size` zeroed
+//       (every nw-th word); the word goes out with its second half
 // ---------------------------------------------------------------------------
 module vo8_compute
   import vo8_pkg::*;
@@ -57,8 +60,8 @@ module vo8_compute
   // Decoded job constants (op / act do not change during a job).  The job's
   // activation (VectorOP.h job_act): an activation op's own (op - 3), else the
   // act register's (codes past ACT_GELU_TANH: none); ReLU / ReLU6 are applied
-  // in the ALU's stage 5 and by vo8_div, the others by vo8_act.
-  logic       binary, is_div;
+  // in the ALU's stage 5, the others by vo8_act.
+  logic       binary;
   logic [2:0] sel;                          // 0 add 1 sub 2 mul 3 relu 4 relu6 5 pass
   logic       actop;
   logic [2:0] op3, act3, jact;
@@ -66,7 +69,6 @@ module vo8_compute
   logic [2:0] fnc;                          // vo8_act: 0 none, 3..6
   always_ff @(posedge clk) begin
     binary <= i8 ? (op < OP_DIV) : (op < OP_RELU);
-    is_div <= !i8 && (op == OP_DIV);
     sel    <= (op == OP_ADD) ? 3'd0 : (op == OP_SUB) ? 3'd1 : (op == OP_MUL) ? 3'd2 :
               (op == OP_RELU) ? 3'd3 : (op == OP_RELU6) ? 3'd4 : 3'd5;
     actop  <= (op >= OP_LEAKY_RELU) && (op <= OP_GELU_TANH);
@@ -96,7 +98,9 @@ module vo8_compute
 
   // ALU pipeline -----------------------------------------------------------------------
   logic alu_take;
-  assign alu_take = !is_div && a_valid && (b_valid || !binary) && room;
+  // int8 mode: a word's second half (h1) holds the input registers and takes nothing
+  logic h1;
+  assign alu_take = a_valid && (b_valid || !binary) && room && !h1;
 
   logic [BW-1:0] a1, b1;
   logic [15:0]   sum2 [E], dif2 [E], a2 [E], a3 [E], sum3 [E], dif3 [E], r4 [E], o5 [E];
@@ -105,8 +109,10 @@ module vo8_compute
   always_ff @(posedge clk) begin
     if (rst) v <= '0;
     else     v <= {v[4:1], alu_take, 1'b0};
-    a1 <= a_data;
-    b1 <= binary ? b_data : '0;
+    if (!h1) begin
+      a1 <= a_data;
+      b1 <= binary ? b_data : '0;
+    end
   end
 
   for (genvar l = 0; l < E; l++) begin : g_lane
@@ -139,47 +145,6 @@ module vo8_compute
     end
   end
 
-  // DIV: one lane per cycle --------------------------------------------------------------
-  logic          d_busy;
-  logic [2:0]    d_li;
-  logic [BW-1:0] d_a, d_b;
-  logic          div_take;
-  assign div_take = is_div && a_valid && b_valid && room && (!d_busy || d_li == 3'd7);
-
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      d_busy <= 1'b0;
-      d_li   <= '0;
-    end else if (div_take) begin
-      d_busy <= 1'b1;
-      d_li   <= '0;
-    end else if (d_busy) begin
-      d_li <= d_li + 3'd1;
-      if (d_li == 3'd7) d_busy <= 1'b0;
-    end
-  end
-
-  always_ff @(posedge clk)
-    if (div_take) begin
-      d_a <= a_data;
-      d_b <= b_data;
-    end
-
-  logic        q_valid;
-  logic [15:0] q;
-  logic [2:0]  q_lane;
-  vo8_div u_div (
-    .clk, .rst, .act (actc),
-    .in_valid (d_busy), .in_a (d_a[EW*d_li +: EW]), .in_b (d_b[EW*d_li +: EW]), .in_lane (d_li),
-    .out_valid (q_valid), .out_q (q), .out_lane (q_lane)
-  );
-
-  logic [BW-EW-1:0] d_acc;                  // lanes 0..6 of the word being assembled
-  logic             d_push;
-  assign d_push = q_valid && (q_lane == 3'd7);
-  always_ff @(posedge clk)
-    if (q_valid && q_lane != 3'd7) d_acc[EW*q_lane +: EW] <= q;
-
   // Results -> vo8_act -> FIFO --------------------------------------------------------------
   logic [BW-1:0] o5w;
   always_comb for (int l = 0; l < E; l++) o5w[EW*l +: EW] = o5[l];
@@ -188,27 +153,30 @@ module vo8_compute
   logic [BW-1:0] ac_data;
   vo8_act u_act (
     .clk, .rst, .fn (fnc), .alpha (alpha[15:0]),
-    .in_valid  ((v[5] && !i8q) || d_push),   // one job is either ALU or DIV (or int8)
-    .in_data   (d_push ? {q, d_acc} : o5w),
+    .in_valid  (v[5] && !i8q),               // one job is either Q8.8 or int8
+    .in_data   (o5w),
     .out_valid (ac_valid), .out_data (ac_data)
   );
 
   // int8 mode -------------------------------------------------------------------------------
   // Job constants, registered (the inputs hold for the job): the kinds, the
-  // shifts, the clamp (lo' = min(lo, hi): min(max(v, lo), hi) as one select),
-  // the rounding term 2^(so-1) - 1, the left shift min(-so, 10) (from 10 on
-  // every nonzero v saturates).
-  localparam int VW = 27;                   // v: (A << 15) + (B << 15), A * B
-  localparam int RW = 34;                   // the clamped v (32) + the rounding term
-  localparam int LW = 43;                   // a left-shifted v
-  logic                i8q, ka, kb, kc, sneg;
+  // shifts, the clamp's bounds saturated to v's 25 bits (lo' = min(lo, hi):
+  // min(max(v, lo), hi) as one select), the rounding term 2^(so-1) - 1, the
+  // right shift min(so, 25) (from 25 on, every v rounds to 0).
+  localparam int VW = 25;                   // v: (A << 15) + (B << 15), A * B
+  localparam int RW = 26;                   // v + the rounding term
+  logic                i8q, ka, kb, kc;
   logic [3:0]          sa, sb;
-  logic [4:0]          sr;                  // so (> 0): the right shift
-  logic [3:0]          sl;                  // min(-so, 10)
-  logic signed [31:0]  clo, chi;
+  logic [4:0]          so, sr;
+  logic signed [31:0]  lo25, hi25;
+  logic signed [VW-1:0] clo, chi;
   logic [RW-1:0]       hm;
   logic [1:0]          osel;                // 0 add 1 sub 2 mul 3 a alone
-  logic [5:0]          so;
+  function automatic logic signed [31:0] sat25(input logic signed [31:0] x);
+    if (x > 32'sd16777215)  return 32'sd16777215;
+    if (x < -32'sd16777216) return -32'sd16777216;
+    return x;
+  endfunction
   always_ff @(posedge clk) begin
     i8q  <= i8;
     ka   <= fmt[1];
@@ -216,13 +184,13 @@ module vo8_compute
     kc   <= fmt[3];
     sa   <= shift[3:0];
     sb   <= shift[11:8];
-    so   <= shift[21:16];
-    sneg <= so[5];
-    sr   <= so[5] ? 5'd0 : so[4:0];
-    sl   <= !so[5] ? 4'd0 : (6'(-so) >= 6'd10) ? 4'd10 : 4'(-so);
-    hm   <= (so[5] || so == '0) ? '0 : (RW'(1) << (so[4:0] - 5'd1)) - RW'(1);
-    clo  <= (signed'(clip_lo) > signed'(clip_hi)) ? signed'(clip_hi) : signed'(clip_lo);
-    chi  <= signed'(clip_hi);
+    so   <= shift[20:16];
+    sr   <= (so > 5'd25) ? 5'd25 : so;
+    hm   <= (so == '0) ? '0 : (RW'(1) << (sr - 5'd1)) - RW'(1);
+    lo25 <= sat25(signed'(clip_lo));
+    hi25 <= sat25(signed'(clip_hi));
+    clo  <= VW'((lo25 > hi25) ? hi25 : lo25);
+    chi  <= VW'(hi25);
     osel <= (op == OP_ADD) ? 2'd0 : (op == OP_SUB) ? 2'd1 : (op == OP_MUL) ? 2'd2 : 2'd3;
   end
 
@@ -235,31 +203,38 @@ module vo8_compute
     else if (alu_take && i8q) w_in_run <= w_last ? '0 : w_in_run + 32'd1;
   end
 
-  localparam int L8 = BW / 8;               // 16 lanes
+  localparam int L8 = 8;                    // lanes: a word's 16 bytes in two halves
   logic [10:2] v8;                          // valid bits of the int8 stages 2..10
+  logic [10:2] hb8;                         // ... the half (0: bytes 0-7, 1: 8-15)
   logic [10:2] last8;                       // ... and the run's last word
+  logic        s1h;                         // stage 1 holds a word's second half
+  logic        l1;                          // stage 1's word is a run's last
+  assign h1 = v[1] && i8q;                  // the cycle after an int8 take
   always_ff @(posedge clk) begin
-    if (rst) v8 <= '0;
-    else     v8 <= {v8[9:2], v[1] && i8q};
+    if (rst) begin
+      v8  <= '0;
+      s1h <= 1'b0;
+    end else begin
+      v8  <= {v8[9:2], (v[1] || s1h) && i8q};
+      s1h <= h1;
+    end
+    hb8   <= {hb8[9:2], s1h};
     last8 <= {last8[9:2], l1};
+    if (alu_take) l1 <= w_last;
   end
-  logic l1;                                 // stage 1's word is a run's last
-  always_ff @(posedge clk) l1 <= w_last;
 
-  logic [7:0] o10 [L8];
+  logic [7:0] o10 [16];
   for (genvar l = 0; l < L8; l++) begin : g_lane8
     logic signed [8:0]    A2, B2;
-    logic signed [VW-1:0] as3, bs3, s4, d4, as4, v5;
-    logic signed [17:0]   m3, m4;
-    logic signed [VW-1:0] v6;
+    logic signed [VW-1:0] as3, bs3, s4, d4, as4, v5, v6, v7;
+    (* use_dsp = "yes" *) logic signed [17:0] m3, m4;
     logic                 lt6, gt6;
-    logic signed [31:0]   v7;
-    logic signed [RW-1:0] r8;
-    logic signed [LW-1:0] q9;
+    logic signed [RW-1:0] v7x, r8, q9;
+    assign v7x = RW'(v7);                   // sign-extended: v7x[25] is the sign (so >= 25)
     always_ff @(posedge clk) begin
       // S2: the loaded integers
-      A2  <= ka ? {1'b0, a1[8*l +: 8] ^ 8'h80} : {a1[8*l + 7], a1[8*l +: 8]};
-      B2  <= kb ? {1'b0, b1[8*l +: 8] ^ 8'h80} : {b1[8*l + 7], b1[8*l +: 8]};
+      A2  <= ka ? {1'b0, a1[64*s1h + 8*l +: 8] ^ 8'h80} : {a1[64*s1h + 8*l + 7], a1[64*s1h + 8*l +: 8]};
+      B2  <= kb ? {1'b0, b1[64*s1h + 8*l +: 8] ^ 8'h80} : {b1[64*s1h + 8*l + 7], b1[64*s1h + 8*l +: 8]};
       // S3
       as3 <= VW'(A2) <<< sa;
       bs3 <= VW'(B2) <<< sb;
@@ -278,35 +253,40 @@ module vo8_compute
       endcase
       // S6, S7: the clamp (lo' <= hi)
       v6  <= v5;
-      lt6 <= 32'(v5) < clo;
-      gt6 <= 32'(v5) > chi;
-      v7  <= lt6 ? clo : gt6 ? chi : 32'(v6);
+      lt6 <= v5 < clo;
+      gt6 <= v5 > chi;
+      v7  <= lt6 ? clo : gt6 ? chi : v6;
       // S8: the rounding term (so > 0)
-      r8  <= RW'(v7) + hm + RW'((sr != '0) && v7[sr]);
+      r8  <= v7x + hm + RW'((sr != '0) && v7x[sr]);
       // S9: the shift
-      q9  <= sneg ? LW'(r8) <<< sl : LW'(r8) >>> sr;
-      // S10: saturation, the store, the tail
-      if (kc) o10[l] <= (q9 < 0) ? 8'h80 : (q9 > LW'(255)) ? 8'h7F : 8'(q9) ^ 8'h80;
-      else    o10[l] <= (q9 < -LW'(128)) ? 8'h80 : (q9 > LW'(127)) ? 8'h7F : 8'(q9);
-      if (last8[9] && 5'(l) >= tb8) o10[l] <= 8'h00;
+      q9  <= r8 >>> sr;
+      // S10: saturation, the store, the tail, into the word's half
+      begin
+        logic [7:0] ob;
+        if (kc) ob = (q9 < 0) ? 8'h80 : (q9 > RW'(255)) ? 8'h7F : 8'(q9) ^ 8'h80;
+        else    ob = (q9 < -RW'(128)) ? 8'h80 : (q9 > RW'(127)) ? 8'h7F : 8'(q9);
+        if (last8[9] && 5'({hb8[9], 3'(l)}) >= tb8) ob = 8'h00;   // byte 8 * half + l
+        if (hb8[9]) o10[8 + l] <= ob;
+        else        o10[l]     <= ob;
+      end
     end
   end
   logic [BW-1:0] o10w;
-  always_comb for (int l = 0; l < L8; l++) o10w[8*l +: 8] = o10[l];
+  always_comb for (int l = 0; l < 16; l++) o10w[8*l +: 8] = o10[l];
 
-  assign cf_in_valid = i8q ? v8[10] : ac_valid;
+  assign cf_in_valid = i8q ? (v8[10] && hb8[10]) : ac_valid;
   assign cf_in_data  = i8q ? o10w : ac_data;
 
-  assign take = alu_take || div_take;
+  assign take = alu_take;
   always_ff @(posedge clk) begin
     if (rst) inflight <= '0;
     else     inflight <= inflight + (FW+1)'(take) - (FW+1)'(cf_in_valid);
   end
 
-  assign a_ready = alu_take || div_take;
-  assign b_ready = (alu_take && binary) || div_take;
+  assign a_ready = alu_take;
+  assign b_ready = alu_take && binary;
 
-  assign idle = (inflight == '0) && !d_busy && !c_valid;
+  assign idle = (inflight == '0) && !c_valid;
 
   logic unused;
   assign unused = ^{cf_in_ready, alpha[31:16]};

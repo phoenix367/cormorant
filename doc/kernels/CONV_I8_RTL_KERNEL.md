@@ -21,8 +21,8 @@ The grid is the maintainer's 512 MAC/cycle (INT8_PLAN §8 decision 2): today's 2
   padding value; int8 outputs blocked along pixels (the attention's P·V, so the o_proj
   input is blocked) and along channels (a CNN conv that only convs read).
 - **Verified:** the testbench, the fixtures of the specification, the DSP48E2 check and
-  the random gate pass.  Out of context it closes 300 MHz (WNS +0.037 ns) in 23.8 k
-  LUT, 38.4 k FF, 46 BRAM tiles, 50 URAM and 518 DSP
+  the random gate pass.  Out of context it closes 300 MHz (WNS +0.028 ns) in 20.6 k
+  LUT, 38.3 k FF, 46 BRAM tiles, 50 URAM and 518 DSP
   ([Resources and timing](#resources-and-timing)).  Step 1 alone took 18.8 k LUT.
 - **Not yet:** a block design.
 
@@ -145,8 +145,12 @@ differences:
   - The shifts travel with the request.
   - The requantizer has three stages:
     1. `+ 2^(s−1) − 1 + acc[s]`;
-    2. the arithmetic shift;
-    3. saturation.
+    2. the arithmetic shift, its low 16 bits only, and `u = L(b) + s`, L(b) the leading
+       sign bits of the biased value b: the shifted value's bits from j up are all equal
+       iff `u ≥ 42 − j`;
+    3. saturation: int8 when `u ≥ 35`, int16 when `u ≥ 27` (no wide compares).
+  - The scan's fit at d, `t >>> (7 − d) ∈ [−257, 254]`, is `u ≥ 26 + d` and a 10-bit
+    window of the shifted value in range.
   - A byte transposer of 16 banks at `{buffer, channel, word}`.  Byte b of channel
     m1's run is in bank `(m1 + b) mod 16` (int8) or `(2 (m1 mod 8) + b) mod 16` (int16).
   - The emitter rotates each word onto the run's byte alignment in y.
@@ -154,8 +158,9 @@ differences:
     - **Scan pass:** its groups take the floor shift s − 8 through the requantizer, which
       then marks each element's largest fitting d.  From `t = floor(acc / 2^(s − 8))`,
       d fits when `−257 · 2^(7−d) ≤ t ≤ 255 · 2^(7−d) − 1`.
-    - A per-(channel, block) minimum folds them into `bkd[buffer][channel][block]`
-      (2 × 16 × 8 × 3 bits).  An element that fits at no shift makes the block's d 0.
+    - Each element's fits are a mask, bit d − 1 for a fit at d.  The per-(channel,
+      block) AND of the masks gives `bkd[buffer][channel][block]` (2 × 16 × 8 × 3 bits),
+      the mask's top bit.  An element that fits at no shift makes the block's d 0.
     - **Output pass:** it starts 12 cycles after the scan's last read, once the scan's
       last groups have landed, and rounds at s − d.
     - The emitter follows each channel's y run with its δ run, the segment's block bytes
@@ -218,14 +223,14 @@ and weight bytes matter more: ConvKernel's x path is what the CCI throttles
 xck26-sfvc784-2LV-c, out of context (`make synth_conv_i8_rtl`; Vivado 2025.2, place and
 route at 3.333 ns, 2026-11-24):
 
-| | ConvKernel8 (steps 1 + 2) | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
-|---|---:|---:|---:|---:|
-| LUT (of which LUTRAM) | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
-| FF | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
-| BRAM tiles | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 60 |
-| URAM | 50 | 50 | 50 | 48 |
-| DSP48E2 | 518 | 518 | 518 | 518 |
-| WNS at 300 MHz | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
+| | ConvKernel8 (after the area pass) | steps 1 + 2 | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
+|---|---:|---:|---:|---:|---:|
+| LUT (of which LUTRAM) | 20.6 k | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
+| FF | 38.3 k | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
+| BRAM tiles | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 46 | 60 |
+| URAM | 50 | 50 | 50 | 50 | 48 |
+| DSP48E2 | 518 | 518 | 518 | 518 | 518 |
+| WNS at 300 MHz | +0.028 ns | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
 
 **The first run missed by −0.204 ns.**  Three paths were too long:
 - the x loader's column select, from the column counter through an adder into the row
@@ -260,8 +265,16 @@ The fixes:
 That left −0.056 ns on the job FSM's ow-tile width (a 32-bit add and two compares);
 its operands are now registered a stage early.
 
+**The area pass (INT8_PLAN §10.5)** took the drain from 9.1 k to 5.9 k LUT.  Before it,
+a synthesis listing gave the scan's fit comparisons 3.4 k: sixteen 42-bit compares a
+lane, for the codes of the blocks along pixels and the masks along channels.  The
+saturation's 42-bit compares took 1.1 k, the 42-bit shifter 1.1 k.  Now the leading
+sign bits of the biased value plus the shift give every "fits in n bits" test as a
+7-bit compare.  The shifter keeps 16 bits, and both blocked modes AND the same masks.
+
 **Where the extra LUTs are:**
-- the drain's requantizer (eight 42-bit lanes);
+- the drain: the requantizer (eight lanes), the transposer and emitter, the block
+  shifts and the pixel masks (5.9 k against the int16 drain's 1.6 k);
 - the 17 row buffers and the widening;
 - the `xpad` mux (512 bits);
 - the per-channel parameters (32-bit biases and the shifts, twice the int16 bias RAM).
@@ -297,6 +310,8 @@ accumulators take 2 more URAM.
     pattern, outside the contract), 6 900 more passed across the three versions of
     step 2b: seeds 101, 111, 121, 131 and 141 with random timing (111 and 131 with
     random reset state), 112 and 132 slow, 113 and 133 fast.
+  - After the area pass's requantizer, 2 600 more: seeds 151 and 161 with random timing
+    (161 with random reset state), 162 slow, 163 fast.
 - **`ConvI8RtlDsp`:** 199 899 cycles, 0 mismatches.
 - **Found on the way:**
   - the `xpad` flag a cycle early: the last pair's pixel 0 took the next beat's flag;

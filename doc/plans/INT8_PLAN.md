@@ -1085,6 +1085,8 @@ checked against the fixtures.
 | ConvKernel8, step 2b: y blocked along channels (CNN i8b) | done: fmt b4, the dy plane `[N][C/32][H][W]` (a blocked x's layout); m-tiles in pairs, the scans' fit masks ANDed per pixel, the δ run after the pair; 5 fixtures, 6 900 random jobs bit-exact; OOC 300 MHz WNS +0.037 ns, 23.8 k LUT (+1.7 k), 38.4 k FF |
 | **VectorOPKernel8**, step 1 of §10.4: the CNN int8 element-wise ops | done: `kernels/vectorop_i8_rtl`, [VECTOROP_I8_RTL_KERNEL](../kernels/VECTOROP_I8_RTL_KERNEL.md): the RTL VectorOPKernel copied (every Q8.8 mode) + an int8 mode, 16 lanes; 20 int8 fixtures (`int8_spec.vop8`, the study's exact rounding asserted) + the 212 Q8.8 ones + 3 100 random jobs bit-exact; ideal memory 64 k ADD 4 419 cycles (Q8.8 8 514); OOC 300 MHz WNS +0.104 ns, 19.4 k LUT (the int16 kernel 9.6 k), 16.7 k FF, 30 BRAM36, 35 DSP |
 | PoolingKernel8 (§10.4) | – |
+| area pass (§10.5), step 1: the requantizers and VectorOPKernel8's lanes | done: −8.0 k LUT (MatmulKernel8 22.6 → 21.9 k, ConvKernel8 23.8 → 20.6 k, VectorOPKernel8 19.4 → 15.3 k); all three bit-exact (fixtures + 7 800 random jobs), 300 MHz OOC |
+| area pass, step 2: VectorOPKernel8 at 8 int8 lanes without DIV, MatmulKernel8's drain at four columns | done: −4.7 k LUT (VectorOPKernel8 → 11.9 k, MatmulKernel8 → 20.6 k); bit-exact (fixtures + 4 400 random jobs), 300 MHz OOC; the int8 VectorOP at the Q8.8 element rate, GEMMs whose drain shows 3–16 % slower, GEMV unchanged |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1258,12 +1260,73 @@ drop).
 
 **Next:**
 1. **PoolingKernel8:** MaxPool and the exact average on int8 (static or offset) at 16
-   lanes.
+   lanes (after the area pass, §10.5).
 2. Channel-blocked operands (the δ plane read beside each channel plane) and outputs
    (two passes over a group of 32 planes, as ConvKernel8's scan): `i8bv` / `i8ba`.
 3. SiLU on int8 inputs, exact into int8 or blocks (YOLO's `i8ba`).
 4. The block writer: VectorOP's int16 results — softmax P (2^-14 → base 2^-6),
    GELU into a linear — as int8 blocks of 32 contiguous elements.
+
+### 10.5 The area pass
+
+**The budget.**  The production design (`b4e63457057a`) places 87.0 k of 117.1 k LUT: the
+kernels in context are RowOpsKernel 27.2 k, MatmulKernel 14.1 k, ConvKernel 13.7 k,
+PoolingKernel 10.7 k and VectorOPKernel 9.6 k; the interconnects and the camera's capture
+path take the remaining 11.7 k.  Their out-of-context figures match within 0.1 k, so the
+8-bit kernels' OOC deltas carry over.  Designs up to 91.8 k have routed here; one placed
+at 97.7 k did not.  Before the pass the 8-bit kernels added about 28.5 k (about 115 k
+in all).
+
+**Where it went** (synthesis listings of each drain, LUT cells grouped by the register
+they feed):
+- ConvKernel8's drain: the scan's fit comparisons 3.4 k (sixteen 42-bit compares a
+  lane), the saturation's compares 1.1 k, the 42-bit shifter 1.1 k;
+- MatmulKernel8's drain: the rounding add 0.9 k, the GEMV tap tree and column select
+  1.0 k, the shifter 0.5 k, the output FIFO 0.5 k, the column parameters' half select
+  0.3 k;
+- VectorOPKernel8's int8 lanes: 600 LUT each (34-bit clamp, rounding and both shifts,
+  the products in LUTs).
+
+**Step 1 (done 2026-11-24):**
+- **The requantizers** (ConvKernel8, MatmulKernel8): the shifter keeps 16 bits; `u =
+  L(b) + s` (the biased value's leading sign bits plus the shift) gives every "fits in n
+  bits" test as a 7-bit compare: the saturation, and ConvKernel8's scan fits (`t >>>
+  (7 − d) ∈ [−257, 254]`: `u ≥ 26 + d` and a 10-bit window).  Both blocked modes AND the
+  same fit masks.
+- **VectorOPKernel8's lanes:** an output finer than the operands comes from the
+  pre-shifts (`vop8_shifts` on the grid `max(fa, fb, fo)`), so the output shift only goes
+  right; v is 25 bits and the clamp's bounds saturate to it; the products in DSPs (+16).
+
+**Step 2 (done 2026-11-24, the maintainer's choice of the kernel-internal cuts and the
+unused int16 modes):**
+- **VectorOPKernel8 at 8 int8 lanes:** a word's two halves on two cycles, the int8 mode
+  at the Q8.8 mode's element rate (half the bytes).
+- **No DIV in VectorOPKernel8:** the shipped libraries' kernel calls (the performance
+  model's `shipped` cases of `b4e63457057a`, 13 models) use VectorOP's ADD (+ Relu,
+  GELU, GELU tanh), SUB, MUL (+ GELU, GELU tanh), Relu, Relu6 and both softmax modes;
+  the stereo, YOLO and V-JEPA 2 demos add LeakyReLU, SiLU and GELU.  None divides, so
+  the 8-bit platform's scheduler must keep a Div on the host (phase 3).  Pool's calls
+  are max and average only: Lp is not needed in PoolingKernel8.
+- **MatmulKernel8's drain at four columns a request:** GEMV unchanged, GEMMs whose
+  drain shows 3–16 % slower (K 64 the most).
+
+| kernel | first cut | step 1 | step 2 | int16 |
+|---|---:|---:|---:|---:|
+| MatmulKernel8 | 22.6 k | 21.9 k | 20.6 k | 14.0 k |
+| ConvKernel8 | 23.8 k | 20.6 k | 20.6 k | 13.7 k |
+| VectorOPKernel8 | 19.4 k | 15.3 k | 11.9 k | 9.6 k |
+| the 8-bit kernels over the int16 ones | +28.5 k | +20.5 k | +15.8 k | |
+
+With the production design's other blocks that is about 102.8 k LUT, still about 11 k over
+what has routed, before PoolingKernel8 and the row-ops unit's int8 outputs.
+
+**The remaining levers:**
+- the rest of the 8-bit kernels' extra area: ConvKernel8 +6.9 k (the drain 4.3 k over
+  the int16 one: the transposer's and emitter's δ paths, the block shifts, the pixel
+  masks; the 32-bit biases), MatmulKernel8 +6.6 k (the 40-bit accumulators' LUTRAM
+  1.4 k, the A writers 1.0 k, the drain 3.3 k);
+- the camera's capture path (about 7 k) out of the 8-bit bitstream;
+- an area pass on RowOpsKernel (27.2 k, the largest kernel).
 
 ## Sources
 

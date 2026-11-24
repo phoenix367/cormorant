@@ -6,7 +6,8 @@
 // VectorOPKernel, doc/plans/INT8_PLAN.md §10.4): the RTL VectorOPKernel's
 // testbench (kernels/vectorop_rtl) for its Q8.8 modes, plus the int8 mode
 // (fmt b0) against the oracle vo8_ref.h (int8_spec.vop8) and its fixtures
-// (scripts/gen_fixtures.py, --fixtures8).
+// (scripts/gen_fixtures.py, --fixtures8).  VectorOPKernel8 has no DIV
+// (INT8_PLAN §10.5): the Q8.8 fixtures and cases with op 3 are skipped.
 //
 // Runs element-wise jobs through the real AXI interfaces against sparse-memory
 // slave models with randomised timing and checks, per case:
@@ -602,6 +603,7 @@ static Case random_case(std::mt19937& rng) {
     return t;
   }
   t.op    = (U(0, 19) == 0) ? U(12, 14) : U(0, 9);
+  if (t.op == 3) t.op = U(0, 2);                       // no DIV in VectorOPKernel8
   t.act   = (U(0, 19) == 0) ? U(7, 9) : U(0, 6);
   t.alpha = (U(0, 9) == 0) ? U(0, 0xFFFFFFFFu) : U(0, 0xFFFF);
   const uint32_t shape = U(0, 9);
@@ -650,13 +652,13 @@ static Case random_case8(std::mt19937& rng) {
   if (U(0, 9) == 0) t.fmt |= U(0, 0xFFFF) << 4;        // ignored bits
   const bool any = U(0, 7) == 0;
   const uint32_t sa = any ? U(0, 15) : U(0, 4), sb = any ? U(0, 15) : U(0, 4);
-  const int so = any ? (int)U(0, 63) - 32 : (t.op == 2 ? (int)U(0, 16) : (int)U(0, 8) - 1);
-  t.shift = sa | (sb << 8) | ((uint32_t)(so & 63) << 16);
-  if (U(0, 9) == 0) t.shift |= U(0, 0xFF) << 24;       // ignored bits
+  const uint32_t so = any ? U(0, 31) : (t.op == 2 ? U(0, 16) : U(0, 8));
+  t.shift = sa | (sb << 8) | (so << 16);
+  if (U(0, 9) == 0) t.shift |= (U(0, 0x7FF) << 21) | (U(0, 15) << 4) | (U(0, 15) << 12);   // ignored bits
   switch (U(0, 5)) {
     case 0: t.clip_lo = 0; break;                               // Relu
     case 1: t.clip_lo = 0; t.clip_hi = (int32_t)(6 << U(0, 12)); break;   // Relu6 at a grid
-    case 2: t.clip_lo = (int32_t)rng(); t.clip_hi = (int32_t)rng(); break;   // any (lo > hi too)
+    case 2: t.clip_lo = (int32_t)rng(); t.clip_hi = (int32_t)rng(); break;   // any (lo > hi, past 25 bits)
     case 3: t.clip_lo = -(int32_t)U(0, 3000); t.clip_hi = (int32_t)U(0, 3000); break;
     default: break;                                             // none
   }
@@ -725,6 +727,7 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
     if (tok.size() >= 12) {                              // manifests before softmax: 0
       t.smx_cm = std::stoul(tok[8]); t.smx_cfg = std::stoul(tok[9]); t.smx_mask = std::stoul(tok[10]);
     }
+    if (t.op == 3) continue;                             // no DIV in VectorOPKernel8
     t.label = "fx" + tok[0] + "_" + tok.back();
     if (t.label.size() > 40) t.label.resize(40);
     char pre[32];

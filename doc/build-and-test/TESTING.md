@@ -234,7 +234,7 @@ its lint.
 VectorOPKernel8 (`kernels/vectorop_i8_rtl/`,
 [VECTOROP_I8_RTL_KERNEL](../kernels/VECTOROP_I8_RTL_KERNEL.md)), a copy of the RTL
 VectorOPKernel with an int8 mode: `TestVectorOpI8Rtl` runs the RTL VectorOPKernel's Q8.8
-fixtures and exhaustive cases against the C++ model, the 20 int8 fixtures from
+fixtures and exhaustive cases (but DIV) against the C++ model, the 21 int8 fixtures from
 `int8_spec` against the oracle `tb/verilator/vo8_ref.h`, and 300 random jobs (a third
 int8); `VectorOpI8RtlFixtures` regenerates the int8 fixtures and compares;
 `VectorOpI8RtlActRom` / `VectorOpI8RtlSmxRom` check the copied tables;

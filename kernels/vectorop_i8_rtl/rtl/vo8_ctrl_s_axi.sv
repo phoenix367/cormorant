@@ -14,8 +14,8 @@
 //   0x4C a_inc  0x54 b_inc  0x5C act  0x64 alpha
 //   0x6C smx_cm  0x74 smx_cfg  0x7C smx_mask  (the softmax ops, SOFTMAX_PLAN)
 //   0x84 fmt (b0 int8 mode; b1 / b2 / b3 a / b / c offset uint8, u - 128)
-//   0x8C shift (b3:0 sa, b11:8 sb: the operands' pre-shifts; b21:16 so, signed:
-//        the output's shift)   0x94 clip_lo   0x9C clip_hi (int32, the clamp)
+//   0x8C shift (b3:0 sa, b11:8 sb: the operands' pre-shifts; b20:16 so: the output's
+//        right shift)   0x94 clip_lo   0x9C clip_hi (int32, the clamp)
 //
 // Like the HLS slave, AW and W are taken one after the other and every
 // access gets an OKAY response.  (Derived from the RTL MatmulKernel's

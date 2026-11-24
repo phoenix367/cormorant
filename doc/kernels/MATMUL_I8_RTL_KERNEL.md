@@ -13,7 +13,7 @@ VLNV `xilinx.com:hls:MatmulKernel8:1.0` and driver `xmatmulkernel8`.
 
 **Status (2026-11-24):** phase 2's first kernel.  The RTL, its Verilator testbench and
 the fixtures from the specification all pass.  Out of context it closes 300 MHz (WNS
-+0.052 ns) in 22.6 k LUT, 18.9 k FF, 22 BRAM36 and 146 DSP
++0.107 ns) in 20.6 k LUT, 17.9 k FF, 22 BRAM36 and 146 DSP
 ([Resources and timing](#resources-and-timing)).  It is in no block design yet:
 the 8-bit bitstream is INT8_PLAN phase 4, and the scheduler's int8 support phase 3.
 
@@ -146,11 +146,13 @@ The int16 kernel's structure ([MATMUL_RTL_KERNEL](MATMUL_RTL_KERNEL.md)
 - **Drain (`m8_drain`), PIPE 12.**
   1. lane sum (a DSP per beat lane, 40-bit);
   2. kw-tap reduction;
-  3. column select, eight columns a request (a 16-column word is read in two halves);
+  3. column select, four columns a request (a word of up to 16 columns is read in
+     quarters; eight a request until the area pass, INT8_PLAN §10.5);
   4. + bias;
   5. rounding bias `2^(s−1) − 1 + acc[s]`;
-  6. arithmetic shift;
-  7. saturation to bytes (8 int8, or 8 int16 = 16 bytes);
+  6. arithmetic shift, its low 16 bits, and `u = L(b) + s` (L(b) the leading sign bits
+     of the biased value: the shifted value fits int8 when `u ≥ 35`, int16 when `u ≥ 27`);
+  7. saturation to bytes (4 int8, or 4 int16 = 8 bytes);
   8. byte packer.
 
   The column parameters live in eight lane-pair LUTRAMs of two banks × 64 words.  Column
@@ -175,12 +177,16 @@ Verilator with ideal memory (`make perf_matmul_i8_rtl`):
 | GEMV 1×512×1536, kw 8 / 1×1536×576, kw 4 | 30.6 / 31.3 | 15.4 / 15.8 | 32 |
 | GEMV 1×576×1536, kw 4 (9 K blocks: the last split) | 30.9 | 15.7 | 32 |
 | GEMV 1×960×4096, int16 A (W8A16 LM head) | 31.4 | — | 32 |
-| GEMV 4×576×1536 (4 A rows share a B pass) | 121 | 62.6 | 128 |
+| GEMV 4×576×1536 (4 A rows share a B pass) | 118 (121 at 8 columns a drain request) | 62.6 | 128 |
 | FC 1×4096×512, row-major | 31.5 | 15.9 | 32 |
-| GEMM 64×576×576, packed / row-major | 124 / 124 | 123 | 128 |
-| GEMM 128×256×2048, packed | 120 | 120 | 128 |
-| GEMM 256×64×64 (A reload per 4 rows) | 95.6 | 98 | 128 |
-| GEMM 64×144×576, packed (9 K blocks) | 114 | 114 | 128 |
+| GEMM 64×576×576, packed / row-major | 121 / 121 (124) | 123 | 128 |
+| GEMM 128×256×2048, packed | 114 (120) | 120 | 128 |
+| GEMM 256×64×64 (A reload per 4 rows) | 80.5 (95.6) | 98 | 128 |
+| GEMM 64×144×576, packed (9 K blocks) | 104 (114) | 114 | 128 |
+
+The drain at four columns a request (INT8_PLAN §10.5) costs the GEMV nothing and the
+GEMMs whose drain shows 3–16 %: the short-K ones most (K 64: −16 %).  The scheduler's
+cost model prices it; decode's GEMVs are unchanged.
 
 ## Resources and timing
 
@@ -189,27 +195,29 @@ and route at 3.333 ns, 2026-11-24):
 
 | | MatmulKernel8 | MatmulKernel (int16, AREA_PLAN §6) |
 |---|---:|---:|
-| LUT (of which LUTRAM) | 22.6 k (9.4 k) | 14.0 k (6.6 k) |
-| FF | 18.9 k | 11.9 k |
+| LUT (of which LUTRAM) | 20.6 k (9.4 k) | 14.0 k (6.6 k) |
+| FF | 17.9 k | 11.9 k |
 | BRAM36 | 22 (16 A panel, 6 FIFOs) | 38 (32 A panel, 6 FIFOs) |
 | URAM | 0 | 0 |
 | DSP48E2 | 146 (128 MACs, 16 drain lane sums, 2 run generators) | 138 |
-| WNS at 300 MHz | +0.052 ns | +0.006 ns |
+| WNS at 300 MHz | +0.107 ns | +0.006 ns |
 
 The worst path is a once-per-job one: the job registers → `cfg.p_once` (the chunk width
 from `gemv_kw`, compared with m).
 
 **Where the LUTs went:**
-- **The drain: 6.2 k (4.7 k logic, 1.5 k LUTRAM for the column parameters), 3.3 k FF.**
+- **The drain: 4.2 k (1.5 k of it LUTRAM for the column parameters), 2.3 k FF.**  It
+  was 6.2 k before the area pass (INT8_PLAN §10.5): the saturation's 42-bit compares
+  became the leading-sign count and the shifter 16 bits (−0.6 k), then four columns a
+  request instead of eight (−1.3 k).
   The 40-bit lane sums, the tap tree, the bias add and the rounding shifter of eight
   columns a cycle.
 - **The lanes:** 2 × 3.6 k, the 40-bit accumulators (2.9 k LUTRAM each, against 32 bits
   before).
 - **The rest:** the two A writers (0.5 k each) and the walker (1.2 k).
 
-Levers if the 8-bit block design needs the room (INT8_PLAN phase 4):
-- requantize four columns a cycle (the drain's time doubles; it is under 2 % of a GEMV
-  step);
+Further levers if the 8-bit block design needs the room (INT8_PLAN §10.5; four columns
+a request is done):
 - bound the shift to 0–31;
 - move the tap tree into the DSPs the drain's lane sums leave free.
 

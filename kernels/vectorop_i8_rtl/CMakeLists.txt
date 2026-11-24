@@ -37,7 +37,7 @@ set(V8_RTL_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(V8_RTL_MODEL "${V8_RTL_REPO}/kernels/vectorop_rtl/model")
 set(V8_RTL_SOURCES
     rtl/vo8_pkg.sv rtl/vo8_fifo.sv rtl/vo8_rs.sv rtl/vo8_ctrl_s_axi.sv rtl/vo8_burstgen.sv
-    rtl/vo8_rd_port.sv rtl/vo8_wr_port.sv rtl/vo8_div.sv rtl/vo8_act_rom.sv rtl/vo8_act.sv
+    rtl/vo8_rd_port.sv rtl/vo8_wr_port.sv rtl/vo8_act_rom.sv rtl/vo8_act.sv
     rtl/vo8_compute.sv rtl/vo8_smx_rom.sv rtl/vo8_smx.sv rtl/vo8_core.sv rtl/VectorOPKernel8.v)
 list(TRANSFORM V8_RTL_SOURCES PREPEND "${V8_RTL_DIR}/")
 set(V8_RTL_TB_SOURCES
@@ -117,11 +117,11 @@ if(V8_RTL_HLS_INCLUDE)
         -CFLAGS -Wno-unused -CFLAGS -Wno-unknown-pragmas)
     message(STATUS "VectorOPKernel8 RTL: Q8.8 oracle = the C++ model (${V8_RTL_HLS_INCLUDE})")
     # the RTL VectorOPKernel's exhaustive cases: every Q8.8 input through each
-    # activation, after ADD / DIV, and through the softmax
+    # activation, after ADD, and through the softmax (no DIV: INT8_PLAN §10.5)
     set(_v8_rtl_ctest_random --random ${V8_RTL_RANDOM_CASES}
         --case "65536 6 1 0 0 0 3 655" --case "65536 6 1 0 0 0 3 32768"
         --case "65536 7 1 0 0 0 3" --case "65536 8 1 0 0 0 3" --case "65536 9 1 0 0 0 3"
-        --case "65536 0 1 0 0 4 3" --case "65536 0 1 0 0 6 3" --case "8192 3 1 0 0 5 3"
+        --case "65536 0 1 0 0 4 3" --case "65536 0 1 0 0 6 3"
         --case "2048 10 32 2048 2048 0 3 0 12102203 3859 2048"
         --case "2048 10 32 2048 2048 0 3 0 12102203 3352 2048")
 else()

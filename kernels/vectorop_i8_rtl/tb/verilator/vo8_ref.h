@@ -10,8 +10,8 @@
 //
 //   A = q, or u = q + 128 (fmt b1 / b2: an offset operand)
 //   v = (A << sa) + (B << sb)  ADD | (A << sa) - (B << sb)  SUB | A * B  MUL | A << sa  else
-//   v = min(max(v, clip_lo), clip_hi)
-//   r = rne(v / 2^so)  (so >= 0)  |  v * 2^-so  (so < 0)
+//   v = min(max(v, lo'), hi')   the bounds saturated to v's 25 bits [-2^24, 2^24 - 1]
+//   r = rne(v / 2^so)           so in [0, 31] (shift b20:16)
 //   stored: sat(r) to int8, or to [0, 255] as u - 128 (fmt b3)
 //
 // The walk: 16 elements a word; outer runs of ceil(size / 16) words, run o of
@@ -47,8 +47,7 @@ inline uint8_t vo8_elem(const Vo8Job& t, uint8_t qa, uint8_t qb) {
   const int64_t A = oa ? (int64_t)(uint8_t)(qa ^ 0x80) : (int64_t)(int8_t)qa;
   const int64_t B = ob ? (int64_t)(uint8_t)(qb ^ 0x80) : (int64_t)(int8_t)qb;
   const int sa = t.shift & 15, sb = (t.shift >> 8) & 15;
-  int so = (t.shift >> 16) & 63;
-  if (so >= 32) so -= 64;
+  const int so = (t.shift >> 16) & 31;
   int64_t v;
   switch (t.op) {
     case 0:  v = (A << sa) + (B << sb); break;
@@ -56,9 +55,10 @@ inline uint8_t vo8_elem(const Vo8Job& t, uint8_t qa, uint8_t qb) {
     case 2:  v = A * B; break;
     default: v = A << sa;
   }
-  v = std::max<int64_t>(v, t.clip_lo);
-  v = std::min<int64_t>(v, t.clip_hi);
-  const int64_t r = so >= 0 ? vo8_rne_shr(v, so) : v * ((int64_t)1 << -so);
+  auto sat25 = [](int64_t x) { return std::min<int64_t>(std::max<int64_t>(x, -(1 << 24)), (1 << 24) - 1); };
+  v = std::max<int64_t>(v, sat25(t.clip_lo));
+  v = std::min<int64_t>(v, sat25(t.clip_hi));
+  const int64_t r = vo8_rne_shr(v, so);
   if (oc) return (uint8_t)((r < 0 ? 0 : r > 255 ? 255 : r) - 128);
   return (uint8_t)(int8_t)(r < -128 ? -128 : r > 127 ? 127 : r);
 }

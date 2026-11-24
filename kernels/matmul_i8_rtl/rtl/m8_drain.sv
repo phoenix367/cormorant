@@ -14,9 +14,10 @@
 //   C       = sat(rne(acc / 2^shift))   (int8 or int16; int8_spec.requant)
 //
 // All adds wrap modulo 2^40, so the result is bit-identical to int8_spec's
-// single accumulator.  Eight columns a request: a word of 16 columns (kw = 1)
-// is read twice, its halves h = 0, 1.  The output groups are bytes (8 int8
-// or 16 of 8 int16); C runs go to the packer: one run for the whole panel
+// single accumulator.  Four columns a request (INT8_PLAN §10.5: half the
+// requantizer's area for twice the drain's time, under 2 % of a GEMV step): a
+// word of up to 16 columns is read in quarters h = 0 .. 3.  The output groups
+// are bytes (4 int8 or 8 of 4 int16); C runs go to the packer: one run for the whole panel
 // when the chunk spans all m columns (the rows are contiguous), else one run
 // per row.
 //
@@ -102,7 +103,7 @@ module m8_drain
   logic        act0, act1, contig;
   logic [2:0]  r;
   logic [6:0]  w, dw;         // word within the row / words per row
-  logic        h;             // half of a 16-column word (kw = 1)
+  logic [1:0]  h;             // quarter of the word: columns 4h .. 4h + 3
   logic [4:0]  per_w;         // columns of a full word: 16 >> lk
   logic [4:0]  last_cnt;      // columns of the last word
   logic [AB-1:0] row_addr, row_inc;
@@ -121,15 +122,15 @@ module m8_drain
   end
 
   logic [4:0] cnt_w;          // columns of word w
-  logic       two_h;          // word w is read in two halves
+  logic [4:0] cnt_q;          // columns of quarter h: min(4, cnt_w - 4h)
   logic       w_last, h_last;
   assign w_last = (w + 7'd1 == dw);
   assign cnt_w  = w_last ? last_cnt : per_w;
-  assign two_h  = (cnt_w > 5'd8);
-  assign h_last = !two_h || h;
+  assign cnt_q  = (cnt_w - {1'b0, h, 2'b0} > 5'd4) ? 5'd4 : cnt_w - {1'b0, h, 2'b0};
+  assign h_last = ({1'b0, h, 2'b0} + 5'd4 >= cnt_w);
 
   logic need_run, run_ok, credit_ok, rd_fire, last_rd;
-  assign need_run  = (w == '0) && !h && !run_pushed && (!contig || r == 3'd0);
+  assign need_run  = (w == '0) && (h == '0) && !run_pushed && (!contig || r == 3'd0);
   assign run_ok    = !need_run || crun_ready;
   assign credit_ok = ({1'b0, of_count} + {2'b0, inflight} < 6'(OD - 1));
   assign rd_fire   = (state == S_RUN) && run_ok && credit_ok;
@@ -175,7 +176,7 @@ module m8_drain
           contig     <= ({21'b0, st.mcc} == cfg.m);
           r          <= '0;
           w          <= '0;
-          h          <= 1'b0;
+          h          <= '0;
           row_addr   <= st.c_addr;
           row_inc    <= AB'(cfg.m) << cfg.c16;
           run_pushed <= 1'b0;
@@ -185,9 +186,9 @@ module m8_drain
           if (crun_valid && crun_ready) run_pushed <= 1'b1;
           if (rd_fire) begin
             if (!h_last) begin
-              h <= 1'b1;
+              h <= h + 2'd1;
             end else begin
-              h <= 1'b0;
+              h <= '0;
               if (w_last) begin
                 w          <= '0;
                 r          <= r + 3'd1;
@@ -223,14 +224,14 @@ module m8_drain
   // and the lanes' activity (act0 / act1 change at the next step's S_WAIT,
   // while this step's words are still in the pipeline)
   logic [PIPE:1][4:0] cnt;
-  logic [PIPE:1]      hq;
+  logic [PIPE:1][1:0] hq;
   logic [PIPE:1][1:0] act;
   logic [8:1][5:0]    wq;
   logic [8:1]         bq;
   always_ff @(posedge clk) begin
     if (rst || start) pipe_v <= '0;
     else pipe_v <= {pipe_v[PIPE-2:0], rd_fire};
-    cnt <= {cnt[PIPE-1:1], two_h ? (h ? cnt_w - 5'd8 : 5'd8) : cnt_w};
+    cnt <= {cnt[PIPE-1:1], cnt_q};
     hq  <= {hq[PIPE-1:1], h};
     act <= {act[PIPE-1:1], {act1, act0}};
     wq  <= {wq[7:1], w[5:0]};
@@ -241,7 +242,7 @@ module m8_drain
   (* use_dsp = "no" *)  logic [E-1:0][ACCW-1:0] sum7;     // the tap sums in fabric:
   (* use_dsp = "no" *)  logic [7:0][ACCW-1:0]   t1_7;     // a DSP after sum6's would
   (* use_dsp = "no" *)  logic [3:0][ACCW-1:0]   t2_7;     // chain two ALUs in a cycle
-  logic [7:0][ACCW-1:0] col8, acc9;
+  logic [3:0][ACCW-1:0] col8, acc9;
 
   // stage 5: the lane words, registered on this side of the MAC array (0 for
   // an inactive lane); stage 6: lane sum
@@ -264,37 +265,52 @@ module m8_drain
   end
   always_ff @(posedge clk) begin
     case (cfg.lk)
-      2'd0: for (int g = 0; g < 8; g++) col8[g] <= hq[7] ? sum7[8 + g] : sum7[g];
-      2'd1: col8 <= t1_7;
-      2'd2: for (int g = 0; g < 4; g++) col8[g] <= t2_7[g];
+      2'd0: for (int g = 0; g < 4; g++) col8[g] <= sum7[{hq[7], 2'(g)}];
+      2'd1: for (int g = 0; g < 4; g++) col8[g] <= t1_7[{hq[7][0], 2'(g)}];
+      2'd2: col8 <= t2_7;
       default: for (int g = 0; g < 2; g++) col8[g] <= t2_7[2*g] + t2_7[2*g+1];
     endcase
   end
 
   // stage 8: the request's column parameters (LUTRAM, read with the word's
-  // address; lanes 8h.. of a 16-column word), registered
+  // address; lanes 4h.. of the word), registered
   assign p_ra = {bq[7], wq[7]};
-  logic [7:0][PRW-1:0] prm8;
+  logic [3:0][PRW-1:0] prm8;
   always_ff @(posedge clk)
-    for (int g = 0; g < 8; g++) prm8[g] <= hq[7] ? prm_rd[8 + g] : prm_rd[g];
+    for (int g = 0; g < 4; g++) prm8[g] <= prm_rd[{hq[7], 2'(g)}];
 
   // stage 9: + bias; the shift, clamped to 40 (any larger one rounds a 40-bit
   // value to 0, as 40 does)
-  logic [7:0][5:0] sh9;
+  logic [3:0][5:0] sh9;
   always_ff @(posedge clk)
-    for (int g = 0; g < 8; g++) begin
+    for (int g = 0; g < 4; g++) begin
       acc9[g] <= col8[g] + ACCW'(signed'(prm8[g][31:0]));
       sh9[g]  <= (prm8[g][37:32] > 6'd40) ? 6'd40 : prm8[g][37:32];
     end
 
   // stages 10-12: rne(acc / 2^s), saturated (int8_spec.rne_shr, requant), as
   //   q = (acc + 2^(s-1) - 1 + acc[s]) >>> s      (s >= 1; q = acc for s = 0)
-  // — the rounding bias that makes floor() round half to even.
+  // — the rounding bias that makes floor() round half to even.  Stage 11
+  // keeps q's low 16 bits and u = L(b) + s, L(b) the leading sign bits of b
+  // (1 .. QW): q's bits QW-1 .. j are all equal iff u >= QW - j, so q fits
+  // int16 when u >= QW - 15 and int8 when u >= QW - 7.
   localparam int QW = ACCW + 2;
-  logic [7:0][QW-1:0] b10, q11;
-  logic [7:0][5:0]    sh10;
+  logic [3:0][QW-1:0] b10;
+  logic [3:0][15:0]   q11;
+  logic [3:0][6:0]    u11;
+  logic [3:0]         sg11;
+  logic [3:0][5:0]    sh10;
+
+  function automatic logic [6:0] lsb_count(input logic [QW-1:0] b);
+    logic [QW-2:0] x;
+    logic [6:0]    n;
+    x = b[QW-2:0] ^ {(QW-1){b[QW-1]}};
+    n = 7'(QW);
+    for (int i = 0; i < QW - 1; i++) if (x[i]) n = 7'(QW - 1 - i);
+    return n;
+  endfunction
   always_ff @(posedge clk)
-    for (int g = 0; g < 8; g++) begin
+    for (int g = 0; g < 4; g++) begin
       logic signed [QW-1:0] a;
       logic [QW-1:0]        hm1;
       a   = QW'(signed'(acc9[g]));
@@ -303,21 +319,24 @@ module m8_drain
       sh10[g] <= sh9[g];
     end
   always_ff @(posedge clk)
-    for (int g = 0; g < 8; g++) q11[g] <= QW'(signed'(b10[g]) >>> sh10[g]);
+    for (int g = 0; g < 4; g++) begin
+      q11[g]  <= 16'(signed'(b10[g]) >>> sh10[g]);
+      u11[g]  <= lsb_count(b10[g]) + {1'b0, sh10[g]};
+      sg11[g] <= b10[g][QW-1];
+    end
 
-  logic [BW-1:0] out12;
+  localparam int OW = 64;      // a request's bytes: 4 int8 or 4 int16
+  logic [OW-1:0] out12;
   always_ff @(posedge clk)
-    for (int g = 0; g < 8; g++) begin
-      logic signed [QW-1:0] q;
+    for (int g = 0; g < 4; g++) begin
       logic signed [15:0]   q16;
       logic signed [7:0]    q8;
-      q   = signed'(q11[g]);
-      q16 = (q > QW'(32767)) ? 16'sh7FFF : (q < -QW'(32768)) ? 16'sh8000 : 16'(q);
-      q8  = (q > QW'(127))   ? 8'sh7F   : (q < -QW'(128))   ? 8'sh80   : 8'(q);
+      q16 = (u11[g] >= 7'(QW - 15)) ? q11[g] : sg11[g] ? 16'sh8000 : 16'sh7FFF;
+      q8  = (u11[g] >= 7'(QW - 7))  ? q11[g][7:0] : sg11[g] ? 8'sh80 : 8'sh7F;
       if (cfg.c16) out12[16*g +: 16] <= q16;
       else begin
         out12[8*g +: 8]      <= q8;
-        out12[64 + 8*g +: 8] <= 8'h00;
+        out12[32 + 8*g +: 8] <= 8'h00;
       end
     end
 
@@ -325,10 +344,12 @@ module m8_drain
   assign bytes_q = cfg.c16 ? {cnt[PIPE][3:0], 1'b0} : cnt[PIPE];
   assign of_in_valid = pipe_v[PIPE-1];   // out12 of a request made PIPE cycles ago
 
-  m8_fifo #(.W(BW + 5), .D(OD), .BRAM(1'b0)) u_of (
+  logic [OW-1:0] el_lo;
+  assign el_data = {(BW - OW)'(0), el_lo};
+  m8_fifo #(.W(OW + 5), .D(OD), .BRAM(1'b0)) u_of (
     .clk, .rst,
     .in_valid (of_in_valid), .in_ready (of_in_ready), .in_data ({bytes_q, out12}),
-    .out_valid(el_valid),    .out_ready(el_ready),    .out_data({el_cnt, el_data}),
+    .out_valid(el_valid),    .out_ready(el_ready),    .out_data({el_cnt, el_lo}),
     .count    (of_count)
   );
 
