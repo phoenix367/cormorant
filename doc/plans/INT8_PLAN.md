@@ -1087,6 +1087,8 @@ checked against the fixtures.
 | PoolingKernel8 (§10.4) | – |
 | area pass (§10.5), step 1: the requantizers and VectorOPKernel8's lanes | done: −8.0 k LUT (MatmulKernel8 22.6 → 21.9 k, ConvKernel8 23.8 → 20.6 k, VectorOPKernel8 19.4 → 15.3 k); all three bit-exact (fixtures + 7 800 random jobs), 300 MHz OOC |
 | area pass, step 2: VectorOPKernel8 at 8 int8 lanes without DIV, MatmulKernel8's drain at four columns | done: −4.7 k LUT (VectorOPKernel8 → 11.9 k, MatmulKernel8 → 20.6 k); bit-exact (fixtures + 4 400 random jobs), 300 MHz OOC; the int8 VectorOP at the Q8.8 element rate, GEMMs whose drain shows 3–16 % slower, GEMV unchanged |
+| area pass, step 3: rounding by guard and sticky bits; ConvKernel8's δ word | done: −0.7 k LUT (ConvKernel8 → 20.0 k, MatmulKernel8 → 20.5 k); bit-exact (fixtures + 2 800 random jobs), 300 MHz OOC (ConvKernel8 WNS +0.018 ns) |
+| ConvKernel8 packed (§10.6): two MACs per DSP, the block shift on the 16-term sums | done: 512 MAC/cycle on 288 DSPs (was 512); 19.5 k LUT (−0.5 k), 29.8 k FF (−8.2 k), 294 DSP (−224); bit-exact (fixtures, 2 800 random jobs, the DSP48E2 check), 300 MHz OOC (WNS +0.020 ns); int8 jobs at the same cycles, W8A16 at half the MAC rate |
 
 **What the first kernel taught:**
 - **Packed B needs 64-column tiles at 8 bits.**  With 32 (MatmulKernel's), a tile row is
@@ -1320,6 +1322,14 @@ unused int16 modes):**
 With the production design's other blocks that is about 102.8 k LUT, still about 11 k over
 what has routed, before PoolingKernel8 and the row-ops unit's int8 outputs.
 
+**Step 3 (done 2026-11-24):** both requantizers round the floor with a guard bit and a
+sticky bit (the value's trailing zeros) instead of a 42-bit rounding mask and a
+three-input add; ConvKernel8 takes its pixel masks' top bit before the δ word's
+rotation.  ConvKernel8 20.6 → 20.0 k, MatmulKernel8 20.6 → 20.5 k: +15.1 k over the
+int16 kernels, about 102 k in all.  The cuts left inside these kernels are a few hundred
+LUTs each (MatmulKernel8's tap tree into DSPs, about 0.5 k and a pipeline stage), so the
+last 10 k must come from elsewhere.
+
 **The remaining levers:**
 - the rest of the 8-bit kernels' extra area: ConvKernel8 +6.9 k (the drain 4.3 k over
   the int16 one: the transposer's and emitter's δ paths, the block shifts, the pixel
@@ -1327,6 +1337,79 @@ what has routed, before PoolingKernel8 and the row-ops unit's int8 outputs.
   1.4 k, the A writers 1.0 k, the drain 3.3 k);
 - the camera's capture path (about 7 k) out of the 8-bit bitstream;
 - an area pass on RowOpsKernel (27.2 k, the largest kernel).
+
+### 10.6 Packed pairs and the block shift on the sums (ConvKernel8)
+
+**Decided (2026-11-24, the maintainer):** §5.1's two int8 MACs per DSP48E2 and §5.2's
+block shift applied to each 16-term sum, instead of §10.3's widened `x' = x · 2^(7 − δ)`
+with one MAC per DSP.  The arithmetic is int8_spec's as before (the block sum entering
+the accumulator shifted is how the spec defines it), so the fixtures, the oracle and the
+random gate carry over unchanged.
+
+**The grid stays at 512 MAC/cycle, now on 256 chain DSPs.**  §5.1's 1024 MAC/cycle (2
+pixels × 32 channels) does not fit the device's memories:
+- the accumulator buffers would carry 32 channels a pixel word: 1 280 bits, 18 more
+  URAM, where the production design already places 57 of 64;
+- the weight cache's read width doubles: 16 more BRAM tiles, of which 8 are free (136 of
+  144 placed).
+
+So 1024 needs the accumulator storage rethought first (narrower sums, or one buffer
+pair shared by depth).  The packed 512 is the step that does fit.
+
+**The datapath** (`cv8_mac_chain`, CONV_I8_RTL_KERNEL §Architecture):
+- **The chain:** 16 chains (2 pixels × 8 channel pairs) of 16 DSPs.  DSP l multiplies the
+  patch lane (B, 9 bits) by `w1 · 2^19 + w0`, built by its pre-adder from `w0` on A and
+  `w1 · 2^19` on D (no packed storage: the weight cache is unchanged, two channels'
+  RAMs feed a column).  With weights in [−127, 127] and lanes in [−128, 128] both
+  16-term sums fit the 19-bit field (`int8_spec.unpack`).
+- **Two accumulating DSPs per chain:**
+  - the fields come apart in their pre-adders: `S0 = sext(P[18:0])`, `S1 = P[37:19] +
+    P[18]`;
+  - the multiplier takes the one-hot `2^code` of the pixel's shift (B);
+  - C takes the seed, its register's reset zeroing it unless the pixel seeds now;
+  - W = P sums the window's instants (the unpacked chain's DSP 15 did that).
+  The split, the shift and the accumulation cost no fabric logic: §5.1's worry about
+  field extraction in LUTs does not arise.
+- **The shift code** (4 bits per pixel) rides the patch beat: `7 − δ` from the column's δ,
+  which the line buffer keeps beside lane 0; 7 for a static x and for padding.
+- **The seeds** are read from the control delay line 20 cycles after the issue, so they
+  meet the accumulating DSPs at E + 20; the store hazard's bound loosens accordingly
+  (58 of the 80 instants of `HAZ`).
+- **W8A16** (an int16 x): two sweeps per channel tile.  `x = 256 · hi + lo` with
+  `lo = sext(x[7:0])` and `hi = x[15:8] + x[7]` in [−128, 128], which keeps the field
+  bound.  The high sweep enters at code 8, the low one at code 0, seeded from the first.
+  It reads the rows and weights twice and runs at half the MAC rate: 1.66–1.88× the
+  cycles of §10.3's kernel (the stems, Piper's W8A16 flow convs, Moonshine's conv1),
+  the price §9.7 named.
+- **`xpad`:** an int8 x pads with a byte · 2^7, as the contract said (0, or −128 · 2^7
+  for an offset x); an int16 x with any value, split as its lanes are.
+
+**Results** (2026-11-24, `kernels/conv_i8_rtl`):
+- bit-exact: the 28 fixtures, 2 800 random jobs (random, slow and fast timing, random
+  reset state) and the DSP48E2 check (199 899 cycles, the packed chain and its
+  accumulating DSPs against the unisim primitives and a scalar model);
+- int8 jobs at the same cycles (+4, the accumulating DSPs' latency);
+- out of context 300 MHz, WNS +0.020 ns.
+
+| | §10.3 + area pass | packed | change |
+|---|---:|---:|---:|
+| LUT | 20.0 k | 19.5 k | −0.5 k (the patch FIFO and replay file at 296 bits a beat, no widening) |
+| FF | 38.0 k | 29.8 k | −8.2 k (9-bit patch lanes to 8 grid columns instead of 16-bit ones to 16) |
+| DSP48E2 | 518 | 294 | −224 |
+| BRAM tiles / URAM | 46 / 50 | 44.5 / 50 | the column FIFO narrower |
+
+**What it does not change:** the LUT budget.  The 8-bit kernels' extra LUTs are the
+requantizers and the blocked-output writers (§10.5), which packing does not touch; the
+8-bit kernels now add +14.6 k LUT over the int16 ones (about 101.6 k in all).  It frees
+224 DSPs and 8 k FF, and the weight cache's RAMs could now merge two channels into a
+64-bit word (16 fewer URAM).
+
+**MatmulKernel8** is not packed yet.  Its MACs accumulate one product per DSP and cycle
+into the LUTRAM accumulators (the k loop is the accumulator loop), so there is no 16-term
+sum to shift.  Packing two panel rows per DSP would need a field split, a shift and two
+40-bit adds in the fabric per DSP and cycle, unless the lane is rebuilt as a cascade
+along k as ConvKernel8's.  Its GEMMs mostly run on ConvKernel (`--matmul-on-conv`), and
+its GEMV is port-bound at 32 MAC/cycle either way.
 
 ## Sources
 

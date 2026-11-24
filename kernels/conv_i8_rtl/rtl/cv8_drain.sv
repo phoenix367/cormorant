@@ -378,25 +378,36 @@ module cv8_drain
   // ---- requantizer: five stages ----------------------------------------------------
   //   RP: the operands: a (sign-extended) and the effective shift s (the
   //       scan's s - 8, a blocked y's s - d, else s; clamped to 40)
-  //   R0: the rounding mask 2^(s-1) - 1 and the bit acc[s] (s >= 1; both 0
-  //       for s = 0 and in the scan)
-  //   R1: b = a + mask + acc[s]
-  //   R2: q = b >>> s, its low 16 bits; u = L(b) + s, L(b) the leading sign
-  //       bits of b (1 .. QW): q's bits QW-1 .. j are all equal iff u >= QW - j
-  //   R3: saturate to int8 (q[QW-1:7] all equal) / int16 (q[QW-1:15]); the
-  //       scan's fits from u and 10-bit windows of q
-  // — floor() of the biased value rounds half to even (int8_spec.rne_shr).
+  //   R0: the guard bit g = a[s-1] and t = the trailing zeros of a (both for
+  //       s >= 1, the output pass; the scan floors)
+  //   R1: the sticky bit: a's bits below s - 1 not all zero (t < s - 1)
+  //   R2: q = a >>> s (floor), its low 16 bits; u = L(a) + s, L(a) the leading
+  //       sign bits of a (1 .. QW): q's bits QW-1 .. j are all equal iff
+  //       u >= QW - j
+  //   R3: + r = g & (sticky | q[0]) (round half to even, int8_spec.rne_shr),
+  //       saturated to int8 (q[QW-1:7] all equal) / int16 (q[QW-1:15]; the
+  //       increment past the top saturates to it); the scan's fits from u and
+  //       10-bit windows of q
   localparam int QW = ACW + 2;
   grp_t                gp, g6, g7, g8, g9;
-  logic [7:0][QW-1:0]  ap, a6, hm6, b7;
+  logic [7:0][QW-1:0]  ap, a6, a7;
+  logic [7:0][6:0]     tz6;                // a's trailing zeros (QW: a = 0)
+  logic [7:0]          gd6, gd7, gd8, st7, st8;   // the guard and sticky bits
   logic [7:0][15:0]    q8;                 // q's low 16 bits
   logic [7:0][6:0]     u8;                 // L(b) + s
   logic [7:0]          sg8;                // q's sign
   logic [7:0][5:0]     sp;
-  logic [7:0]          bit6;
   logic [7:0][5:0]     s6, s7;
   logic [7:0][15:0]    o9;                 // int16, or int8 in the low byte
   logic [7:0][6:0]     fm9;                // scan pass: bit d - 1 = the element fits at d (1 .. 7)
+
+  // the trailing zeros of a QW-bit value (QW for 0)
+  function automatic logic [6:0] tz_count(input logic [QW-1:0] b);
+    logic [6:0] n;
+    n = 7'(QW);
+    for (int i = QW - 1; i >= 0; i--) if (b[i]) n = 7'(i);
+    return n;
+  endfunction
 
   // the leading sign bits of a QW-bit value (1 .. QW)
   function automatic logic [6:0] lsb_count(input logic [QW-1:0] b);
@@ -433,18 +444,29 @@ module cv8_drain
       // R0
       a6[c]   <= ap[c];
       s6[c]   <= sp[c];
-      hm6[c]  <= (sp[c] == 6'd0 || !gp.pass) ? '0 : (QW'(1) << (sp[c] - 6'd1)) - QW'(1);
-      bit6[c] <= (sp[c] != 6'd0) && gp.pass && ap[c][sp[c]];
-      b7[c]   <= QW'(signed'(a6[c]) + signed'(hm6[c]) + QW'(bit6[c]));
+      gd6[c]  <= (sp[c] != 6'd0) && gp.pass && ap[c][sp[c] - 6'd1];
+      tz6[c]  <= tz_count(ap[c]);
+      // R1
+      a7[c]   <= a6[c];
       s7[c]   <= s6[c];
-      q8[c]   <= 16'(signed'(b7[c]) >>> s7[c]);
-      u8[c]   <= lsb_count(b7[c]) + {1'b0, s7[c]};
-      sg8[c]  <= b7[c][QW-1];
+      gd7[c]  <= gd6[c];
+      st7[c]  <= (s6[c] > 6'd1) && (tz6[c] < 7'(s6[c] - 6'd1));
+      // R2
+      q8[c]   <= 16'(signed'(a7[c]) >>> s7[c]);
+      u8[c]   <= lsb_count(a7[c]) + {1'b0, s7[c]};
+      sg8[c]  <= a7[c][QW-1];
+      gd8[c]  <= gd7[c];
+      st8[c]  <= st7[c];
       begin
         logic signed [9:0] x;
-        // q fits int16 / int8: its bits QW-1 .. 15 / 7 all equal
-        if (jy16) o9[c] <= (u8[c] >= 7'(QW - 15)) ? q8[c] : sg8[c] ? 16'h8000 : 16'h7FFF;
-        else      o9[c] <= {8'h00, (u8[c] >= 7'(QW - 7)) ? q8[c][7:0] : sg8[c] ? 8'h80 : 8'h7F};
+        logic              r;
+        // the round bit; q (floor) fits int16 / int8: its bits QW-1 .. 15 / 7 all
+        // equal — then q + r, the top + 1 saturating to the top
+        r = gd8[c] && (st8[c] || q8[c][0]);
+        if (jy16) o9[c] <= (u8[c] < 7'(QW - 15)) ? (sg8[c] ? 16'h8000 : 16'h7FFF)
+                         : (q8[c] == 16'h7FFF) ? 16'h7FFF : q8[c] + 16'(r);
+        else      o9[c] <= {8'h00, (u8[c] < 7'(QW - 7)) ? (sg8[c] ? 8'h80 : 8'h7F)
+                         : (q8[c][7:0] == 8'h7F) ? 8'h7F : q8[c][7:0] + 8'(r)};
         // the scan: t = floor(acc / 2^(s - 8)) fits at d when
         // -257 * 2^(7 - d) <= t <= 255 * 2^(7 - d) - 1 (rne at s - d into int8), i.e.
         // t >>> k in [-257, 254] (k = 7 - d): its bits above 9 all equal (t's from
@@ -497,6 +519,7 @@ module cv8_drain
   // starts it); the output passes read it at stage 3, the emitter a whole word
   // (16 pixels) per δ word.
   logic [15:0][6:0] pm_rd3, pm_rde;
+  logic [15:0][2:0] pm_d;                  // the emitter's pixels' d, before the rotation
   logic [4:0]       pm_ae;                 // the emitter's address {bank, word}
   logic             pw_v, pw_first;        // stage 10: the write of a scan group
   logic [3:0]       pw_l;
@@ -521,6 +544,7 @@ module cv8_drain
     assign pm_rde[q] = mem[pm_ae];
   end
   assign pmd3 = top_d(pm_rd3[fr_d[3].p[3:0]]);
+  always_comb for (int q = 0; q < 16; q++) pm_d[q] = top_d(pm_rde[q]);
 
   // ---- scatter (stage 9 -> the banks' write registers) -----------------------------
   logic seg_done;                          // a segment's last scatter
@@ -666,7 +690,7 @@ module cv8_drain
       logic [3:0] q, qp;
       q  = 4'(l) - e_e[8:5];
       qp = 4'(l) - es.dyo[3:0];
-      if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, top_d(pm_rde[qp])};
+      if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, pm_d[qp]};
       else      dlw1[l * 8 +: 8] <= (q < 4'd8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
     end
     dlw2 <= dlw1;

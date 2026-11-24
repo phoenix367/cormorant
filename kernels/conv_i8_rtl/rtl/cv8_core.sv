@@ -4,10 +4,12 @@
 // ---------------------------------------------------------------------------
 // cv8_core — ConvKernel8, the 8-bit ConvKernel (doc/plans/INT8_PLAN.md §10.3):
 // a fork of the RTL ConvKernel (kernels/conv_rtl) with its ports and register
-// map plus fmt / xpad / d; int8 weights, int8 (static or blocked) or int16 x
-// widened to 16 bits as it loads, 40-bit accumulators, per-channel {bias,
-// shift} records, int8 or int16 y — bit-exact with int8_spec.  ConvKernel8.v is
-// the Verilog-2001 IP top level around it.
+// map plus fmt / xpad / d; int8 weights, two output channels per DSP; int8
+// (static or blocked) x, each pixel's 16-term sums shifted by its block's
+// 7 - δ, or an int16 x as two sweeps per channel tile (its high, then its low
+// bytes; §10.6); 40-bit accumulators, per-channel {bias, shift} records, int8
+// or int16 y — bit-exact with int8_spec.  ConvKernel8.v is the Verilog-2001
+// IP top level around it.
 //
 //   ctrl ─► config ─► sweep sequencer ─┬► x loader (gmem0) ─► column FIFO ─► patch producer ─┐
 //                                      ├► weight loader (gmem1) ─────────────────────────────┤
@@ -680,6 +682,7 @@ module cv8_core
   logic [31:0] s_oh, s_ih0, s_yoh;         // chunk: first row, its input row, y offset
   logic        s_par;
   logic [6:0]  s_ct;                       // channel tile (standard: input tile, depthwise: m-tile)
+  logic        s_lo;                       // int16 x: the tile's second sweep, its low bytes
   logic [31:0] s_xct, s_cwo;               // its x offset, weight offset
   logic [31:0] s_dn, s_dct;                // the δ plane: the image's offset, the tile's block offset
   logic [31:0] s_dyn;                      // a channel-blocked y's δ plane: the image's offset
@@ -706,6 +709,7 @@ module cv8_core
       s_ih0    <= 32'd0 - q_pt;
       s_par    <= 1'b0;
       s_ct     <= '0;
+      s_lo     <= 1'b0;
       s_chrem  <= CHB'(q_dwm ? q_out_ch : q_in_ch);
       s_ow     <= '0;
       s_owe    <= {6'b0, owpt};
@@ -730,9 +734,9 @@ module cv8_core
           k_mrem        <= j.m_tiles - s_mtb;
           k.iw_lo       <= $signed(s_iws) < 0 ? 32'd0 : s_iws;
           k.load        <= j.dwm || (s_mtb == '0);
-          k.seed_bias   <= j.dwm || (s_ct == '0);
+          k.seed_bias   <= (j.dwm || (s_ct == '0)) && !s_lo;
           k.par         <= s_par;
-          k.half        <= 1'b0;                     // int8 weights: a position is one 16-lane beat
+          k.lo          <= s_lo;
           k.x_cbase     <= s_xn + s_xct;
           k.d_cbase     <= s_dn + s_dct;
           k.ch_valid    <= (s_chrem >= CHB'(TIC)) ? 5'(TIC) : s_chrem[4:0];
@@ -746,8 +750,9 @@ module cv8_core
           k.y_cbase     <= s_yn + s_yoh;
           k.dy_cbase    <= s_dyn + s_yoh;
           k_last_mg     <= j.dwm || (s_mtb + {4'b0, mtpg} >= j.m_tiles);
-          k_last_ct     <= j.dwm ? (s_ct + 7'd1 == j.m_tiles) : (s_ct + 7'd1 == j.ic_tiles);
-          k.chunk_first <= (s_ct == '0) && (s_ow == '0) && (j.dwm || s_mtb == '0);
+          k_last_ct     <= (j.dwm ? (s_ct + 7'd1 == j.m_tiles) : (s_ct + 7'd1 == j.ic_tiles)) &&
+                           (!j.x16 || s_lo);
+          k.chunk_first <= (s_ct == '0) && !s_lo && (s_ow == '0) && (j.dwm || s_mtb == '0);
           qs            <= Q_K2;
         end
         Q_K2: begin
@@ -785,13 +790,17 @@ module cv8_core
               s_iws <= 32'd0 - j.pl;
               s_iwe <= q_iwe0;
               s_owm <= '0;
-              if (!k_last_ct) begin
+              if (!k_last_ct && j.x16 && !s_lo) begin
+                s_lo    <= 1'b1;                   // the same tile again: its low bytes
+              end else if (!k_last_ct) begin
+                s_lo    <= 1'b0;
                 s_ct    <= s_ct + 7'd1;
                 s_xct   <= s_xct + {j.in_hw[27:0], 4'b0};
                 if (s_ct[0]) s_dct <= s_dct + j.in_hw;   // two tiles to a δ block
                 s_cwo   <= s_cwo + (j.dwm ? {24'b0, j.dw_words, 4'b0} : {26'b0, j.n_pos});
                 s_chrem <= s_chrem - CHB'(TIC);
               end else begin
+                s_lo    <= 1'b0;
                 s_ct    <= '0;
                 s_xct   <= '0;
                 s_dct   <= '0;
@@ -844,7 +853,7 @@ module cv8_core
     .in_valid (s_push), .in_ready (sq_e_rdy), .in_data (k), .out_valid (eq_v), .out_ready (eq_r), .out_data (eq), .count (eq_n));
 
   logic                 col_v, col_r, colq_v, colq_r;
-  logic [TIC*EW-1:0]    col_d, colq_d;
+  logic [COLW-1:0]      col_d, colq_d;
   logic [8:0]           colq_n;
   logic                 pt_v, pt_r;
   logic [PATCH_W-1:0]   pt_d;
@@ -897,7 +906,7 @@ module cv8_core
   );
 
   // the column FIFO: the loader runs up to 4 rows ahead of the producer
-  cv8_fifo #(.W(TIC * EW), .D(256), .BRAM(1'b1)) u_colq (
+  cv8_fifo #(.W(COLW), .D(256), .BRAM(1'b1)) u_colq (
     .clk, .rst (urst_x), .in_valid (col_v), .in_ready (col_r), .in_data (col_d),
     .out_valid (colq_v), .out_ready (colq_r), .out_data (colq_d), .count (colq_n)
   );

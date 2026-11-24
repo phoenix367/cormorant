@@ -1,12 +1,12 @@
 // Copyright 2026 Ivan Gubochkin
 // SPDX-License-Identifier: Apache-2.0
 
-// dsp_check — drives dsp_check.sv with random operands, seeds and accumulate
-// patterns and compares the behavioural chain with the DSP48E2 model every
-// cycle; also checks the chain against a scalar model of the documented timing.
+// dsp_check — drives dsp_check.sv with random operands, shifts, seeds and
+// accumulate patterns and compares the behavioural packed chain with the
+// DSP48E2 model every cycle; also checks both window sums against a scalar
+// model of the documented timing (cv8_mac_chain).
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <vector>
 #include <random>
 #include "Vdsp_check.h"
@@ -17,59 +17,97 @@ int main(int argc, char** argv) {
   Vdsp_check top;
   std::mt19937 rng(7);
   const int TIC = 16, N = 200000;
-  struct In { int16_t a[16]; int8_t b[16]; int64_t c; bool wfb; };
-  // every instant generated up front: the weight lanes lead (cv8_mac_chain:
-  // lane l at E + l - 1 for l % 4 == 0, else E + l - 2)
+  struct In { int16_t a[16]; int8_t b0[16], b1[16]; int sh; int64_t c0, c1; bool crst, wfb; };
+  // every instant generated up front: patch lane l at E + l, weight lanes at
+  // E + l - 1, the shift at E + TIC + 2, seeds / crst / wfb at E + TIC + 4
   std::vector<In> ins(N + 4);
+  auto w8 = [&](int mode) -> int8_t {      // a weight in [-127, 127]
+    if (mode == 0) return (int8_t)((int)(rng() % 255) - 127);
+    if (mode == 1) return (int8_t)((int)(rng() % 64) - 32);
+    if (mode == 2) return (rng() % 4) ? 0 : (int8_t)((int)(rng() % 255) - 127);
+    return (rng() % 2) ? 127 : -127;       // the field bound's extremes
+  };
+  auto x9 = [&](int mode) -> int16_t {     // a patch lane in [-128, 128]
+    if (mode == 0) return (int16_t)((int)(rng() % 257) - 128);
+    if (mode == 1) return (int16_t)((int)(rng() % 64) - 32);
+    if (mode == 2) return (rng() % 4) ? 0 : (int16_t)((int)(rng() % 257) - 128);
+    return (rng() % 2) ? 128 : -128;
+  };
   for (int t = 0; t < N + 4; t++) {
     In& in = ins[t];
-    const int mode = (t / 1000) % 3;       // full-range, small, zero-heavy operands
+    const int mode = (t / 1000) % 4;       // full-range, small, zero-heavy, extreme operands
     for (int l = 0; l < TIC; l++) {
-      in.a[l] = mode == 0 ? (int16_t)rng() : mode == 1 ? (int16_t)(rng() % 64 - 32) : ((rng() % 4) ? 0 : (int16_t)rng());
-      in.b[l] = mode == 0 ? (int8_t)rng() : mode == 1 ? (int8_t)(rng() % 64 - 32) : ((rng() % 4) ? 0 : (int8_t)rng());
+      in.a[l]  = x9(mode);
+      in.b0[l] = w8(mode);
+      in.b1[l] = w8(mode);
     }
-    in.c   = (rng() % 3 == 0) ? ((int64_t)(((uint64_t)rng() << 32) | rng()) << 24 >> 24) : 0;   // 40-bit signed
-    in.wfb = (rng() % 7) != 0;
+    in.sh   = (int)(rng() % 9);
+    in.c0   = (int64_t)(((uint64_t)rng() << 32) | rng()) << 24 >> 24;   // 40-bit signed
+    in.c1   = (int64_t)(((uint64_t)rng() << 32) | rng()) << 24 >> 24;
+    in.crst = (rng() % 3) != 0;
+    in.wfb  = (rng() % 7) != 0;
   }
   long bad = 0, checked = 0;
-  int64_t acc = 0;                         // scalar model of DSP TIC-1's P
+  int64_t q0 = 0, q1 = 0;                  // scalar model of the two accumulating DSPs
   auto clk = [&] { top.clk = 0; top.eval(); top.clk = 1; top.eval(); };
   const uint64_t M40 = ((uint64_t)1 << 40) - 1;
   for (int t = 0; t < N; t++) {
     // instant E = t: patch lane l takes instant t - l, weight lane l instant
-    // t - l + lead(l); c of instant t - 1; wfb of instant t - TIC
-    // pack lanes into the ports: a 256 bits (lane l at [16l+15:16l]), b 128 (lane l at [8l+7:8l])
-    for (int w = 0; w < 8; w++) {
-      uint32_t va = 0;
-      for (int h = 0; h < 2; h++) {
-        const int l = 2 * w + h, ia = t - l;
-        va |= (uint32_t)(uint16_t)(ia >= 0 ? ins[ia].a[l] : 0) << (16 * h);
-      }
-      top.a[w] = va;
+    // t - l + 1; the shift instant t - TIC - 2; seeds, crst, wfb instant t - TIC - 4.
+    // Ports: a 144 bits (lane l at [9l+8:9l]), b0 / b1 128 (lane l at [8l+7:8l]).
+    uint32_t va[5] = {0, 0, 0, 0, 0};
+    for (int l = 0; l < TIC; l++) {
+      const int ia = t - l;
+      const uint64_t v = (uint64_t)(uint16_t)(ia >= 0 ? ins[ia].a[l] : 0) & 0x1FF;
+      const int bit = 9 * l;
+      va[bit / 32] |= (uint32_t)(v << (bit % 32));
+      if (bit % 32 > 32 - 9) va[bit / 32 + 1] |= (uint32_t)(v >> (32 - bit % 32));
     }
+    for (int w = 0; w < 5; w++) top.a[w] = va[w];
     for (int w = 0; w < 4; w++) {
-      uint32_t vb = 0;
+      uint32_t v0 = 0, v1 = 0;
       for (int h = 0; h < 4; h++) {
-        const int l = 4 * w + h, ib = t - l + ((l % 4 == 0) ? 1 : 2);
-        vb |= (uint32_t)(uint8_t)(ib >= 0 ? ins[ib].b[l] : 0) << (8 * h);
+        const int l = 4 * w + h, ib = t - l + 1;
+        v0 |= (uint32_t)(uint8_t)(ib >= 0 ? ins[ib].b0[l] : 0) << (8 * h);
+        v1 |= (uint32_t)(uint8_t)(ib >= 0 ? ins[ib].b1[l] : 0) << (8 * h);
       }
-      top.b[w] = vb;
+      top.b0[w] = v0;
+      top.b1[w] = v1;
     }
-    top.c   = t >= 1 ? (uint64_t)ins[t - 1].c & M40 : 0;
-    top.wfb = t >= TIC ? ins[t - TIC].wfb : 0;
+    const int is = t - TIC - 2, ic = t - TIC - 4;
+    top.sh   = is >= 0 ? (1u << ins[is].sh) : 1u;
+    top.c0   = ic >= 0 ? (uint64_t)ins[ic].c0 & M40 : 0;
+    top.c1   = ic >= 0 ? (uint64_t)ins[ic].c1 & M40 : 0;
+    top.crst = ic >= 0 ? ins[ic].crst : 1;
+    top.wfb  = ic >= 0 ? ins[ic].wfb : 0;
     clk();
-    // the model: instant E's sum is valid in cycle E + TIC + 2, i.e. after the
-    // edge of iteration E + TIC + 1
-    if (t >= TIC + 1) {
-      const In& s = ins[t - (TIC + 1)];
-      int64_t sum = s.c;
-      for (int l = 0; l < TIC; l++) sum += (int64_t)s.a[l] * s.b[l];
-      acc = (s.wfb ? acc : 0) + sum;
+    // the model: instant E's sums are valid in cycle E + TIC + 6, i.e. after
+    // the edge of iteration E + TIC + 5
+    if (t >= TIC + 5) {
+      const In& s = ins[t - (TIC + 5)];
+      int64_t s0 = 0, s1 = 0;
+      for (int l = 0; l < TIC; l++) {
+        s0 += (int64_t)s.a[l] * s.b0[l];
+        s1 += (int64_t)s.a[l] * s.b1[l];
+      }
+      q0 = (s.wfb ? q0 : 0) + (s.crst ? 0 : s.c0) + (s0 << s.sh);
+      q1 = (s.wfb ? q1 : 0) + (s.crst ? 0 : s.c1) + (s1 << s.sh);
     }
     if (t > 100) {
       checked++;
-      if (top.p_beh != top.p_prim) { if (bad < 10) std::printf("t=%d beh %010llx prim %010llx\n", t, (unsigned long long)top.p_beh, (unsigned long long)top.p_prim); bad++; }
-      if (top.p_beh != ((uint64_t)acc & M40)) { if (bad < 10) std::printf("t=%d beh %010llx model %010llx\n", t, (unsigned long long)top.p_beh, (unsigned long long)((uint64_t)acc & M40)); bad++; }
+      const uint64_t m0 = (uint64_t)q0 & M40, m1 = (uint64_t)q1 & M40;
+      if (top.p0_beh != top.p0_prim || top.p1_beh != top.p1_prim) {
+        if (bad < 10) std::printf("t=%d beh %010llx %010llx prim %010llx %010llx\n", t,
+                                  (unsigned long long)top.p0_beh, (unsigned long long)top.p1_beh,
+                                  (unsigned long long)top.p0_prim, (unsigned long long)top.p1_prim);
+        bad++;
+      }
+      if (top.p0_beh != m0 || top.p1_beh != m1) {
+        if (bad < 10) std::printf("t=%d beh %010llx %010llx model %010llx %010llx\n", t,
+                                  (unsigned long long)top.p0_beh, (unsigned long long)top.p1_beh,
+                                  (unsigned long long)m0, (unsigned long long)m1);
+        bad++;
+      }
     }
   }
   std::printf("%ld cycles compared, %ld mismatches (behavioural vs DSP48E2 and vs the timing model)\n", checked, bad);

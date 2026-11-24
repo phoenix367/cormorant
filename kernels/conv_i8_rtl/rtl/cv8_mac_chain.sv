@@ -2,39 +2,49 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // ---------------------------------------------------------------------------
-// cv8_mac_chain — one column of the MAC grid for one output pixel: a cascade
-// of TIC DSP48E2s computing, per instant E,
+// cv8_mac_chain — one column of the MAC grid for one output pixel and two
+// output channels (2j, 2j + 1): a cascade of TIC DSP48E2s that sums the
+// packed products of an instant, then two accumulating DSP48E2s, one per
+// channel, that take its fields apart, shift them by the instant's block
+// shift and sum them over the instants of a kernel window
+// (doc/plans/INT8_PLAN.md §5.1, §5.2, §10.6):
 //
-//     P(E) = W + seed(E) + sum_l a_l(E) * b_l(E)        (48 bits, read as 40)
+//   chain:  P(E)    = sum_l (b1_l * 2^FIELD + b0_l) * a_l = S1 * 2^FIELD + S0
+//   fields: S0      = sext(P[FIELD-1:0]),  S1 = sext(P[2*FIELD-1:FIELD]) + P[FIELD-1]
+//   post k: Q_k(E)  = (wfb ? Q_k(E-1) : 0) + (crst ? 0 : c_k) + S_k(E) * sh(E)
 //
-// DSP l takes lane l's operands l cycles late (the caller skews them), adds
-// its product to the partial sum of DSP l-1 (PCIN) and passes it on (PCOUT):
-// DSP 0 adds the seed on its C port instead, DSP TIC-1 adds its own P (W =
-// P) unless `wfb` is 0 — so it accumulates over the instants of a kernel
-// window and restarts at the window's first one.
+// sh is the one-hot 2^code of the pixel's block shift (int8_spec: the block
+// sum enters the accumulator shifted left by DELTA_MAX - δ; a W8A16 sweep's
+// high bytes by 8, its low bytes by 0).  With weights in [-127, 127] and
+// patch lanes in [-128, 128] every product is within ±16 256, so the 16
+// products of a field fit FIELD = 19 bits (int8_spec.unpack): both sums are
+// exact.  The fields are taken apart by the accumulating DSPs' pre-adders —
+// the low one passes P[18:0] sign-extended, the high one adds the low
+// field's sign bit (its borrow) to P[37:19] — so the split, the shift (the
+// multiplier) and the window's sum cost no fabric logic.
 //
-// The patch lane a[l] enters the DSP's B port (BREG = 1); the weight lane
-// b[l] its A port with AREG = 2, and lanes l % 4 != 0 also through the
-// pre-adder's AD register (AMULTSEL = AD, D unused): the weight cache delays
-// its four 64-bit RAM groups by 4k cycles and these registers make up the
-// rest of a lane's skew — no shift registers (doc/plans/AREA_PLAN.md).
+// Chain DSP l: the patch lane a[l] on B (BREG = 1), b0[l] on A (AREG = 1) and
+// b1[l] * 2^FIELD on D (DREG = 1), AD = D + A (ADREG = 1); DSP l adds its
+// product to DSP l - 1's sum (PCIN).  Accumulating DSP k: its field on A / D
+// (AREG = DREG = ADREG = 1), sh on B (BREG = 2), the seed on C (CREG, its
+// synchronous reset zeroes it unless the pixel seeds now), W = P unless the
+// instant is a window's first (OPMODEREG = 1).
 //
-// Timing (every DSP: BREG = MREG = PREG = 1, AREG = 2, ADREG = (l % 4 != 0);
-// CREG = 1 on DSP 0, OPMODEREG = 1 on DSP TIC-1):
-//   a[l]         presented at E + l
-//   b[l]         presented at E + l - 1 (l % 4 == 0) or E + l - 2
-//   c            presented at E + 1
-//   wfb          presented at E + TIC (the cycle DSP TIC-1's M register loads)
-//   p            valid at E + TIC + 2 (the sum of instant E and, with wfb,
-//                of the window's earlier instants)
-// The sum wraps at 48 bits; its low 40 bits are int8_spec's accumulator
-// (wrap-around at ACC_BITS = 40), whatever the order of the terms.  The patch
-// lane is the widened 16-bit x' (B port), the weight lane int8 (A port).
+// Timing (relative to the instant E):
+//   a[l]           presented at E + l
+//   b0[l], b1[l]   presented at E + l - 1
+//   sh             presented at E + TIC + 2 (the chain's sum leaves DSP TIC-1)
+//   c0, c1, crst   presented at E + TIC + 4
+//   wfb            presented at E + TIC + 4
+//   p0, p1         valid at E + TIC + 6 (the sum of instant E and, with wfb,
+//                  of the window's earlier instants)
+// The sums wrap at 48 bits; their low 40 bits are int8_spec's accumulator
+// (wrap-around at ACC_BITS = 40), whatever the order of the terms.
 //
-// PRIM = 1 builds the DSP48E2 primitive (Vivado synthesis and xsim), PRIM = 0
+// PRIM = 1 builds the DSP48E2 primitives (Vivado synthesis and xsim), PRIM = 0
 // an equivalent behavioural model (the Verilator testbench).  The default
 // follows the tool; tb/verilator/dsp_check.cpp runs both on the same stimulus
-// against the unisim DSP48E2 model.
+// against the unisim DSP48E2 model and a scalar model of this timing.
 // ---------------------------------------------------------------------------
 `ifdef VERILATOR
  `ifndef CV_UNISIM_DSP
@@ -51,66 +61,63 @@ module cv8_mac_chain
   parameter bit PRIM = 1'b1
 `endif
 ) (
-  input  logic                 clk,
-  input  logic [TIC-1:0][15:0] a,        // patch: lane l at E + l
-  input  logic [TIC-1:0][WLW-1:0] b,     // int8 weight: lane l at E + l - 1 (l % 4 == 0), else E + l - 2
-  input  logic [ACW-1:0]       c,        // seed, at E + 1
-  input  logic                 wfb,      // accumulate (0 at a window's first instant), at E + TIC
-  output logic [ACW-1:0]       p         // at E + TIC + 2
+  input  logic                    clk,
+  input  logic [TIC-1:0][XW-1:0]  a,     // patch lanes: lane l at E + l
+  input  logic [TIC-1:0][WLW-1:0] b0,    // channel 2j's weights: lane l at E + l - 1
+  input  logic [TIC-1:0][WLW-1:0] b1,    // channel 2j + 1's weights: lane l at E + l - 1
+  input  logic [SHW-1:0]          sh,    // the block shift's 2^code, at E + TIC + 2
+  input  logic [ACW-1:0]          c0,    // seeds, at E + TIC + 4
+  input  logic [ACW-1:0]          c1,
+  input  logic                    crst,  // the seeds are zero (the pixel does not seed now)
+  input  logic                    wfb,   // accumulate (0 at a window's first instant)
+  output logic [ACW-1:0]          p0,    // at E + TIC + 6
+  output logic [ACW-1:0]          p1
 );
-  logic [47:0] pc [TIC];                 // PCOUT of each DSP
-  logic [47:0] p_last;
+  logic [47:0] pc [TIC];                 // PCOUT of each chain DSP
+  logic [47:0] pl;                       // the chain's sum: DSP TIC-1's P
 
+  // ---- the chain -------------------------------------------------------------------
   for (genvar l = 0; l < TIC; l++) begin : g_dsp
     localparam bit FIRST = (l == 0);
-    localparam bit LAST  = (l == TIC - 1);
-    localparam bit ADR   = (l % 4 != 0);   // the weight also through the AD register
     logic [47:0] pcin, pout;
     assign pcin = FIRST ? 48'd0 : pc[(l == 0) ? 0 : l - 1];
 
     if (!PRIM) begin : g_beh
-    // behavioural model: the DSP48E2 configuration below
-    logic signed [15:0] pb;
-    logic signed [WLW-1:0] wa1, wa2, wad, wm;
-    logic signed [23:0] m;
-    assign wm = ADR ? wad : wa2;           // the multiplier's A operand
-    logic        [ACW-1:0] c1;
-    logic               wfb1;
-    logic        [47:0] pr;
+    logic signed [XW-1:0]   pb;
+    logic signed [WLW-1:0]  w0, w1;
+    logic signed [26:0]     ad;
+    logic signed [35:0]     m;
+    logic        [47:0]     pr;
     always_ff @(posedge clk) begin
-      pb  <= signed'(a[l]);                // B2
-      wa1 <= signed'(b[l]);                // A1
-      wa2 <= wa1;                          // A2
-      wad <= wa2;                          // AD
-      m   <= pb * wm;
-      if (FIRST) c1   <= c;
-      if (LAST)  wfb1 <= wfb;
-      pr <= ((LAST && wfb1) ? pr : 48'd0) + 48'(m)
-          + (FIRST ? 48'(signed'(c1)) : pcin);
+      pb <= signed'(a[l]);               // B2
+      w0 <= signed'(b0[l]);              // A2
+      w1 <= signed'(b1[l]);              // D
+      ad <= (27'(w1) <<< FIELD) + 27'(w0);   // AD
+      m  <= ad * pb;                     // M
+      pr <= 48'(m) + pcin;               // P
     end
     assign pout  = pr;
     assign pc[l] = pr;
     end else begin : g_prim
 `ifndef CV_NO_PRIM
-    // OPMODE: X = Y = M; Z = C (DSP 0) or PCIN; W = P (DSP TIC-1 accumulating) or 0
-    logic [8:0] opmode;
-    assign opmode = {(LAST && wfb) ? 2'b01 : 2'b00, FIRST ? 3'b011 : 3'b001, 2'b01, 2'b01};
+    // OPMODE: X = Y = M; Z = PCIN (0 on DSP 0); W = 0.  INMODE: AD = D + A2.
     DSP48E2 #(
-      .AMULTSEL (ADR ? "AD" : "A"), .BMULTSEL ("B"), .A_INPUT ("DIRECT"), .B_INPUT ("DIRECT"),
+      .AMULTSEL ("AD"), .BMULTSEL ("B"), .A_INPUT ("DIRECT"), .B_INPUT ("DIRECT"),
       .PREADDINSEL ("A"), .USE_MULT ("MULTIPLY"), .USE_SIMD ("ONE48"),
       .USE_PATTERN_DETECT ("NO_PATDET"), .AUTORESET_PATDET ("NO_RESET"),
-      .AREG (2), .ACASCREG (2), .BREG (1), .BCASCREG (1), .ADREG (ADR ? 1 : 0), .DREG (0),
-      .MREG (1), .PREG (1), .CREG (FIRST ? 1 : 0), .OPMODEREG (1), .ALUMODEREG (1),
-      .INMODEREG (1), .CARRYINREG (1), .CARRYINSELREG (1)
+      .AREG (1), .ACASCREG (1), .BREG (1), .BCASCREG (1), .ADREG (1), .DREG (1),
+      .MREG (1), .PREG (1), .CREG (0), .OPMODEREG (0), .ALUMODEREG (0),
+      .INMODEREG (0), .CARRYINREG (0), .CARRYINSELREG (0)
     ) u_dsp (
       .CLK (clk),
-      .A ({{(30-WLW){b[l][WLW-1]}}, b[l]}), .B ({{2{a[l][15]}}, a[l]}),
-      .C (FIRST ? {{(48-ACW){c[ACW-1]}}, c} : 48'd0), .D (27'd0), .PCIN (pcin),
+      .A ({{(30-WLW){b0[l][WLW-1]}}, b0[l]}),
+      .B ({{(18-XW){a[l][XW-1]}}, a[l]}),
+      .C (48'd0), .D ({b1[l], {FIELD{1'b0}}}), .PCIN (pcin),
       .ACIN (30'd0), .BCIN (18'd0), .CARRYCASCIN (1'b0), .MULTSIGNIN (1'b0),
-      .OPMODE (opmode), .ALUMODE (4'b0000), .INMODE (5'b00000),
-      .CARRYINSEL (3'b000), .CARRYIN (1'b0),
-      .CEA1 (1'b1), .CEA2 (1'b1), .CEAD (ADR ? 1'b1 : 1'b0), .CEALUMODE (1'b1), .CEB1 (1'b0), .CEB2 (1'b1),
-      .CEC (1'b1), .CECARRYIN (1'b1), .CECTRL (1'b1), .CED (1'b0), .CEINMODE (1'b1),
+      .OPMODE ({2'b00, FIRST ? 3'b000 : 3'b001, 2'b01, 2'b01}), .ALUMODE (4'b0000),
+      .INMODE (5'b00100), .CARRYINSEL (3'b000), .CARRYIN (1'b0),
+      .CEA1 (1'b0), .CEA2 (1'b1), .CEAD (1'b1), .CEALUMODE (1'b0), .CEB1 (1'b0), .CEB2 (1'b1),
+      .CEC (1'b0), .CECARRYIN (1'b0), .CECTRL (1'b0), .CED (1'b1), .CEINMODE (1'b0),
       .CEM (1'b1), .CEP (1'b1),
       .RSTA (1'b0), .RSTALLCARRYIN (1'b0), .RSTALUMODE (1'b0), .RSTB (1'b0), .RSTC (1'b0),
       .RSTCTRL (1'b0), .RSTD (1'b0), .RSTINMODE (1'b0), .RSTM (1'b0), .RSTP (1'b0),
@@ -123,11 +130,85 @@ module cv8_mac_chain
     assign pc[l] = '0;
 `endif
     end
-    if (LAST) begin : g_out
-      assign p_last = pout;
+    if (l == TIC - 1) begin : g_out
+      assign pl = pout;
     end
   end
 
-  assign p = p_last[ACW-1:0];
+  // ---- the accumulating DSPs: field k of the chain's sum, times sh, summed ----------
+  logic [1:0][ACW-1:0] q;
+  for (genvar k = 0; k < 2; k++) begin : g_acc
+    // field 0: A = P[FIELD-1:0] sign-extended, D unused (AD = A2);
+    // field 1: A = P[FIELD-1] (the low field's borrow), D = P[2*FIELD-1:FIELD]
+    logic [29:0] fa;
+    logic [26:0] fd;
+    logic [ACW-1:0] cs;
+    if (k == 0) begin : g_lo
+      assign fa = {{(30-FIELD){pl[FIELD-1]}}, pl[FIELD-1:0]};
+      assign fd = '0;
+      assign cs = c0;
+    end else begin : g_hi
+      assign fa = {29'd0, pl[FIELD-1]};
+      assign fd = {{(27-FIELD){pl[2*FIELD-1]}}, pl[2*FIELD-1:FIELD]};
+      assign cs = c1;
+    end
+
+    if (!PRIM) begin : g_beh
+    logic signed [29:0]  a2;
+    logic signed [26:0]  d1, ad;
+    logic        [SHW-1:0] sb1, sb2;
+    logic signed [44:0]  m;
+    logic        [ACW-1:0] cr;
+    logic                wr;
+    logic        [47:0]  pr;
+    always_ff @(posedge clk) begin
+      a2  <= signed'(fa);                // A2
+      d1  <= signed'(fd);                // D
+      ad  <= d1 + 27'(a2);               // AD
+      sb1 <= sh;                         // B1
+      sb2 <= sb1;                        // B2
+      m   <= ad * $signed({1'b0, sb2});  // M
+      cr  <= crst ? '0 : cs;             // C (RSTC)
+      wr  <= wfb;                        // OPMODE
+      pr  <= (wr ? pr : 48'd0) + 48'(m) + 48'(signed'(cr));
+    end
+    assign q[k] = pr[ACW-1:0];
+    end else begin : g_prim
+`ifndef CV_NO_PRIM
+    // OPMODE: X = Y = M; Z = C; W = P (accumulating) or 0.  INMODE: AD = D + A2
+    // (field 1) or A2 (field 0).
+    logic [47:0] pout;
+    DSP48E2 #(
+      .AMULTSEL ("AD"), .BMULTSEL ("B"), .A_INPUT ("DIRECT"), .B_INPUT ("DIRECT"),
+      .PREADDINSEL ("A"), .USE_MULT ("MULTIPLY"), .USE_SIMD ("ONE48"),
+      .USE_PATTERN_DETECT ("NO_PATDET"), .AUTORESET_PATDET ("NO_RESET"),
+      .AREG (1), .ACASCREG (1), .BREG (2), .BCASCREG (2), .ADREG (1), .DREG (1),
+      .MREG (1), .PREG (1), .CREG (1), .OPMODEREG (1), .ALUMODEREG (0),
+      .INMODEREG (0), .CARRYINREG (0), .CARRYINSELREG (0)
+    ) u_dsp (
+      .CLK (clk),
+      .A (fa), .B ({{(18-SHW){1'b0}}, sh}),
+      .C ({{(48-ACW){cs[ACW-1]}}, cs}), .D (fd), .PCIN (48'd0),
+      .ACIN (30'd0), .BCIN (18'd0), .CARRYCASCIN (1'b0), .MULTSIGNIN (1'b0),
+      .OPMODE ({wfb ? 2'b01 : 2'b00, 3'b011, 2'b01, 2'b01}), .ALUMODE (4'b0000),
+      .INMODE ((k == 0) ? 5'b00000 : 5'b00100), .CARRYINSEL (3'b000), .CARRYIN (1'b0),
+      .CEA1 (1'b0), .CEA2 (1'b1), .CEAD (1'b1), .CEALUMODE (1'b0), .CEB1 (1'b1), .CEB2 (1'b1),
+      .CEC (1'b1), .CECARRYIN (1'b0), .CECTRL (1'b1), .CED (1'b1), .CEINMODE (1'b0),
+      .CEM (1'b1), .CEP (1'b1),
+      .RSTA (1'b0), .RSTALLCARRYIN (1'b0), .RSTALUMODE (1'b0), .RSTB (1'b0), .RSTC (crst),
+      .RSTCTRL (1'b0), .RSTD (1'b0), .RSTINMODE (1'b0), .RSTM (1'b0), .RSTP (1'b0),
+      .P (pout), .PCOUT (), .ACOUT (), .BCOUT (), .CARRYCASCOUT (), .CARRYOUT (),
+      .MULTSIGNOUT (), .OVERFLOW (), .PATTERNBDETECT (), .PATTERNDETECT (), .UNDERFLOW (),
+      .XOROUT ()
+    );
+    assign q[k] = pout[ACW-1:0];
+`else
+    assign q[k] = '0;
+`endif
+    end
+  end
+
+  assign p0 = q[0];
+  assign p1 = q[1];
 
 endmodule

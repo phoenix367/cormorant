@@ -3,9 +3,11 @@
 
 // ---------------------------------------------------------------------------
 // cv8_pkg — constants and types of ConvKernel8, the 8-bit ConvKernel
-// (doc/plans/INT8_PLAN.md §10.3): int8 weights, int8 (static or blocked) or
-// int16 activations widened to 16 bits as they load, 40-bit accumulators,
-// per-channel {bias, shift} records, int8 or int16 outputs.
+// (doc/plans/INT8_PLAN.md §10.3, §10.6): int8 weights, two output channels
+// per DSP48E2; int8 (static or blocked) activations, each 16-term block sum
+// shifted by its block's 7 - δ, or int16 activations as two sweeps of byte
+// halves; 40-bit accumulators, per-channel {bias, shift} records, int8 or
+// int16 outputs.
 //
 // The tile constants are the platform's kernels.conv bounds (platforms/kv260.json;
 // CMakeLists.txt checks them at configure time).  The AXI limits are the HLS
@@ -13,7 +15,7 @@
 // ---------------------------------------------------------------------------
 package cv8_pkg;
 
-  localparam int E    = 8;             // 16-bit lanes per 128-bit word (the widened x', int16 y)
+  localparam int E    = 8;             // 16-bit lanes per 128-bit word (int16 x and y)
   localparam int EW   = 16;
   localparam int BW   = E * EW;
   localparam int EB   = 16;            // bytes per 128-bit word (int8 x, weights, y)
@@ -22,7 +24,8 @@ package cv8_pkg;
   localparam int WA   = 44;            // word-address bits of the address arithmetic: byte addresses
                                       // below 2^48 (the PS ports' 40-bit physical space, SMMU IOVAs)
 
-  localparam int TM    = 16;           // tile_m: output channels per tile (grid columns)
+  localparam int TM    = 16;           // tile_m: output channels per tile
+  localparam int TMP   = TM / 2;       // grid columns: two output channels per DSP (the packed pair)
   localparam int TIC   = 16;           // tile_ic: input channels per tile (grid rows)
   localparam int MAXK  = 7;            // max_kh = max_kw
   localparam int LBR   = 16;           // max_line_buf_rows (power of two)
@@ -57,7 +60,7 @@ package cv8_pkg;
     logic        ycblk;                // y int8 in blocks of 32 channels (step 2b), its δ plane at dy_w
     logic [31:0] dy_img;               // the latter's δ bytes of one image: ceil(out_ch / 32) * out_hw
     logic [WA-1:0] dy_w;
-    logic [15:0] xpad;                 // a tap outside the input (widened domain)
+    logic [15:0] xpad;                 // a tap outside the input (as an int16 x, or an int8 x * 2^7)
     logic [31:0] d_img;                // δ-plane bytes of one image: ceil(in_ch / 32) * in_hw
     logic [31:0] batch, in_ch, in_h, in_w, out_ch, out_h, out_w;
     logic [31:0] sh, sw, dh, dw, pt, pl;
@@ -90,7 +93,8 @@ package cv8_pkg;
     logic        chunk_first;          // first sweep of (ni, chunk)
     logic        chunk_last;           // last sweep of (ni, chunk)
     logic        par;                  // accumulator buffer of the chunk
-    logic        half;                 // standard: the input tile is a half tile (8 weight lanes)
+    logic        lo;                   // int16 x: the sweep of the low bytes (its pair's first
+                                      // sweep takes the high bytes)
     logic [31:0] x_cbase;              // element offset of channel tile ct of image ni in x
     logic [31:0] d_cbase;              // byte offset of its δ block in the δ plane: (ni * nb + ct / 2) * in_hw
     logic [4:0]  ch_valid;             // channels of the tile (1..16)
@@ -119,7 +123,18 @@ package cv8_pkg;
     logic [12:0] run_len;              // pixels per channel
   } dreq_t;
 
+  // The packed pair (int8_spec.pack_pair / unpack): a DSP multiplies
+  // w1 * 2^FIELD + w0 (the weights of channels 2j + 1 and 2j) by a patch lane;
+  // the chain's 16 products per field fit FIELD bits (|w| <= 127, |x| <= 128).
+  localparam int FIELD = 19;
+  localparam int XW    = 9;            // a patch lane: an int8 x, or a byte half of an int16 x
+                                      // (the high half rounded: x[15:8] + x[7], in [-128, 128])
+  localparam int SCW   = 4;            // a pixel's shift code: its block sum enters at 2^code (0..8)
+  localparam int SHW   = 9;            // the code as a one-hot multiplier
+  localparam int COLW  = TIC * XW + 3; // an input column from the x loader: TIC lanes, its δ
+  localparam int PXW   = TIC * XW + SCW;   // a pixel's patch column: TIC lanes, its shift code
+
   localparam int PIX2 = 2;             // output pixels per grid instant (a pixel pair)
-  localparam int PATCH_W = PIX2 * TIC * EW;   // one patch beat: two pixels x TIC lanes
+  localparam int PATCH_W = PIX2 * PXW; // one patch beat: two pixels' columns
 
 endpackage

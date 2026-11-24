@@ -13,7 +13,7 @@ VLNV `xilinx.com:hls:MatmulKernel8:1.0` and driver `xmatmulkernel8`.
 
 **Status (2026-11-24):** phase 2's first kernel.  The RTL, its Verilator testbench and
 the fixtures from the specification all pass.  Out of context it closes 300 MHz (WNS
-+0.107 ns) in 20.6 k LUT, 17.9 k FF, 22 BRAM36 and 146 DSP
++0.062 ns) in 20.5 k LUT, 17.9 k FF, 22 BRAM36 and 146 DSP
 ([Resources and timing](#resources-and-timing)).  It is in no block design yet:
 the 8-bit bitstream is INT8_PLAN phase 4, and the scheduler's int8 support phase 3.
 
@@ -149,10 +149,11 @@ The int16 kernel's structure ([MATMUL_RTL_KERNEL](MATMUL_RTL_KERNEL.md)
   3. column select, four columns a request (a word of up to 16 columns is read in
      quarters; eight a request until the area pass, INT8_PLAN §10.5);
   4. + bias;
-  5. rounding bias `2^(s−1) − 1 + acc[s]`;
-  6. arithmetic shift, its low 16 bits, and `u = L(b) + s` (L(b) the leading sign bits
-     of the biased value: the shifted value fits int8 when `u ≥ 35`, int16 when `u ≥ 27`);
-  7. saturation to bytes (4 int8, or 4 int16 = 8 bytes);
+  5. the guard bit `acc[s−1]` and the sticky bit (acc's trailing zeros below s − 1);
+  6. arithmetic shift, its low 16 bits, and `u = L(acc) + s` (L the leading sign bits:
+     the floor fits int8 when `u ≥ 35`, int16 when `u ≥ 27`);
+  7. `+ r` (`guard & (sticky | floor[0])`, half to even) and saturation to bytes (4
+     int8, or 4 int16 = 8 bytes);
   8. byte packer.
 
   The column parameters live in eight lane-pair LUTRAMs of two banks × 64 words.  Column
@@ -195,21 +196,22 @@ and route at 3.333 ns, 2026-11-24):
 
 | | MatmulKernel8 | MatmulKernel (int16, AREA_PLAN §6) |
 |---|---:|---:|
-| LUT (of which LUTRAM) | 20.6 k (9.4 k) | 14.0 k (6.6 k) |
+| LUT (of which LUTRAM) | 20.5 k (9.4 k) | 14.0 k (6.6 k) |
 | FF | 17.9 k | 11.9 k |
 | BRAM36 | 22 (16 A panel, 6 FIFOs) | 38 (32 A panel, 6 FIFOs) |
 | URAM | 0 | 0 |
 | DSP48E2 | 146 (128 MACs, 16 drain lane sums, 2 run generators) | 138 |
-| WNS at 300 MHz | +0.107 ns | +0.006 ns |
+| WNS at 300 MHz | +0.062 ns | +0.006 ns |
 
 The worst path is a once-per-job one: the job registers → `cfg.p_once` (the chunk width
 from `gemv_kw`, compared with m).
 
 **Where the LUTs went:**
-- **The drain: 4.2 k (1.5 k of it LUTRAM for the column parameters), 2.3 k FF.**  It
+- **The drain: 4.1 k (1.5 k of it LUTRAM for the column parameters), 2.3 k FF.**  It
   was 6.2 k before the area pass (INT8_PLAN §10.5): the saturation's 42-bit compares
   became the leading-sign count and the shifter 16 bits (−0.6 k), then four columns a
-  request instead of eight (−1.3 k).
+  request instead of eight (−1.3 k), then the rounding a guard and a sticky bit
+  (−0.15 k).
   The 40-bit lane sums, the tap tree, the bias add and the rounding shifter of eight
   columns a cycle.
 - **The lanes:** 2 × 3.6 k, the 40-bit accumulators (2.9 k LUTRAM each, against 32 bits

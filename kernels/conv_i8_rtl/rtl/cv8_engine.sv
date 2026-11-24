@@ -6,23 +6,28 @@
 // process_conv_kernel_tile's Phases 1-2).
 //
 //   weight vectors ─► fill ─► weight cache (2 banks: slab k+1 fills while sweep k reads)
-//                                    │ one TIC-lane word per column and instant
-//   patch beats ─► issue ─► operand pipeline ─► skew ─► 2 x TM DSP chains ─► write-back
-//                    │   (replay file for m-tiles 1..G-1)        ▲ seeds        │
-//                    └► seed reads (accumulators or bias) ────────┘             ▼
+//                                    │ one TIC-lane word per channel and instant
+//   patch beats ─► issue ─► operand pipeline ─► skew ─► 2 x TMP packed chains ─► write-back
+//                    │   (replay file for m-tiles 1..G-1)   ▲ shifts, seeds     │
+//                    └► seed reads (accumulators or bias) ───┘                   ▼
 //                                   accumulator buffers (one per chunk parity) ─► drain
 //
 // A sweep walks (output row, pixel pair, m-tile g, window position) at one
 // instant per cycle, exactly the HLS flat sweep: each instant multiplies the
-// two pixels' TIC-lane patch columns against one weight word per output
-// column.  The seed of an accumulator word — the bias for the first input
-// tile, else the stored partial sum — enters pixel 0's chains at position 0
-// and pixel 1's at position 1; the window's sum leaves the chains TIC + 2
-// cycles after its last instant and is stored, pixel 0 then pixel 1.  A
-// depthwise sweep is a standard one with a single m-tile and diagonal weight
-// words (column m1 holds only lane m1).
+// two pixels' TIC-lane patch columns against the weight words of the m-tile's
+// TM channels.  A chain (cv8_mac_chain) serves one pixel and two channels:
+// its DSPs multiply packed weight pairs, two accumulating DSPs behind it take
+// the 16-term sums apart, shift them by the pixel's block shift (the patch
+// beat's code: 7 - δ for an int8 x, 8 / 0 for an int16 x's high / low bytes)
+// and sum the window (doc/plans/INT8_PLAN.md §10.6).  The seed of an
+// accumulator word — the bias for the first input tile, else the stored
+// partial sum — enters pixel 0's accumulating DSPs at position 0 and pixel
+// 1's at position 1; the window's sums leave them TIC + 6 cycles after its
+// last instant and are stored, pixel 0 then pixel 1.  A depthwise sweep is a
+// standard one with a single m-tile and diagonal weight words (channel m1
+// holds only lane m1).
 //
-// The grid's 512 DSPs and the 48 UltraRAMs fill a large part of the device,
+// The grid's DSPs and the 48 UltraRAMs fill a large part of the device,
 // so every signal that reaches all chains or all RAMs is a fan-out tree of
 // registers — one copy near the source, one per column group, one per column
 // (or chain) next to its DSPs or RAMs — and every RAM read has its output
@@ -71,27 +76,35 @@ module cv8_engine
   //   latch I+3, its output register I+4, a register I+5, lane 0's
   //   operand register next to the DSPs: E = I + D_E.
   localparam int D_E  = 6;                 // issue -> E (lane 0's operands at the DSPs)
-  localparam int LAT  = D_E + TIC + 2;     // issue -> chain output
+  localparam int LAT  = D_E + TIC + 6;     // issue -> the window's sums (cv8_mac_chain)
   localparam int WBS  = 3;                 // write-back registers: the pixel mux, a middle one, a copy per buffer
   localparam int LSTO = LAT + WBS + 1;     // issue -> the cycle of an instant's last store (pixel 1)
   localparam int NG   = 4;                 // column groups of the fan-out trees
-  localparam int GW   = TM / NG;           // columns per group
-  localparam int WW   = TIC * EW;          // one patch column (16-bit x')
+  localparam int GW   = TM / NG;           // channels per group
+  localparam int GWP  = TMP / NG;          // grid columns (channel pairs) per group
+  localparam int WW   = PXW;               // one pixel's patch column (TIC lanes, the shift code)
   localparam int WWW  = TIC * WLW;         // one weight word (int8 lanes)
+  // The block shifts reach the accumulating DSPs at E + TIC + 2 = I + SHT,
+  // the seeds and wfb at E + TIC + 4 = I + SDL.  The seed read (the
+  // accumulator word or the bias) is issued from the control delay line SRD
+  // cycles after the issue, so the word arrives at the C ports in time.
+  localparam int SHT  = D_E + TIC + 2;     // issue -> the shifts at the B ports (24)
+  localparam int SDL  = D_E + TIC + 4;     // issue -> the seeds at the C ports (26)
+  localparam int SRD  = SDL - 6;           // issue -> the seed read's address (20)
   // A sweep that reads stored partial sums may start right behind one at least
   // HAZ instants long: a word's store (issue + LAT + WBS) lands before the
-  // next sweep reads it (issue + 2), at least L - n_win + 3 cycles later (the
-  // check below still assumes issue + 1: one cycle to spare).
+  // next sweep reads it (issue + SRD + 2), at least L - n_win + 3 cycles
+  // later (the check below still assumes one cycle less: one to spare).
   localparam int HAZ  = 80;
 
   // the weight cache address {bank, tile, khi, kwi} is a bit concatenation
   if (WC_ROW != 8 || MAXK > WC_ROW || MPG != 4 || WC_WORDS != 512) begin : g_wc_check
     $error("cv8_engine: the weight cache address assumes WC_ROW = 8, MPG = 4");
   end
-  if (HAZ < LAT + WBS - 2 + MAXK * MAXK) begin : g_haz_check
+  if (HAZ < LAT + WBS - (SRD + 2) + MAXK * MAXK) begin : g_haz_check
     $error("cv8_engine: HAZ too short for the store latency");
   end
-  if (D_E != 6 || TM % NG != 0) begin : g_pipe_check
+  if (D_E != 6 || TMP % NG != 0) begin : g_pipe_check
     $error("cv8_engine: the operand pipeline assumes D_E = 6");
   end
 
@@ -285,12 +298,13 @@ module cv8_engine
   end
 
   // ===========================================================================
-  // Weight cache: TM columns of WC_WORDS words of TIC lanes; columns
-  // [0, TM/2) in block RAM, [TM/2, TM) in UltraRAM.  Address {bank, tile,
-  // khi, kwi}.  A column is WQ = 4 RAMs of 32 bits, one per group of 4 int8 lanes,
-  // and group k is read 4k cycles after group 0: that is most of the weight
-  // lanes' skew (lane l at E + l); the DSPs' A-port registers take the rest
-  // (cv8_mac_chain) — no shift registers (doc/plans/AREA_PLAN.md).  From the
+  // Weight cache: TM columns (one per channel of the m-tile) of WC_WORDS
+  // words of TIC lanes; columns [0, TM/2) in block RAM, [TM/2, TM) in
+  // UltraRAM.  Address {bank, tile, khi, kwi}.  A column is WQ = 4 RAMs of 32
+  // bits, one per group of 4 int8 lanes, and group k is read 4k cycles after
+  // group 0: that is most of the weight lanes' skew (lane l at E + l - 1);
+  // up to three registers per lane take the rest (doc/plans/AREA_PLAN.md).
+  // Columns 2j and 2j + 1 feed the packed pairs of grid column j.  From the
   // issue: the address register (one copy) at I + 1, delayed 4k for group k
   // (one copy), its copy per column and group at I + 2 + 4k (each drives one
   // RAM), the RAM latch, the RAM's output register, then one more register
@@ -388,9 +402,9 @@ module cv8_engine
     );
   end
 
-  // the bias RAM's read address (cv8_bias registers it: the word arrives at
-  // I + 1, registered at I + 2)
-  assign bias_tile = sd.mt_base + {4'b0, s_g};
+  // the bias RAM's read address: the instant's m-tile, SRD cycles after the
+  // issue (cv8_bias registers it: the word arrives a cycle later)
+  assign bias_tile = ctl_d[SRD].btile;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -491,13 +505,12 @@ module cv8_engine
     logic        sbias;                    // seeds from the bias
     logic        par;
     logic [11:0] w0, w1;
+    logic [6:0]  btile;                    // the m-tile (its bias)
     logic        cdone;                    // the last instant of a chunk
   } ctl_t;
 
   ctl_t ctl0;
   logic [PATCH_W-1:0] patch0;
-  logic [11:0]        aaddr0;
-  logic               aren0;
   always_comb begin
     ctl0.v     = adv;
     ctl0.first = s_first;
@@ -510,10 +523,9 @@ module cv8_engine
     ctl0.par   = sd.par;
     ctl0.w0    = s_word[11:0];
     ctl0.w1    = s_word[11:0] + {5'b0, jq_m_tiles};
+    ctl0.btile = sd.mt_base + {4'b0, s_g};
     ctl0.cdone = s_lastit && sd.chunk_last;
     patch0     = (s_g == 3'd0) ? pt_data : rf_rdata;   // zeroed at I + 2 (pgate)
-    aren0      = adv && !sd.seed_bias && (ctl0.sp0 || ctl0.sp1);
-    aaddr0     = (ctl0.sp1 && s_v1) ? ctl0.w1 : ctl0.w0;
   end
 
   // control delay line: ctl_d[k] is the instant issued k cycles ago
@@ -544,33 +556,39 @@ module cv8_engine
   end
 
   // patches: the root chain pd[1..D_E], zeroed at I + 2 for bubbles and
-  // positions past the window (pgate: one copy per 64 bits)
-  localparam int PGN = PATCH_W / 64;
+  // positions past the window (pgate: one copy per PGC bits)
+  localparam int PGN = 8;
+  localparam int PGC = PATCH_W / PGN;
+  if (PATCH_W % PGN != 0) begin : g_pg_check
+    $error("cv8_engine: the patch gate assumes PATCH_W %% 8 == 0");
+  end
   (* keep = "true" *) logic pgate [PGN];
   always_ff @(posedge clk) begin
     for (int k = 0; k < PGN; k++) pgate[k] <= adv && s_atpos;
     pd[1] <= patch0;
-    for (int k = 0; k < PGN; k++) pd[2][k * 64 +: 64] <= pgate[k] ? pd[1][k * 64 +: 64] : '0;
+    for (int k = 0; k < PGN; k++) pd[2][k * PGC +: PGC] <= pgate[k] ? pd[1][k * PGC +: PGC] : '0;
     for (int k = 3; k <= D_E; k++) pd[k] <= pd[k - 1];
   end
 
   // ===========================================================================
   // Accumulator buffers: AWORDS words of TM x ACW bits per chunk parity.  Port
-  // A reads (the issue's seeds, or the drain when it owns the buffer), port B
-  // writes (the write-back).  Read latency 3: address register, the RAM latch
-  // and its output register.  The issue's address is registered once more
-  // first (aaddr1), so its word arrives at I + 4, where the seed register
-  // selects the buffer, bias or partial sum in one step.
+  // A reads (the seeds, or the drain when it owns the buffer), port B writes
+  // (the write-back).  Read latency 3: address register, the RAM latch and
+  // its output register.  The seed's address is taken from the control delay
+  // line at I + SRD and registered once more (aaddr1), so its word arrives at
+  // I + SRD + 4, where the seed register selects the buffer, bias or partial
+  // sum in one step.  (The drain takes a buffer only after the chunk's last
+  // store, so every seed read of the chunk is done by then.)
   // ===========================================================================
   logic [TM*ACW-1:0] acc_rd [2];
   logic [11:0]      a_ra [2];
-  logic [11:0]      aaddr1;                        // I + 1
+  logic [11:0]      aaddr1;                        // I + SRD + 1
   (* keep = "true" *) logic             wq2_we   [2];  // the stores: a copy per buffer
   (* keep = "true" *) logic [11:0]      wq2_addr [2];
   (* keep = "true" *) logic [TM*ACW-1:0] wq2_data [2];
 
   always_ff @(posedge clk) begin
-    aaddr1 <= aaddr0;
+    aaddr1 <= (ctl_d[SRD].sp1 && ctl_d[SRD].v1) ? ctl_d[SRD].w1 : ctl_d[SRD].w0;
     for (int b = 0; b < 2; b++)
       a_ra[b] <= (own[b] == B_DRAIN) ? d_addr : aaddr1;
   end
@@ -592,120 +610,137 @@ module cv8_engine
   assign d_rdata = acc_rd[dpar_d[2]];
 
   logic unused_ren;
-  assign unused_ren = aren0 ^ d_ren;
+  assign unused_ren = d_ren;
 
   // ===========================================================================
-  // Seeds.  I + 4: the accumulator word (both buffers); I + 5: the chunk's
+  // Seeds.  I + SRD + 4: the accumulator word (both buffers); + 5: the chunk's
   // buffer's word or the bias (one copy, one LUT per bit; the lanes of
-  // channels >= out_ch are not masked: never emitted); I + 6: again, near
-  // the columns; E + 1 = I + 7: per chain, zero unless the pixel seeds now
-  // (pixel 0 at its position 0, pixel 1 at its position 1).
+  // channels >= out_ch are not masked: never emitted); + 6 = I + SDL: again,
+  // near the columns, on the accumulating DSPs' C ports, whose register's
+  // reset zeroes it unless the pixel seeds now (pixel 0 at its position 0,
+  // pixel 1 at its position 1).
   // ===========================================================================
-  logic [TM*32-1:0] bias_d2, bias_d3, bias_d4;   // I + 2 .. I + 4
-  (* keep = "true" *) logic par4 [NG];            // ctl_d[4].par, I + 4
-  (* keep = "true" *) logic sb4  [NG];            // ctl_d[4].sbias, I + 4
-  logic [ACW-1:0]   sw5 [TM];                     // I + 5
-  logic [ACW-1:0]   sw6 [TM];                     // I + 6
-  (* keep = "true" *) logic sp5 [PIX2][NG];       // pixel x seeds now: per group, I + 5
-  (* keep = "true" *) logic sp6 [PIX2][TM];       // per chain, I + 6
-  logic [ACW-1:0]   seed [PIX2][TM];              // E + 1
+  logic [TM*32-1:0] bias_d2, bias_d3, bias_d4;   // I + SRD + 2 .. + 4
+  (* keep = "true" *) logic par4 [NG];            // ctl.par, I + SRD + 4
+  (* keep = "true" *) logic sb4  [NG];            // ctl.sbias, I + SRD + 4
+  logic [ACW-1:0]   sw5 [TM];                     // I + SRD + 5
+  logic [ACW-1:0]   sw6 [TM];                     // I + SDL
+  (* keep = "true" *) logic sp5 [PIX2][NG];       // pixel x seeds now: per group, I + SDL - 1
+  (* keep = "true" *) logic sp6 [PIX2][TMP];      // per chain, I + SDL
 
   always_ff @(posedge clk) begin
     bias_d2 <= bias_vec;
     bias_d3 <= bias_d2;
     bias_d4 <= bias_d3;
     for (int g = 0; g < NG; g++) begin
-      par4[g]   <= ctl_d[3].par;
-      sb4[g]    <= ctl_d[3].sbias;
-      sp5[0][g] <= ctl_d[4].v && ctl_d[4].sp0;
-      sp5[1][g] <= ctl_d[4].v && ctl_d[4].sp1;
+      par4[g]   <= ctl_d[SRD + 3].par;
+      sb4[g]    <= ctl_d[SRD + 3].sbias;
+      sp5[0][g] <= ctl_d[SRD + 4].v && ctl_d[SRD + 4].sp0;
+      sp5[1][g] <= ctl_d[SRD + 4].v && ctl_d[SRD + 4].sp1;
     end
     for (int m = 0; m < TM; m++) begin
       if (sb4[m / GW])       sw5[m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
       else if (par4[m / GW]) sw5[m] <= acc_rd[1][m * ACW +: ACW];
       else                   sw5[m] <= acc_rd[0][m * ACW +: ACW];
       sw6[m] <= sw5[m];
-      sp6[0][m] <= sp5[0][m / GW];
-      sp6[1][m] <= sp5[1][m / GW];
-      seed[0][m] <= sp6[0][m] ? sw6[m] : '0;
-      seed[1][m] <= sp6[1][m] ? sw6[m] : '0;
+    end
+    for (int c = 0; c < TMP; c++) begin
+      sp6[0][c] <= sp5[0][c / GWP];
+      sp6[1][c] <= sp5[1][c / GWP];
     end
   end
 
   // ===========================================================================
   // Skew and the grid.  Lane l of every operand is delayed l cycles past E.
   // ===========================================================================
-  logic [TIC-1:0][15:0] a_sk [PIX2][TM];   // patch lanes, per chain
-  logic [TIC-1:0][WLW-1:0] b_sk [TM];     // weight lanes, per column
+  logic [TIC-1:0][XW-1:0]  a_sk [PIX2][TMP];   // patch lanes, per chain
+  logic [TIC-1:0][WLW-1:0] b_sk [TM];          // weight lanes, per channel
 
-  // Lane l of a pixel's patch reaches the DSPs of all TM columns at E + l
+  // Lane l of a pixel's patch reaches the DSPs of all TMP columns at E + l
   // through a tree: one register at E + l - 2 (lanes 0..2: the root chain;
   // lanes 3..: a shift register from pd[D_E] — a register in front of the
   // SRL and one after it), NG copies at E + l - 1, one per column at E + l.
   for (genvar x = 0; x < PIX2; x++) begin : g_ask
     for (genvar l = 0; l < TIC; l++) begin : g_l
-      logic [15:0] lv0;
-      (* keep = "true" *) logic [15:0] lv1 [NG];
-      (* keep = "true" *) logic [15:0] lv2 [TM];
+      logic [XW-1:0] lv0;
+      (* keep = "true" *) logic [XW-1:0] lv1 [NG];
+      (* keep = "true" *) logic [XW-1:0] lv2 [TMP];
       if (l < 3) begin : g_root
-        assign lv0 = pd[D_E - 2 + l][(x * TIC + l) * EW +: EW];
+        assign lv0 = pd[D_E - 2 + l][x * WW + l * XW +: XW];
       end else begin : g_sr
-        (* srl_style = "srl_reg" *) logic [15:0] sr [l - 2];
+        (* srl_style = "srl_reg" *) logic [XW-1:0] sr [l - 2];
         always_ff @(posedge clk) begin
-          sr[0] <= pd[D_E][(x * TIC + l) * EW +: EW];
+          sr[0] <= pd[D_E][x * WW + l * XW +: XW];
           for (int k = 1; k < l - 2; k++) sr[k] <= sr[k - 1];
         end
         assign lv0 = sr[l - 3];
       end
       always_ff @(posedge clk) begin
         for (int c = 0; c < NG; c++) lv1[c] <= lv0;
-        for (int m = 0; m < TM; m++) lv2[m] <= lv1[m / GW];
+        for (int c = 0; c < TMP; c++) lv2[c] <= lv1[c / GWP];
       end
-      for (genvar m = 0; m < TM; m++) begin : g_m
-        assign a_sk[x][m][l] = lv2[m];
+      for (genvar c = 0; c < TMP; c++) begin : g_c
+        assign a_sk[x][c][l] = lv2[c];
       end
     end
   end
 
-  // A weight lane drives only the two pixels' DSPs of its column.  Lane
-  // l = 4k + r of group k's word (at E - 1 + 4k): lanes r = 0, 1 go to
-  // the DSPs' A ports as they are (AREG 2, and the AD register for r = 1),
-  // r = 2, 3 through r - 1 registers first (cv8_mac_chain's lane timing:
-  // E + l - 1 for r = 0, E + l - 2 otherwise).
+  // A weight lane drives the two pixels' chains of its channel pair: every
+  // lane at E + l - 1 (cv8_mac_chain: A2 and D, then AD).  Lane
+  // l = 4k + r of group k's word (at E - 1 + 4k) through r registers.
   for (genvar m = 0; m < TM; m++) begin : g_bsk
     for (genvar l = 0; l < TIC; l++) begin : g_l
       localparam int K  = l / WQL;
       localparam int RR = l % WQL;
-      if (RR < 2) begin : g_dir
-        assign b_sk[m][l] = wr_q[m][K][RR * WLW +: WLW];
+      if (RR == 0) begin : g_dir
+        assign b_sk[m][l] = wr_q[m][K][0 +: WLW];
       end else begin : g_reg
-        logic [WLW-1:0] wd [RR - 1];
+        logic [WLW-1:0] wd [RR];
         always_ff @(posedge clk) begin
           wd[0] <= wr_q[m][K][RR * WLW +: WLW];
-          for (int d = 1; d < RR - 1; d++) wd[d] <= wd[d - 1];
+          for (int d = 1; d < RR; d++) wd[d] <= wd[d - 1];
         end
-        assign b_sk[m][l] = wd[RR - 2];
+        assign b_sk[m][l] = wd[RR - 1];
       end
     end
   end
 
-  // wfb: accumulate unless the instant is a window's first (at E + TIC): one
-  // register at E + TIC - 2, NG copies at E + TIC - 1, one per chain at E + TIC
+  // The block shifts: each pixel's code rides in its patch column; from the
+  // gated root (pd[2], I + 2) a delay line to I + SHT - 3, the one-hot 2^code
+  // at I + SHT - 2, NG copies at I + SHT - 1, one per chain at I + SHT.
+  logic [SCW-1:0] cdl [PIX2][SHT - 5];            // cdl[x][k] at I + 3 + k
+  logic [SHW-1:0] sh0 [PIX2];
+  (* keep = "true" *) logic [SHW-1:0] sh1 [PIX2][NG];
+  (* keep = "true" *) logic [SHW-1:0] sh2 [PIX2][TMP];
+  always_ff @(posedge clk) begin
+    for (int x = 0; x < PIX2; x++) begin
+      cdl[x][0] <= pd[2][x * WW + TIC * XW +: SCW];
+      for (int k = 1; k < SHT - 5; k++) cdl[x][k] <= cdl[x][k - 1];
+      sh0[x] <= SHW'(1) << cdl[x][SHT - 6];
+      for (int g = 0; g < NG; g++) sh1[x][g] <= sh0[x];
+      for (int c = 0; c < TMP; c++) sh2[x][c] <= sh1[x][c / GWP];
+    end
+  end
+
+  // wfb: accumulate unless the instant is a window's first (at I + SDL): one
+  // register at I + SDL - 2, NG copies at I + SDL - 1, one per chain at I + SDL
   logic wfb0;
   (* keep = "true" *) logic wfb1 [NG];
-  (* keep = "true" *) logic wfb2 [PIX2][TM];
+  (* keep = "true" *) logic wfb2 [PIX2][TMP];
   always_ff @(posedge clk) begin
-    wfb0 <= !(ctl_d[D_E + TIC - 3].v && ctl_d[D_E + TIC - 3].first);
+    wfb0 <= !(ctl_d[SDL - 3].v && ctl_d[SDL - 3].first);
     for (int g = 0; g < NG; g++) wfb1[g] <= wfb0;
     for (int x = 0; x < PIX2; x++)
-      for (int m = 0; m < TM; m++) wfb2[x][m] <= wfb1[m / GW];
+      for (int c = 0; c < TMP; c++) wfb2[x][c] <= wfb1[c / GWP];
   end
 
   logic [ACW-1:0] psum [PIX2][TM];
   for (genvar x = 0; x < PIX2; x++) begin : g_px
-    for (genvar m = 0; m < TM; m++) begin : g_col
+    for (genvar c = 0; c < TMP; c++) begin : g_col
       cv8_mac_chain u_chain (
-        .clk, .a (a_sk[x][m]), .b (b_sk[m]), .c (seed[x][m]), .wfb (wfb2[x][m]), .p (psum[x][m])
+        .clk, .a (a_sk[x][c]), .b0 (b_sk[2 * c]), .b1 (b_sk[2 * c + 1]), .sh (sh2[x][c]),
+        .c0 (sw6[2 * c]), .c1 (sw6[2 * c + 1]), .crst (!sp6[x][c]), .wfb (wfb2[x][c]),
+        .p0 (psum[x][2 * c]), .p1 (psum[x][2 * c + 1])
       );
     end
   end

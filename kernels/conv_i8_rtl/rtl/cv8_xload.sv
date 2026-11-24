@@ -10,9 +10,11 @@
 // is read as one run per channel (the whole words covering the tile's input
 // columns: int8 or int16 elements) into one half of a ping-pong row buffer —
 // and, for a blocked x, one run of the row's δ bytes (the tile's 32-channel
-// block) into a 17th buffer — then emitted as one column of TIC channels per
-// cycle, widened to 16 bits: x · 2^(7 - δ) (int8; δ = 0 for a static x), or
-// the int16 x unchanged (doc/plans/INT8_PLAN.md §10.3).  The next row's runs are requested as
+// block) into a 17th buffer — then emitted as one column of TIC 9-bit lanes
+// and the column's δ per cycle: an int8 x as it is (δ = 0 for a static x), an
+// int16 x as the sweep's byte half, x = 256 * hi + lo with lo = sext(x[7:0])
+// and hi = x[15:8] + x[7] in [-128, 128] (the engine shifts each pixel's block
+// sum: doc/plans/INT8_PLAN.md §10.6).  The next row's runs are requested as
 // soon as its half has been emitted, so the reads of row r + 1 overlap the
 // emission of row r.
 // ---------------------------------------------------------------------------
@@ -38,7 +40,7 @@ module cv8_xload
 
   output logic          col_valid,         // one input column: channel c in lane c
   input  logic          col_ready,
-  output logic [TIC*EW-1:0] col_data,
+  output logic [COLW-1:0] col_data,         // lanes, then the column's δ
 
   output logic          idle
 );
@@ -60,6 +62,7 @@ module cv8_xload
     logic [31:0] iw_lo;
     logic [6:0]  iw_cnt;
     logic [4:0]  ch_valid;
+    logic        lo;                       // an int16 x's low bytes
   } row_t;
 
   logic        g_act;
@@ -89,7 +92,7 @@ module cv8_xload
   end
 
   assign rq_in = '{ih: g_ih, x_cbase: gd.x_cbase, d_cbase: gd.d_cbase, iw_lo: gd.iw_lo,
-                   iw_cnt: gd.iw_cnt, ch_valid: gd.ch_valid};
+                   iw_cnt: gd.iw_cnt, ch_valid: gd.ch_valid, lo: gd.lo};
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -164,6 +167,7 @@ module cv8_xload
   // first word (channels, then the δ run)
   logic [TIC:0][3:0] h_shift [2];
   logic [4:0]  h_chv [2];
+  logic        h_lo [2];
   logic [6:0]  h_cnt [2];
   logic [7:0]  h_words [2];                // words of the row
   logic [7:0]  h_got [2];                  // words received
@@ -225,6 +229,7 @@ module cv8_xload
         i_mul   <= 3'd5;
         i_c     <= '0;
         h_chv[i_half]   <= rq.ch_valid;
+        h_lo[i_half]    <= rq.lo;
         h_cnt[i_half]   <= rq.iw_cnt;
         h_words[i_half] <= '0;
       end
@@ -317,7 +322,7 @@ module cv8_xload
   // ---- emitter: one column of all channels per cycle ------------------------------
   // Two registered stages, which stall together: A takes the column's raw
   // values (16 int16 lanes, or 16 bytes and the column's δ), B (the output
-  // register) the widened column.
+  // register) the 9-bit lanes.
   logic        e_half, e_done;
   logic [6:0]  e_i;
   logic [BW-1:0] rb_rd [TIC + 1];
@@ -353,10 +358,10 @@ module cv8_xload
   end
 
   // a half is ready to emit once all its words are in
-  logic h_full, a_v, o_v, adv;
+  logic h_full, a_v, o_v, adv, a_lo;
   logic [TIC-1:0][15:0] a_raw;
   logic [2:0]  a_dl;
-  logic [TIC*EW-1:0] o_d;
+  logic [COLW-1:0] o_d;
   assign h_full = h_busy[e_half] && !(i_act && i_half == e_half) &&
                   (h_got[e_half] == h_words[e_half]);
   assign adv       = !o_v || col_ready;
@@ -376,11 +381,12 @@ module cv8_xload
     if (adv) begin
       a_raw <= e_raw;
       a_dl  <= e_dl;
+      a_lo  <= h_lo[e_half];
       for (int c = 0; c < TIC; c++) begin
-        logic signed [15:0] x;
-        x = 16'(signed'(a_raw[c][7:0]));
-        o_d[c * EW +: EW] <= jx16 ? a_raw[c] : 16'(x <<< (3'd7 - a_dl));
+        if (!jx16 || a_lo) o_d[c * XW +: XW] <= {a_raw[c][7], a_raw[c][7:0]};
+        else               o_d[c * XW +: XW] <= {a_raw[c][15], a_raw[c][15:8]} + XW'(a_raw[c][7]);
       end
+      o_d[TIC * XW +: 3] <= a_dl;
     end
   end
 

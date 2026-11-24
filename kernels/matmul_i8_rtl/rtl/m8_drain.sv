@@ -289,13 +289,23 @@ module m8_drain
     end
 
   // stages 10-12: rne(acc / 2^s), saturated (int8_spec.rne_shr, requant), as
-  //   q = (acc + 2^(s-1) - 1 + acc[s]) >>> s      (s >= 1; q = acc for s = 0)
-  // — the rounding bias that makes floor() round half to even.  Stage 11
-  // keeps q's low 16 bits and u = L(b) + s, L(b) the leading sign bits of b
-  // (1 .. QW): q's bits QW-1 .. j are all equal iff u >= QW - j, so q fits
-  // int16 when u >= QW - 15 and int8 when u >= QW - 7.
+  //   q = (acc >>> s) + r,  r = acc[s-1] & (acc[s-2:0] != 0 | q[0])
+  // (s >= 1; q = acc for s = 0): the floor plus the round bit, half to even.
+  // Stage 10 takes the guard bit acc[s-1] and the sticky bit (acc's trailing
+  // zeros below s - 1); stage 11 keeps the floor's low 16 bits and u = L(acc)
+  // + s, L the leading sign bits (1 .. QW): the floor's bits QW-1 .. j are all
+  // equal iff u >= QW - j, so it fits int16 when u >= QW - 15 and int8 when
+  // u >= QW - 7; stage 12 adds r (the top + 1 saturates to the top).
   localparam int QW = ACCW + 2;
   logic [3:0][QW-1:0] b10;
+  logic [3:0]         gd10, st10, gd11, st11;
+
+  function automatic logic [6:0] tz_count(input logic [QW-1:0] b);
+    logic [6:0] n;
+    n = 7'(QW);
+    for (int i = QW - 1; i >= 0; i--) if (b[i]) n = 7'(i);
+    return n;
+  endfunction
   logic [3:0][15:0]   q11;
   logic [3:0][6:0]    u11;
   logic [3:0]         sg11;
@@ -312,10 +322,10 @@ module m8_drain
   always_ff @(posedge clk)
     for (int g = 0; g < 4; g++) begin
       logic signed [QW-1:0] a;
-      logic [QW-1:0]        hm1;
       a   = QW'(signed'(acc9[g]));
-      hm1 = (sh9[g] == 6'd0) ? '0 : (QW'(1) << (sh9[g] - 6'd1)) - QW'(1);
-      b10[g]  <= QW'(a + signed'(hm1) + QW'(a[sh9[g]] && sh9[g] != 6'd0));
+      b10[g]  <= a;
+      gd10[g] <= (sh9[g] != 6'd0) && a[sh9[g] - 6'd1];
+      st10[g] <= (sh9[g] > 6'd1) && (tz_count(a) < 7'(sh9[g] - 6'd1));
       sh10[g] <= sh9[g];
     end
   always_ff @(posedge clk)
@@ -323,6 +333,8 @@ module m8_drain
       q11[g]  <= 16'(signed'(b10[g]) >>> sh10[g]);
       u11[g]  <= lsb_count(b10[g]) + {1'b0, sh10[g]};
       sg11[g] <= b10[g][QW-1];
+      gd11[g] <= gd10[g];
+      st11[g] <= st10[g];
     end
 
   localparam int OW = 64;      // a request's bytes: 4 int8 or 4 int16
@@ -331,8 +343,12 @@ module m8_drain
     for (int g = 0; g < 4; g++) begin
       logic signed [15:0]   q16;
       logic signed [7:0]    q8;
-      q16 = (u11[g] >= 7'(QW - 15)) ? q11[g] : sg11[g] ? 16'sh8000 : 16'sh7FFF;
-      q8  = (u11[g] >= 7'(QW - 7))  ? q11[g][7:0] : sg11[g] ? 8'sh80 : 8'sh7F;
+      logic                 rb;
+      rb  = gd11[g] && (st11[g] || q11[g][0]);
+      q16 = (u11[g] < 7'(QW - 15)) ? (sg11[g] ? 16'sh8000 : 16'sh7FFF)
+          : (q11[g] == 16'h7FFF) ? 16'sh7FFF : q11[g] + 16'(rb);
+      q8  = (u11[g] < 7'(QW - 7))  ? (sg11[g] ? 8'sh80 : 8'sh7F)
+          : (q11[g][7:0] == 8'h7F) ? 8'sh7F : q11[g][7:0] + 8'(rb);
       if (cfg.c16) out12[16*g +: 16] <= q16;
       else begin
         out12[8*g +: 8]      <= q8;

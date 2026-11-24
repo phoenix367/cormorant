@@ -254,7 +254,7 @@ struct Tb {
         for (uint32_t khi = 0; khi < t.kh; khi++)
           for (uint32_t kwi = 0; kwi < t.kw; kwi++)
             mem.wr8(t.wt + cv8_w_index(t, m, c, khi, kwi),
-                    (uint8_t)(int8_t)(t.data_mode == 1 ? U(-128, 127) : U(-127, 127)));
+                    (uint8_t)(int8_t)U(-127, 127));     // symmetric: the packed pair
     const double xmag = xf == 2 ? (t.data_mode ? 18000.0 : 300.0)
                                 : (t.data_mode ? 70.0 : 14.0) * (xf == 1 ? 16.0 : 128.0);
     const double taps = (double)(t.dwm ? 1 : t.ic) * t.kh * t.kw;
@@ -555,7 +555,8 @@ static Case random_case(std::mt19937& rng) {
   }
   t.data_mode = (int)U(0, 2);
   // the formats: x int8 static / blocked / int16, y int8 / int16; the padding
-  // value: 0, the offset tensors' -128 * 2^7, or any 16-bit value
+  // value: 0, the offset tensors' -128 * 2^7, or any value the format holds
+  // (an int8 x's byte * 2^7, any 16-bit value for an int16 x)
   t.fmt = U(0, 2) | (U(0, 1) << 2);
   // a blocked y (blocks of 32 pixels): y int8, every plane's start and every
   // chunk's first pixel on a block — out_w a multiple of 32, the y pattern's
@@ -569,7 +570,7 @@ static Case random_case(std::mt19937& rng) {
     t.fmt = t.fmt | 16;                                // with b2 (y int16): an int16 y, unblocked
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
-    case 1:  t.xpad = (int16_t)U(0, 65535); break;
+    case 1:  t.xpad = (t.fmt & 3) == 2 ? (int16_t)U(0, 65535) : (int16_t)(U(-128, 127) * 128); break;
     default: t.xpad = 0;
   }
   char buf[128];

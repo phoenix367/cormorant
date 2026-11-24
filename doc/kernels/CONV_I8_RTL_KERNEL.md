@@ -5,24 +5,30 @@ The ConvKernel of the 8-bit configuration ([INT8_PLAN](../plans/INT8_PLAN.md) §
 ([CONV_RTL_KERNEL](CONV_RTL_KERNEL.md)) with modules `cv8_*`, top `ConvKernel8`, VLNV
 `xilinx.com:hls:ConvKernel8:1.0` and driver `xconvkernel8`.
 
-The grid is the maintainer's 512 MAC/cycle (INT8_PLAN §8 decision 2): today's 2 pixels ×
-16 output × 16 input channels, 32 chains of 16 DSP48E2.
-- **Weights:** int8, on each DSP's A port.
-- **Activations:** int8 (static, or in blocks of 32 channels with a δ plane) or int16
-  (W8A16).  They are widened as they load to `x · 2^(7 − δ)` (or the int16 x), the
-  16-bit patch lanes on the B port.
+The grid is the maintainer's 512 MAC/cycle (INT8_PLAN §8 decision 2): 2 pixels × 16
+output × 16 input channels.  Since INT8_PLAN §10.6 it takes two MACs per DSP48E2: 16
+chains of 16 DSPs, each for a pixel and a pair of output channels, and two accumulating
+DSPs behind each chain (288 DSPs where the unpacked grid took 512).
+- **Weights:** int8 in [−127, 127], two channels' weights per DSP: `w1 · 2^19 + w0`
+  from the pre-adder (`int8_spec.pack_pair`).
+- **Activations:** int8 (static, or in blocks of 32 channels with a δ plane) as they
+  are, the 9-bit patch lanes on the B port.  Each pixel's 16-term sums are shifted by
+  its block's `7 − δ` in the accumulating DSPs (`int8_spec`: the block sum enters the
+  accumulator shifted).  An int16 x (W8A16) runs as two sweeps per channel tile, its
+  high bytes (shift 8) and its low bytes (shift 0), at half the MAC rate.
 - **Accumulation:** 40-bit, from a per-channel int32 bias seed; the output is rounded
   half to even by a per-channel shift and saturated to int8 or int16.
 - **Reference:** bit-exact with `inference-scheduler/src/int8_spec.py`.
 
-**Status (2026-11-24):** steps 1, 2a and 2b of §10.3.
+**Status (2026-11-24):** steps 1, 2a and 2b of §10.3, the area pass of §10.5 and the
+packed datapath of §10.6.
 - **Supported:** inputs int8 (static or blocked) and int16; int8 weights; the
   per-channel records; static int8 / int16 outputs with the y channel pattern; the
   padding value; int8 outputs blocked along pixels (the attention's P·V, so the o_proj
   input is blocked) and along channels (a CNN conv that only convs read).
 - **Verified:** the testbench, the fixtures of the specification, the DSP48E2 check and
-  the random gate pass.  Out of context it closes 300 MHz (WNS +0.028 ns) in 20.6 k
-  LUT, 38.3 k FF, 46 BRAM tiles, 50 URAM and 518 DSP
+  the random gate pass.  Out of context it closes 300 MHz (WNS +0.020 ns) in 19.5 k
+  LUT, 29.8 k FF, 44.5 BRAM tiles, 50 URAM and 294 DSP
   ([Resources and timing](#resources-and-timing)).  Step 1 alone took 18.8 k LUT.
 - **Not yet:** a block design.
 
@@ -60,7 +66,7 @@ pattern, the geometry contract, the sweep order and the m_axi bus parameters.
 | offset | register |
 |---|---|
 | 0xE0 | fmt: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16, b3 / b4 y int8 blocked along pixels / channels (b2 over b3 over b4) |
-| 0xE8 | xpad: a tap outside the input, in the widened domain.  0, or −128 · 2^7 = −16384 for an offset (unsigned, `u − 128`) static x |
+| 0xE8 | xpad: a tap outside the input, as the accumulator sees it.  An int8 x: its byte · 2^7, 0 or −128 · 2^7 = −16384 for an offset (unsigned, `u − 128`) static x (the low 7 bits are ignored); an int16 x: any value |
 | 0xF0 / 0xF4 | d: the δ plane of a blocked x |
 | 0xF8 / 0xFC | dy: the δ plane of a blocked y |
 
@@ -97,6 +103,8 @@ pattern, the geometry contract, the sweep order and the m_axi bus parameters.
     x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16)
           xpad for a tap outside the input
     acc = bias + Σ_taps x' · w             (40 bits, wrapping)
+          computed as Σ_instants 2^code · Σ_16 lanes x · w: code = 7 − δ (int8), or
+          8 and 0 for an int16 x's bytes hi = x[15:8] + x[7], lo = sext(x[7:0])
     y   = sat(rne(acc / 2^s))              (per output channel; s ≤ 39, a larger one acts as 40)
     blocked y: per block (32 pixels of a channel, or 32 channels of a pixel, each
                at its own s), d = the largest d in [0, 7] at which every
@@ -113,18 +121,22 @@ differences:
 - **Sequencer (`cv8_core`).**  A sweep also carries `d_cbase = (ni · ceil(in_ch/32) +
   ct/2) · in_hw`, the δ block of its channel tile.  The weight words per output channel
   are `n_pos · ic_tiles` (one beat a position, no half tiles); depthwise packs 16
-  positions to a beat.
+  positions to a beat.  An int16 x takes two sweeps per channel tile, the second (`lo`)
+  seeded from the first's sums and reading the same rows and weights again.
 - **x loader (`cv8_xload`).**
   - Runs count bytes.
   - A blocked x's row adds one run of in_w δ bytes, the tile's block, into a 17th row
     buffer.
   - The emitter takes each column's raw values (16 int16 lanes, or 16 bytes and the
-    column's δ) into a register, then widens them into the output register.  The two
-    stages stall together.
-- **Patch producer (`cv8_patch`).**  The line buffer and window reads are unchanged
-  (16-bit `x'`).  A tap outside the input takes `xpad`, applied by a mux after the RAMs'
-  output registers.  Its flag travels one stage behind the zero mask, so both meet the
-  word.
+    column's δ) into a register, then 9-bit lanes and the δ into the output register:
+    an int8 x as it is, an int16 x as the sweep's byte half (`lo = sext(x[7:0])`,
+    `hi = x[15:8] + x[7]` in [−128, 128]).  The two stages stall together.
+- **Patch producer (`cv8_patch`).**  The line buffer holds the 9-bit lanes, bank 0 also
+  the column's δ.  A beat carries per pixel its 16 lanes and a 4-bit shift code: `7 − δ`,
+  or 8 / 0 for an int16 x's sweeps.  A tap outside the input takes `xpad` (an int8 x's
+  byte, or the int16 xpad's half of the sweep), applied by a mux after the RAMs' output
+  registers, with code 7; its flag travels one stage behind the zero mask, so both meet
+  the word.
 - **Weight loader (`cv8_wload`):** every beat is one 16-lane entry of the vector FIFO.
 - **Parameters (`cv8_bias`).**  The records are read in bursts of at most 256 beats that
   never cross 4 KiB, at most 2 in flight.  Two RAMs of one word per m-tile, each eight
@@ -132,23 +144,38 @@ differences:
   - the 32-bit biases (the engine's seeds);
   - the 6-bit shifts (the drain's).
 - **Engine (`cv8_engine`).**
-  - Weight-cache lanes are 8 bits: four 32-bit RAMs per column, the same skew.
-  - Seeds are the sign-extended bias.
-  - The accumulator buffers are 640 bits (16 × 40) a word.
-- **MAC chain (`cv8_mac_chain`).**  The int8 weight on the A port, the patch on B, the
-  40-bit seed on C; the sum is the low 40 bits of P.  `ConvI8RtlDsp` checks the DSP48E2
-  primitive against the behavioural model every cycle.
+  - Weight-cache lanes are 8 bits: four 32-bit RAMs per channel; channels 2j and 2j + 1
+    feed grid column j.  Group k of a channel is read 4k cycles late and lane 4k + r
+    passes r registers (every weight lane at E + l − 1).
+  - The patch lanes (9 bits) reach the 8 grid columns through the int16 kernel's trees.
+  - Each pixel's shift code rides the patch beat to a delay line, becomes the one-hot
+    `2^code` and reaches the chains' accumulating DSPs at E + 18.
+  - Seeds are the sign-extended bias or the stored sums, read 20 cycles after the issue
+    from the control delay line so that they reach the accumulating DSPs' C ports at
+    E + 20.  The accumulator buffers are 640 bits (16 × 40) a word.
+- **MAC chain (`cv8_mac_chain`): the packed pair.**
+  - 16 DSPs: the patch lane on B, `w0` on A and `w1 · 2^19` on D, the pre-adder's
+    sum times the lane, summed down the cascade: `P = S1 · 2^19 + S0`.  With weights in
+    [−127, 127] and lanes in [−128, 128] both 16-term sums fit 19 bits.
+  - Two accumulating DSPs take the fields apart in their pre-adders (`S0 =
+    sext(P[18:0])`; `S1 = P[37:19] + P[18]`, the low field's borrow), multiply by the
+    one-hot `2^code` on B, add the seed on C (its register's reset zeroes it unless the
+    pixel seeds now) and sum a window's instants (W = P).
+  - Splitting, shifting and accumulating cost no fabric logic.  `ConvI8RtlDsp` checks the
+    DSP48E2 primitives against the behavioural model and a scalar model every cycle.
 - **Drain (`cv8_drain`).**
   - The fill reads a pixel's 16 channels and hands the requantizer eight at a time (the
     second half from a held word).  A tile with more than 8 valid channels still takes
     two cycles a pixel.
   - The shifts travel with the request.
-  - The requantizer has three stages:
-    1. `+ 2^(s−1) − 1 + acc[s]`;
-    2. the arithmetic shift, its low 16 bits only, and `u = L(b) + s`, L(b) the leading
-       sign bits of the biased value b: the shifted value's bits from j up are all equal
-       iff `u ≥ 42 − j`;
-    3. saturation: int8 when `u ≥ 35`, int16 when `u ≥ 27` (no wide compares).
+  - The requantizer rounds the floor:
+    1. the guard bit `acc[s−1]` and acc's trailing zeros;
+    2. the sticky bit (`acc[s−2:0] ≠ 0`: the trailing zeros below s − 1);
+    3. the arithmetic shift, its low 16 bits only, and `u = L(acc) + s`, L the leading
+       sign bits: the floor's bits from j up are all equal iff `u ≥ 42 − j`;
+    4. `+ r`, `r = guard & (sticky | floor[0])` (half to even), and saturation: int8
+       when `u ≥ 35`, int16 when `u ≥ 27`, the top plus one saturating to the top (no
+       wide compares, no rounding mask).
   - The scan's fit at d, `t >>> (7 − d) ∈ [−257, 254]`, is `u ≥ 26 + d` and a 10-bit
     window of the shifted value in range.
   - A byte transposer of 16 banks at `{buffer, channel, word}`.  Byte b of channel
@@ -213,6 +240,21 @@ output pass, so it adds up to a second drain (same jobs, `--timing fast`, x bloc
 The drain-bound jobs pay most.  A scan of 16 channels a cycle (it needs no rounding,
 only a floor shift and the comparisons) would halve it for the two-cycle pixels.
 
+**An int16 x (W8A16)** takes two sweeps per channel tile on the packed grid (same jobs,
+`--timing fast`, against the unpacked kernel before §10.6, which ran it at the int8
+rate):
+
+| job | int8 x (blocked) | int16 x, unpacked | int16 x, packed |
+|---|---:|---:|---:|
+| 3×3 s2 stem, 3 → 32 ch, 112² | | 33 490 | 61 813 (1.85×) |
+| 3×3, 64 → 64 ch, 28² | 64 423 | 64 419 | 120 876 (1.88×) |
+| 1 × 7 (Piper-like), 64 → 64 ch, 512 | 33 674 | 33 669 | 62 379 (1.85×) |
+| 1×1, 128 → 128 ch, 14² | | 16 260 | 28 823 (1.77×) |
+| depthwise 3×3, 64 ch, 28² | | 21 964 | 36 432 (1.66×) |
+
+The int8 jobs take the cycles of the unpacked kernel plus the four cycles of the
+accumulating DSPs.
+
 At the same grid the MAC-bound jobs are as fast as before.  The weight-load-bound
 (depthwise, small m) jobs gain from one beat per position.  On the board the halved x
 and weight bytes matter more: ConvKernel's x path is what the CCI throttles
@@ -223,14 +265,19 @@ and weight bytes matter more: ConvKernel's x path is what the CCI throttles
 xck26-sfvc784-2LV-c, out of context (`make synth_conv_i8_rtl`; Vivado 2025.2, place and
 route at 3.333 ns, 2026-11-24):
 
-| | ConvKernel8 (after the area pass) | steps 1 + 2 | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
-|---|---:|---:|---:|---:|---:|
-| LUT (of which LUTRAM) | 20.6 k | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
-| FF | 38.3 k | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
-| BRAM tiles | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 46 | 60 |
-| URAM | 50 | 50 | 50 | 50 | 48 |
-| DSP48E2 | 518 | 518 | 518 | 518 | 518 |
-| WNS at 300 MHz | +0.028 ns | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
+| | ConvKernel8 (packed, §10.6) | after the area pass | steps 1 + 2 | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
+|---|---:|---:|---:|---:|---:|---:|
+| LUT (of which LUTRAM) | 19.5 k (5.8 k) | 20.0 k | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
+| FF | 29.8 k | 38.0 k | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
+| BRAM tiles | 44.5 (4 RAMB36 + 81 RAMB18) | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 46 | 60 |
+| URAM | 50 | 50 | 50 | 50 | 50 | 48 |
+| DSP48E2 | 294 | 518 | 518 | 518 | 518 | 518 |
+| WNS at 300 MHz | +0.020 ns | +0.018 ns | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
+
+**The packed datapath (§10.6)** met 300 MHz on its first run.  It saves 224 DSPs (256
+chain DSPs and 32 accumulating ones where the unpacked grid took 512), 8.2 k FF (the
+patch trees carry 9-bit lanes to 8 grid columns instead of 16-bit ones to 16) and 0.5 k
+LUT (the patch FIFO and replay file at 296 bits a beat instead of 512, no widening).
 
 **The first run missed by −0.204 ns.**  Three paths were too long:
 - the x loader's column select, from the column counter through an adder into the row
@@ -265,18 +312,21 @@ The fixes:
 That left −0.056 ns on the job FSM's ow-tile width (a 32-bit add and two compares);
 its operands are now registered a stage early.
 
-**The area pass (INT8_PLAN §10.5)** took the drain from 9.1 k to 5.9 k LUT.  Before it,
+**The area pass (INT8_PLAN §10.5)** took the drain from 9.1 k to 5.3 k LUT.  Before it,
 a synthesis listing gave the scan's fit comparisons 3.4 k: sixteen 42-bit compares a
 lane, for the codes of the blocks along pixels and the masks along channels.  The
 saturation's 42-bit compares took 1.1 k, the 42-bit shifter 1.1 k.  Now the leading
 sign bits of the biased value plus the shift give every "fits in n bits" test as a
 7-bit compare.  The shifter keeps 16 bits, and both blocked modes AND the same masks.
+Step 3 rounds the floor with a guard and a sticky bit instead of a 42-bit rounding mask
+and three-input add, and takes the pixel masks' top bit before the δ word's rotation
+(−0.6 k).
 
 **Where the extra LUTs are:**
 - the drain: the requantizer (eight lanes), the transposer and emitter, the block
-  shifts and the pixel masks (5.9 k against the int16 drain's 1.6 k);
-- the 17 row buffers and the widening;
-- the `xpad` mux (512 bits);
+  shifts and the pixel masks (5.3 k against the int16 drain's 1.6 k);
+- the 17 row buffers;
+- the `xpad` mux (288 bits);
 - the per-channel parameters (32-bit biases and the shifts, twice the int16 bias RAM).
 
 The int8 weight cache leaves 32 RAMB18 where the int16 one took 32 RAMB36; the 40-bit
@@ -311,8 +361,14 @@ accumulators take 2 more URAM.
     step 2b: seeds 101, 111, 121, 131 and 141 with random timing (111 and 131 with
     random reset state), 112 and 132 slow, 113 and 133 fast.
   - After the area pass's requantizer, 2 600 more: seeds 151 and 161 with random timing
-    (161 with random reset state), 162 slow, 163 fast.
-- **`ConvI8RtlDsp`:** 199 899 cycles, 0 mismatches.
+    (161 with random reset state), 162 slow, 163 fast; after its rounding, 2 000 more
+    (seeds 171, 181 with random reset state, 182 fast).
+  - With the packed datapath (§10.6), 2 800 more: seed 101 with random timing, 102
+    slow, 103 fast, 191 with random timing and random reset state; the int8 `xpad` is
+    now drawn as a byte · 2^7, the weights in [−127, 127].
+- **`ConvI8RtlDsp`:** the packed chain and its accumulating DSPs, behavioural against
+  the DSP48E2 primitives and a scalar model: 199 899 cycles, 0 mismatches (lanes in
+  [−128, 128], weights in [−127, 127], a quarter of the instants at the extremes).
 - **Found on the way:**
   - the `xpad` flag a cycle early: the last pair's pixel 0 took the next beat's flag;
   - `ceil(n_pos / 16)` overflowing 6 bits at n_pos = 49, which made a 256-beat weight
