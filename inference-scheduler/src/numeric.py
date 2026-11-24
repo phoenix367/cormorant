@@ -209,8 +209,11 @@ _ENCODE_BLOCK = 1 << 20          # weight elements per block of encode_matmul_we
 
 def encode_matmul_weights(nodes, dtype) -> Dict[str, int]:
     """Encode the constant B of every MatMul whose A or C has an exponent at
-    the rank-1 weight exponent.  Returns {weight name: saturated count}."""
+    the rank-1 weight exponent.  Returns {weight name: saturated count}.
+    Not on the 8-bit platform: src/matmul8.py encodes its int8 weights."""
     from .nodes import MatmulNode
+    if platform_config.is_i8():
+        return {}
     F = dtype.frac_bits
     lo, hi = dtype.raw_range
     done: Dict[str, np.ndarray] = {}

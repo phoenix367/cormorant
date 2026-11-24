@@ -57,6 +57,7 @@ from . import vectorop_act
 from . import rowops_nodes
 from . import smx_nodes
 from .matmul_gemv import choose_gemv
+from . import matmul8
 from . import fc_conv as fc_conv_mod
 
 _ALL_SUPPORTED_OP_TYPES: frozenset = (
@@ -876,8 +877,9 @@ class OnnxGraph:
             # the RTL kernel reads a pinned weight in its pinned layout too
             # (an image width, or 0: the tiled path's), whatever n is
             matmul_gemv_kw = matmul_conv_kw
+        # the 8-bit platform runs every MatMul on MatmulKernel8 (INT8_PLAN §10.9, P1)
         self._nodes, self.matmul_conv_stats = matmul_lowering.lower_matmuls(
-            self._nodes, mode=matmul_on_conv,
+            self._nodes, mode="off" if matmul8.enabled() else matmul_on_conv,
             is_ap_fixed_16_8=(_dtype.name == AP_FIXED_16_8.name),
             graph_io=self._input_names + self._output_names,
             kw_override=matmul_conv_kw, kw_choices=matmul_conv_kws,
@@ -891,6 +893,9 @@ class OnnxGraph:
             kw_hint=matmul_gemv_kw, perf_model=perf_model, plan_log=self.plan_log)
         self.dw_slice_stats = self._choose_dw_slices(dw_slice)
         self._pack_matmul_weights()
+        if matmul8.enabled():
+            # MatmulKernel8: int8 weights in the chosen layouts, the column records
+            self.weights_saturated.update(matmul8.finalize(self._nodes, self._tensors))
         self._choose_slice_views()
         self.order_log = None
         if self.plan.enabled:

@@ -46,6 +46,68 @@ static void _state_scatter(int16_t *dst, const int16_t *init, unsigned rows,
 """
 
 
+
+def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
+    """run_matmul8() / run_matmul8_at(): MatmulKernel8 (the 8-bit platform,
+    src/matmul8.py, doc/kernels/MATMUL_I8_RTL_KERNEL.md).  B is int8 (its strides
+    in bytes), A / C int16 (their strides in elements), P the column records
+    {int32 bias, u8 shift} broadcast across the batch, no δ plane."""
+    def body(a: str, b: str, c: str) -> str:
+        return (f"    XMatmulkernel8_Set_a(&{mm_var}, {a});\n"
+                f"    XMatmulkernel8_Set_b(&{mm_var}, {b});\n"
+                f"    XMatmulkernel8_Set_c(&{mm_var}, {c});\n"
+                f"    XMatmulkernel8_Set_n(&{mm_var}, n);\n"
+                f"    XMatmulkernel8_Set_k(&{mm_var}, k);\n"
+                f"    XMatmulkernel8_Set_m(&{mm_var}, m);\n"
+                f"    XMatmulkernel8_Set_batch(&{mm_var}, batch);\n"
+                f"    XMatmulkernel8_Set_a_batch_stride(&{mm_var}, a_stride);\n"
+                f"    XMatmulkernel8_Set_b_batch_stride(&{mm_var}, b_stride);\n"
+                f"    XMatmulkernel8_Set_c_batch_stride(&{mm_var}, c_stride);\n"
+                f"    XMatmulkernel8_Set_b_packed(&{mm_var}, b_packed);\n"
+                f"    XMatmulkernel8_Set_gemv_kw(&{mm_var}, gemv_kw);\n"
+                f"    XMatmulkernel8_Set_d(&{mm_var}, (uint64_t)0);\n"
+                f"    XMatmulkernel8_Set_d_batch_stride(&{mm_var}, 0u);\n"
+                f"    XMatmulkernel8_Set_p(&{mm_var}, inference_buf_phys(p));\n"
+                f"    XMatmulkernel8_Set_p_batch_stride(&{mm_var}, 0u);\n"
+                f"    XMatmulkernel8_Set_fmt(&{mm_var}, fmt);\n"
+                f"    XMatmulkernel8_Start(&{mm_var});\n")
+    out = []
+    if plain:
+        out.append(
+            "/*\n"
+            " * run_matmul8() — program XMatmulkernel8 (MatmulKernel8, W8A16) and start.\n"
+            " * NON-BLOCKING, as run_matmul().  b: the int8 weights (strides in bytes);\n"
+            " * p: the column records {int32 bias, u8 shift}; fmt: the kernel's fmt\n"
+            " * register (b1:0 A: 2 int16; b2 C int16).\n"
+            " */\n"
+            "static void run_matmul8(\n"
+            "    inference_buf_t *a, inference_buf_t *b, inference_buf_t *c, inference_buf_t *p,\n"
+            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
+            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
+            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
+            "{\n"
+            + body("inference_buf_phys(a)", "inference_buf_phys(b)", "inference_buf_phys(c)")
+            + "}\n")
+    if at:
+        out.append(
+            "/*\n"
+            " * run_matmul8_at() — run_matmul8() at element offsets (A / C) and a byte\n"
+            " * offset (B) for outer-loop broadcasting; BLOCKING as run_matmul_at().\n"
+            " */\n"
+            "static void run_matmul8_at(\n"
+            "    inference_buf_t *a, unsigned a_off, inference_buf_t *b, unsigned b_off,\n"
+            "    inference_buf_t *c, unsigned c_off, inference_buf_t *p,\n"
+            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
+            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
+            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
+            "{\n"
+            + body("inference_buf_phys(a) + (uint64_t)a_off * INFERENCE_BYTES_PER_ELEM",
+                   "inference_buf_phys(b) + (uint64_t)b_off",
+                   "inference_buf_phys(c) + (uint64_t)c_off * INFERENCE_BYTES_PER_ELEM")
+            + "    kernel_wait(KERNEL_MATMUL);\n"
+            + "}\n")
+    return "".join(out)
+
 class _SourceMixin:
     """Generates src/inference.c."""
 
@@ -991,9 +1053,14 @@ class _SourceMixin:
             or (isinstance(sn, LlmKernelNode) and sn.uses_activation_unit) for sn in nodes
         )
         need_act_unit = self._uses_activation_unit
-        need_run_matmul = self._has_matmul_nodes
+        # MatmulKernel8 (the 8-bit platform, src/matmul8.py): run_matmul8 / run_matmul8_at
+        need_run_matmul8 = any(isinstance(sn, MatmulNode) and sn.fmt8 and sn.outer_count == 1
+                               for sn in nodes)
+        need_run_matmul8_at = any(isinstance(sn, MatmulNode) and sn.fmt8 and sn.outer_count > 1
+                                  for sn in nodes)
+        need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.fmt8 for sn in nodes)
         need_run_matmul_at = any(
-            isinstance(sn, MatmulNode) and sn.outer_count > 1
+            isinstance(sn, MatmulNode) and not sn.fmt8 and sn.outer_count > 1
             for sn in nodes
         )
         # run_conv: ConvNodes and single-call MatMuls on ConvKernel;
@@ -1028,6 +1095,11 @@ class _SourceMixin:
             titles.append("run_matmul_at() — MatmulKernel dispatch helper")
         elif need_run_matmul:
             titles.append("run_matmul() — MatmulKernel dispatch helper")
+        mm8_helpers = [n for n, need in (("run_matmul8()", need_run_matmul8),
+                                         ("run_matmul8_at()", need_run_matmul8_at)) if need]
+        if mm8_helpers:
+            titles.append(" / ".join(mm8_helpers) + " — MatmulKernel8 dispatch helper"
+                          + ("s" if len(mm8_helpers) > 1 else ""))
         conv_helpers = [n for n, need in (("run_conv()", need_run_conv), ("run_conv_at()", need_run_conv_at),
                                           ("run_conv_at_y()", need_run_conv_at_y),
                                           ("run_conv_dw_at()", need_run_conv_dw)) if need]
@@ -1338,6 +1410,9 @@ class _SourceMixin:
                 + f"    XMatmulkernel_Start(&{mm_var});\n"
                 "}\n"
             )
+
+        if need_run_matmul8 or need_run_matmul8_at:
+            parts.append(_run_matmul8_helpers(mm_var, need_run_matmul8, need_run_matmul8_at))
 
         if need_run_matmul_at:
             parts.append(

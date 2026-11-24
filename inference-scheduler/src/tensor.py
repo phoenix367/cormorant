@@ -112,6 +112,9 @@ class TensorInfo:
     #      ((r / 16K) * 16 + r % 16) * D*K + d*K + (r / 16) % K within the
     #      group (the V cache P.V reads with kw = K: 4x fewer weight requests).
     group_kw: int = 1
+    # wexp8: the 8-bit platform's int8 weight exponent per output column
+    #      (src/matmul8.py: data = wq * 2^-wexp8, the image the int8 bytes)
+    wexp8: Optional[np.ndarray] = field(default=None, repr=False)
 
     # ------------------------------------------------------------------ #
     # Derived properties                                                   #

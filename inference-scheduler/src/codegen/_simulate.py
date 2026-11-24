@@ -624,6 +624,15 @@ class _SimulateMixin:
                 # both engines (test_matmul_on_conv.py checks the conv view).
                 a = arrays[sn.inputs[0].onnx_name]
                 b = arrays[sn.inputs[1].onnx_name]
+                if getattr(sn, "fmt8", 0):
+                    # MatmulKernel8 (the 8-bit platform): int8_spec's W8A16 arithmetic
+                    from ..matmul8 import simulate as _mm8
+                    q = _mm8(sn, a)
+                    arrays[sn.output.onnx_name] = q.reshape(sn.output.shape)
+                    if errors_out is not None:
+                        errors_out[sn.output.onnx_name] = _residual_stats(
+                            np.matmul(a, b).reshape(q.shape), q)
+                    continue
                 if any(t.exp is not None or t.wexp is not None
                        for t in (sn.inputs[0], sn.inputs[1], sn.output)):
                     self._matmul_exp(sn, a, b, arrays, errors_out)

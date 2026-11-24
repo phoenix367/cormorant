@@ -1866,6 +1866,30 @@ then SmolLM2-135M.
 - **The perf-model, host-model and bitstream-config defaults follow the platform.**
 - **Tests:** `test_platform_i8.py`; the scheduler suite 1 997 passed.
 
+**Step 2.1, MatmulKernel8: W8A16 (2026-11-25).**  `src/matmul8.py`, what P1 needs for the
+LLMs:
+- **The arithmetic:** an int16 A at one exponent, int8 weights at a per-column
+  exponent (`int8_spec.encode_weights`), int16 C at its per-column exponents.  The
+  column records hold shift `e + f_w − f_out` (0–39) and no bias.
+- **On the 8-bit platform every MatMul with a constant B runs there.**  The lowering
+  onto ConvKernel is off.
+- **The B layouts:**
+  - the GEMV's (row-major or the image of kw 2 / 4 / 8);
+  - MatmulKernel8's tiles of 64 columns;
+  - written as int8 bytes through the int16 weight-image path (`bytes_as_data`).
+- **The GEMV is chosen for up to 4 rows** (measured 31 against 16 MAC/cycle for one row,
+  118 against 63 for four) until step 6's cost model.
+- **The generated C:** `run_matmul8` / `run_matmul8_at` on the `xmatmulkernel8` driver.
+- **The simulator** calls `int8_spec` (`matmul8.simulate`).
+- **`host_emu`** has a MatmulKernel8 model ported from the testbench oracle `m8_ref.h`.
+- **Tests:** `test_matmul8.py` (run under `AXI_PLATFORM=kv260_i8` in a subprocess):
+  - the simulation equals `int8_spec` computed from the float weights;
+  - the generated C on `host_emu` equals the simulation over 7 shapes and layouts
+    (GEMV row-major and images, tiles, batches, ragged rows);
+  - the records and the error cases.
+- **Not yet:** int8 A (static, blocked with its δ plane) and int8 C, the CNN path's
+  (step 4); constant Bs with batch dimensions; a bias.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·
