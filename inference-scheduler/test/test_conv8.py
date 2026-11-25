@@ -35,7 +35,8 @@ ON_I8 = platform_config.is_i8()
 _REPO = os.path.join(os.path.dirname(__file__), "..", "..")
 
 
-def _model(n, c, h, w, m, k, s=1, p=0, d=1, group=1, bias=True, e_x=10, seed=0, x_chexp=None):
+def _model(n, c, h, w, m, k, s=1, p=0, d=1, group=1, bias=True, e_x=10, seed=0, x_chexp=None, dma=None,
+           f_y=None):
     rng = np.random.default_rng(seed)
     cw = 1 if group > 1 else c
     W = rng.normal(0, 1 / np.sqrt(cw * k * k), (m, cw, k, k)).astype(np.float32)
@@ -51,8 +52,10 @@ def _model(n, c, h, w, m, k, s=1, p=0, d=1, group=1, bias=True, e_x=10, seed=0, 
                       [oh.make_tensor_value_info("Y", TP.FLOAT, [n, m, oh_, ow_])], initializer=inits)
     mo = oh.make_model(g, opset_imports=[oh.make_opsetid("", 17)])
     mo.ir_version = 8
-    fo = [int(v) for v in rng.integers(7, 10, m)]
+    fo = [int(v) for v in rng.integers(7, 10, m)] if f_y is None else [f_y] * m
     meta = {"exp": {} if x_chexp else {"X": e_x}, "chexp": {"Y": fo}}
+    if dma:
+        meta["dma"] = dma
     if x_chexp:
         meta["chexp"]["X"] = x_chexp
     pr = mo.metadata_props.add()
@@ -113,6 +116,23 @@ class TestConv8(unittest.TestCase):
                 want = s8.requant(acc, gg[None, :, None, None], fo[None, :, None, None], -32768, 32767)
                 np.testing.assert_array_equal(got, want / 2.0 ** fo[None, :, None, None])
 
+    def test_int8_simulation_is_the_spec(self):
+        """int8 x (static: x 2^7) into int8 y ([-128, 127])."""
+        from src.codegen import CodeGenerator
+        g, sn, W, B, fo = self._graph(n=1, c=16, h=6, w=6, m=16, k=3, p=1, e_x=4, f_y=3,
+                                      dma={"X": "i8", "Y": "i8"})
+        self.assertEqual(sn.fmt8, 0)
+        xq = np.random.default_rng(3).integers(-128, 128, (1, 16, 6, 6))
+        got = np.asarray(CodeGenerator(g, model_path="t.onnx").simulate({"X": xq / 2.0 ** 4})["Y"])
+        wq, fw = s8.encode_weights(W.astype(np.float64), axis=0)
+        wq, fw = np.asarray(wq), np.asarray(fw)
+        gg = 4 + 7 + fw
+        cols = _im2col(xq, 3, 3, 1, 1, 1, 1, 1, 1, 6, 6).reshape(-1, 9 * 16)
+        acc, _ = s8.matmul(cols, 4, 0, wq.transpose(2, 3, 1, 0).reshape(9 * 16, 16), fw,
+                           bias_acc=s8.bias_raw(B.astype(np.float64), gg))
+        want = s8.requant(acc.reshape(1, 6, 6, 16).transpose(0, 3, 1, 2), gg[None, :, None, None], 3)
+        np.testing.assert_array_equal(got, want / 8.0)
+
     def test_weight_image_is_the_fixtures(self):
         spec = importlib.util.spec_from_file_location(
             "cv8_gen", os.path.join(_REPO, "kernels", "conv_i8_rtl", "scripts", "gen_fixtures.py"))
@@ -134,6 +154,37 @@ class TestConv8(unittest.TestCase):
                                       s8.bias_raw(B.astype(np.float64), 10 + np.asarray(fw)))
         self.assertEqual([t.onnx_name for t in sn.inputs], ["X", "W", "Y__cv8_p"])
 
+    @unittest.skipUnless(shutil.which("cc"), "needs cc")
+    def test_int8_intermediate(self):
+        """int16 x -> Conv -> int8 y1 -> Conv -> int16 y: an int8 tensor between kernels."""
+        import host_emu
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        rng = np.random.default_rng(4)
+        W1, W2 = (rng.normal(0, 1 / 12, (16, 16, 3, 3)).astype(np.float32) for _ in range(2))
+        B = rng.normal(0, 0.3, 16).astype(np.float32)
+
+        def conv(x, y, w):
+            return oh.make_node("Conv", [x, w, "B"], [y], kernel_shape=[3, 3], pads=[1, 1, 1, 1])
+        T = oh.make_tensor
+        gr = oh.make_graph([conv("X", "Y1", "W1"), conv("Y1", "Y", "W2")], "t",
+                           [oh.make_tensor_value_info("X", TP.FLOAT, [1, 16, 6, 6])],
+                           [oh.make_tensor_value_info("Y", TP.FLOAT, [1, 16, 6, 6])],
+                           initializer=[T("W1", TP.FLOAT, W1.shape, W1.flatten()),
+                                        T("W2", TP.FLOAT, W2.shape, W2.flatten()),
+                                        T("B", TP.FLOAT, B.shape, B.flatten())])
+        mo = oh.make_model(gr, opset_imports=[oh.make_opsetid("", 17)])
+        mo.ir_version = 8
+        pr = mo.metadata_props.add()
+        pr.key = numeric.METADATA_KEY
+        pr.value = json.dumps({"exp": {"X": 10, "Y1": 4, "Y": 8}, "dma": {"Y1": "i8"}})
+        g = OnnxGraph(mo)
+        self.assertEqual([s.fmt8 for s in g.nodes], [2, 4])     # x16 -> y8; x8 -> y16
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = host_emu.build_and_run(CodeGenerator(g, model_path="chain.onnx"), td)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("test_inference PASSED", out)
+
     def test_errors(self):
         from src.nodes import SchedulerError
         with self.assertRaisesRegex(SchedulerError, "one exponent"):
@@ -143,8 +194,10 @@ class TestConv8(unittest.TestCase):
     def test_host_emulation(self):
         import host_emu
         from src.codegen import CodeGenerator
-        for i, cs in enumerate(self.CASES):
-            with self.subTest(**cs):
+        cases = self.CASES + [dict(n=1, c=16, h=6, w=6, m=16, k=3, p=1, e_x=4, f_y=3,
+                                   dma={"X": "i8", "Y": "i8"})]
+        for i, cs in enumerate(cases):
+            with self.subTest(**{k: str(v) for k, v in cs.items()}):
                 g, *_ = self._graph(seed=i, **cs)
                 cg = CodeGenerator(g, model_path=f"cv8_{i}.onnx")
                 src = cg.generate_source()
@@ -170,7 +223,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("5 passed", r.stdout)
+        self.assertIn("7 passed", r.stdout)
 
 
 if __name__ == "__main__":

@@ -5,13 +5,16 @@
 (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §10.1, §10.9 P1, §11.3 step 2.1;
 the contract doc/kernels/MATMUL_I8_RTL_KERNEL.md).
 
-Every MatMul with a constant B runs W8A16 there (the 8-bit LLM dataflow, §10.9):
+Every MatMul with a constant B runs there:
 
-    A   int16 at ONE exponent e (the producer's int16 as it is)
+    A   int16 at ONE exponent e (W8A16: the producer's int16 as it is, the 8-bit
+        LLM dataflow, §10.9), or int8 static at e (``dma: "i8"``: x' = x 2^7)
     B   int8 in [-127, 127] at a power-of-two exponent per output column
         (int8_spec.encode_weights: the least squared error of three candidates)
-    acc = sum_k A[k] B[k][j]             exact, wrapping at 40 bits
-    C   = sat16(rne(acc / 2^s_j))        s_j = e + f_w[j] - f_out[j], 0 <= s_j <= 39
+    acc = sum_k A'[k] B[k][j]            exact, wrapping at 40 bits; the grid
+                                         g_j = e + f_w[j] (+ 7 for an int8 A)
+    C   = sat(rne(acc / 2^s_j))          s_j = g_j - f_out[j], 0 <= s_j <= 39; int16,
+                                         or int8 in [-128, 127] (``dma: "i8"``)
 
 The kernel reads its column parameters as 8-byte records {int32 bias, u8 shift}
 (the bias is 0: ONNX MatMul has none).  The constant B is written as int8 bytes
@@ -22,8 +25,7 @@ words carried in float32 values whose Q8.8 encoding is those words
 int16 ones.  The logical ``data`` becomes the exact weights wq * 2^-f_w, which
 the simulator reads.
 
-Not yet: int8 A (static or blocked, with its δ plane) and int8 C — the CNN
-path's (§11.3 step 4) — and constant Bs with batch dimensions.
+Not yet: a blocked int8 A (its δ plane), constant Bs with batch dimensions, a bias.
 """
 
 from __future__ import annotations
@@ -38,8 +40,9 @@ from .nodes import SchedulerError
 from .tensor import TensorInfo
 
 TILE = 64                       # MatmulKernel8's packed tiles (columns)
+FMT_A8 = 0                      # fmt b1:0: A int8 static
 FMT_A16 = 2                     # fmt b1:0: A int16
-FMT_C16 = 4                     # fmt b2:   C int16
+FMT_C16 = 4                     # fmt b2:   C int16 (else int8)
 SHIFT_MAX = 39                  # a larger shift rounds every 40-bit value to 0
 REC_BYTES = 8                   # {int32 bias, u8 shift, 0, 0, 0}
 
@@ -98,11 +101,11 @@ def _a_exp(sn) -> int:
     a = sn.inputs[0]
     e = a.exp_channels(8)
     if a.exp is None or (e != e[0]).any():
-        raise Matmul8Error(f"MatMul '{sn.onnx_node.name}': W8A16 needs A '{a.onnx_name}' at one "
+        raise Matmul8Error(f"MatMul '{sn.onnx_node.name}': A '{a.onnx_name}' needs one "
                            f"exponent (axi.numeric exp), got {None if a.exp is None else sorted(set(e.tolist()))}")
-    if a.dma is not None or a.is_host:
-        raise Matmul8Error(f"MatMul '{sn.onnx_node.name}': A '{a.onnx_name}' must be an int16 DMA tensor "
-                           f"(int8 A is not supported yet)")
+    if a.dma not in (None, "i8") or a.is_host:
+        raise Matmul8Error(f"MatMul '{sn.onnx_node.name}': A '{a.onnx_name}' must be an int16 or int8 "
+                           f"DMA tensor")
     return int(e[0])
 
 
@@ -125,9 +128,8 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
         if b.data.size != sn.k * sn.m:
             raise Matmul8Error(f"MatMul '{name}': a constant B with batch dimensions "
                                f"{list(b.shape)} is not supported yet")
-        if c.dma is not None or c.is_host:
-            raise Matmul8Error(f"MatMul '{name}': C '{c.onnx_name}' must be an int16 DMA tensor "
-                               f"(int8 C is not supported yet)")
+        if c.dma not in (None, "i8") or c.is_host:
+            raise Matmul8Error(f"MatMul '{name}': C '{c.onnx_name}' must be an int16 or int8 DMA tensor")
         layout = (bool(sn.b_packed), int(sn.gemv_kw))
         if b.onnx_name in done:
             wq, fw, lay = done[b.onnx_name]
@@ -148,7 +150,8 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
         fo = c.exp_channels(8).astype(np.int64)
         if fo.size != sn.m:
             raise Matmul8Error(f"MatMul '{name}': C exponents {fo.size} for {sn.m} columns")
-        sh = e + fw - fo
+        a8 = a.dma == "i8"
+        sh = e + (7 if a8 else 0) + fw - fo
         if sh.min() < 0 or sh.max() > SHIFT_MAX:
             raise Matmul8Error(f"MatMul '{name}': the output shift e + f_w - f_out spans "
                                f"[{int(sh.min())}, {int(sh.max())}], outside [0, {SHIFT_MAX}]")
@@ -156,7 +159,9 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
                        data=bytes_as_data(records(np.zeros(sn.m, np.int64), sh)))
         tensors[p.onnx_name] = p
         sn.inputs = [a, b, p]
-        sn.fmt8 = FMT_A16 | FMT_C16
+        sn.k8 = True
+        sn.fmt8 = (FMT_A8 if a8 else FMT_A16) | (0 if c.dma == "i8" else FMT_C16)
+        sn.mm8_a8 = a8
         sn.mm8_shift = sh
         sn.mm8_aexp = e
     return {k: 0 for k in done}
@@ -164,8 +169,9 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
 
 def simulate(sn, a: np.ndarray) -> np.ndarray:
     """The kernel's C values for A values ``a`` (float64, on A's exponent grid):
-    x = A * 2^e exactly, acc = x @ wq wrapped at 40 bits, C = sat16(rne(acc / 2^s))
-    * 2^-f_out (int8_spec.matmul_w8a16 / requant)."""
+    x = A * 2^e exactly, acc = x' @ wq wrapped at 40 bits (int8_spec.matmul_w8a16,
+    or int8_spec.matmul for an int8 A), C = sat(rne(acc / 2^s)) * 2^-f_out
+    (int8_spec.requant: int16, or int8 in [-128, 127])."""
     s8 = _s8
     b = sn.inputs[1]
     fw = np.asarray(b.wexp8, np.int64)
@@ -174,12 +180,15 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     x = np.asarray(a, np.float64) * 2.0 ** e
     if not np.array_equal(x, np.rint(x)):
         raise ValueError(f"MatMul '{sn.onnx_node.name}': A is not on its 2^-{e} grid")
-    x16 = np.clip(x, -32768, 32767).astype(np.int64)
-    acc, g = s8.matmul_w8a16(x16.reshape(-1, sn.k), e, wq.astype(np.int64), fw)
+    if getattr(sn, "mm8_a8", False):
+        acc, g = s8.matmul(x.astype(np.int64).reshape(-1, sn.k), e, 0, wq.astype(np.int64), fw)
+    else:
+        acc, g = s8.matmul_w8a16(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw)
     fo = sn.output.exp_channels(8).astype(np.int64)
-    r = s8.requant(acc, g[None, :] if np.ndim(g) else g, fo[None, :], -32768, 32767)
+    lo, hi = (-128, 127) if sn.output.dma == "i8" else (-32768, 32767)
+    r = s8.requant(acc, g[None, :], fo[None, :], lo, hi)
     return (r / np.power(2.0, fo)[None, :]).reshape(x.shape[:-1] + (sn.m,))
 
 
 __all__ = ("enabled", "finalize", "simulate", "b_image", "b_index", "records", "bytes_as_data",
-           "Matmul8Error", "TILE", "FMT_A16", "FMT_C16")
+           "Matmul8Error", "TILE", "FMT_A8", "FMT_A16", "FMT_C16")

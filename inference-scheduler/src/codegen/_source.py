@@ -91,8 +91,8 @@ def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
     if at:
         out.append(
             "/*\n"
-            " * run_matmul8_at() — run_matmul8() at element offsets (A / C) and a byte\n"
-            " * offset (B) for outer-loop broadcasting; BLOCKING as run_matmul_at().\n"
+            " * run_matmul8_at() — run_matmul8() at byte offsets into a / b / c for\n"
+            " * outer-loop broadcasting; BLOCKING as run_matmul_at().\n"
             " */\n"
             "static void run_matmul8_at(\n"
             "    inference_buf_t *a, unsigned a_off, inference_buf_t *b, unsigned b_off,\n"
@@ -101,9 +101,9 @@ def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
             "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
             "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
             "{\n"
-            + body("inference_buf_phys(a) + (uint64_t)a_off * INFERENCE_BYTES_PER_ELEM",
+            + body("inference_buf_phys(a) + (uint64_t)a_off",
                    "inference_buf_phys(b) + (uint64_t)b_off",
-                   "inference_buf_phys(c) + (uint64_t)c_off * INFERENCE_BYTES_PER_ELEM")
+                   "inference_buf_phys(c) + (uint64_t)c_off")
             + "    kernel_wait(KERNEL_MATMUL);\n"
             + "}\n")
     return "".join(out)
@@ -1082,13 +1082,13 @@ class _SourceMixin:
         )
         need_act_unit = self._uses_activation_unit
         # MatmulKernel8 (the 8-bit platform, src/matmul8.py): run_matmul8 / run_matmul8_at
-        need_run_matmul8 = any(isinstance(sn, MatmulNode) and sn.fmt8 and sn.outer_count == 1
+        need_run_matmul8 = any(isinstance(sn, MatmulNode) and sn.k8 and sn.outer_count == 1
                                for sn in nodes)
-        need_run_matmul8_at = any(isinstance(sn, MatmulNode) and sn.fmt8 and sn.outer_count > 1
+        need_run_matmul8_at = any(isinstance(sn, MatmulNode) and sn.k8 and sn.outer_count > 1
                                   for sn in nodes)
-        need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.fmt8 for sn in nodes)
+        need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.k8 for sn in nodes)
         need_run_matmul_at = any(
-            isinstance(sn, MatmulNode) and not sn.fmt8 and sn.outer_count > 1
+            isinstance(sn, MatmulNode) and not sn.k8 and sn.outer_count > 1
             for sn in nodes
         )
         # run_conv: ConvNodes and single-call MatMuls on ConvKernel;
@@ -1096,11 +1096,11 @@ class _SourceMixin:
         need_run_conv = self._has_conv_nodes and any(
             not (isinstance(sn, MatmulConvNode) and sn.calls > 1)
             and not isinstance(sn, LlmAttnConvNode)
-            and not (isinstance(sn, ConvNode) and (sn.sliced or sn.fmt8))
+            and not (isinstance(sn, ConvNode) and (sn.sliced or sn.k8))
             for sn in nodes if sn.kernel_name == "ConvKernel"
         )
         # run_conv8: ConvKernel8 (the 8-bit platform, src/conv8.py)
-        need_run_conv8 = any(isinstance(sn, ConvNode) and sn.fmt8 for sn in nodes)
+        need_run_conv8 = any(isinstance(sn, ConvNode) and sn.k8 for sn in nodes)
         # run_conv_dw_at: depthwise Convs issued as channel-slice calls
         need_run_conv_dw = any(isinstance(sn, ConvNode) and sn.sliced for sn in nodes)
         need_run_conv_at = any(

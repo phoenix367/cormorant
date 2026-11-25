@@ -138,7 +138,11 @@ class _HeaderMixin:
 
         for t in inputs:
             macro = f"INFERENCE_{t.c_name.upper()}_SIZE"
-            if t.onnx_name in bcast_map:
+            if t.dma == "i8":
+                # an int8 tensor (the 8-bit platform): its Data_t words, two bytes each
+                lines.append(f"#define {macro:<40} {t.alloc_numel}u  /* shape={t.shape}, int8: "
+                             f"{t.numel} bytes in Data_t words */")
+            elif t.onnx_name in bcast_map:
                 n, _chunk_macro, stride_macro = bcast_map[t.onnx_name]
                 size_expr = f"({n}u * {stride_macro})"
                 lines.append(
@@ -151,7 +155,10 @@ class _HeaderMixin:
                 )
         for t in outputs:
             macro = f"INFERENCE_{t.c_name.upper()}_SIZE"
-            if t.onnx_name in bcast_map:
+            if t.dma == "i8":
+                lines.append(f"#define {macro:<40} {t.alloc_numel}u  /* shape={t.shape}, int8: "
+                             f"{t.numel} bytes in Data_t words */")
+            elif t.onnx_name in bcast_map:
                 n, _chunk_macro, stride_macro = bcast_map[t.onnx_name]
                 size_expr = f"({n}u * {stride_macro})"
                 lines.append(

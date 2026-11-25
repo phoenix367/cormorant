@@ -274,6 +274,25 @@ class _TestMixin:
                     "        }",
                     "    }",
                 ]
+            elif t.dma == "i8":
+                # an int8 tensor (the 8-bit platform): its bytes, two in a Data_t word; an odd
+                # count's last word has a pad byte the kernel never writes (byte strobes)
+                nb = t.numel
+                verify_lines += [
+                    f"    {{  /* [GT] '{t.c_name}' — int8, {nb} bytes */",
+                    f"        const int8_t *p = (const int8_t *)inference_buf_ptr({t.c_name});",
+                    f"        const int8_t *q = (const int8_t *)expected_{t.c_name};",
+                    "        unsigned k;",
+                    f"        for (k = 0u; k < {nb}u; k++) {{",
+                    "            if (p[k] != q[k]) {",
+                    "                fprintf(stderr,",
+                    f"                        \"FAIL {t.onnx_name}[%u]: got %d expected %d (int8)\\n\",",
+                    "                        k, (int)p[k], (int)q[k]);",
+                    "                rc = 1;",
+                    "            }",
+                    "        }",
+                    "    }",
+                ]
             elif t.is_int:
                 alloc_size = self._alloc_sizes[t.onnx_name]
                 verify_lines += [

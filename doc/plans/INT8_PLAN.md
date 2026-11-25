@@ -1910,9 +1910,27 @@ LLMs:
   - the records and the error cases;
   - the generated C on `host_emu` equals the simulation: 3 × 3 with a bias, a channel
     tail, depthwise stride 2, 1 × 1, dilation 2 with a batch of 2.
-- **Next, 2.2b:** the int8 storage kind end to end (the simulator's values, the test
-  harness's inputs and outputs), then int8 x (static, offset, blocked) and int8 /
-  blocked y on ConvKernel8 and int8 A / C on MatmulKernel8.
+- **Next, 2.2b** (below).
+
+**Step 2.2b, int8 tensors end to end (2026-11-25).**  The `dma: "i8"` kind through the
+whole flow:
+- **Test harness.**  An int8 graph tensor is its bytes in Data_t words:
+  - its `_SIZE` macro counts the words;
+  - the C fill's word ramp is read by the simulator as little-endian int8 pairs;
+  - expected outputs are packed the same way and compared byte by byte, so an odd
+    count's pad byte (never written: the kernels' byte strobes) is not compared.
+- **MatmulKernel8:** an int8 static A (`x · 2^7`, grid `e + 7 + f_w`) and int8 C
+  (`[−128, 127]`).
+- **ConvKernel8:** an int8 static x (xpad 0) and int8 y.
+- **The run helpers take byte offsets**, and an int8 tensor with row gaps is refused.
+- **A node runs on an 8-bit kernel by its `k8` flag**: fmt 0 (int8 in and out) is a
+  valid format.
+- **Tests:**
+  - the simulation equals `int8_spec` for int8 A / x into int8 C / y;
+  - `host_emu`: int8 A, int8 C, both with an odd byte count; int8 x → int8 y;
+  - an int16 → int8 → int16 chain of two convs.
+- **Not yet:** offset (unsigned) and blocked int8 tensors with their δ planes, the CNN
+  path's (step 4).
 
 ## Sources
 

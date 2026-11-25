@@ -33,7 +33,7 @@ from src import numeric, platform_config  # noqa: E402
 ON_I8 = platform_config.is_i8()
 
 
-def _model(n, k, m, e_a=10, f_out=None, seed=0, a_batch=(), a_exp=None):
+def _model(n, k, m, e_a=10, f_out=None, seed=0, a_batch=(), a_exp=None, dma=None):
     rng = np.random.default_rng(seed)
     w = rng.normal(0, 1 / np.sqrt(k), (k, m)).astype(np.float32)
     g = oh.make_graph([oh.make_node("MatMul", ["A", "W"], ["Y"])], "t",
@@ -45,7 +45,10 @@ def _model(n, k, m, e_a=10, f_out=None, seed=0, a_batch=(), a_exp=None):
     fo = f_out if f_out is not None else [int(v) for v in rng.integers(7, 10, m)]
     p = mo.metadata_props.add()
     p.key = numeric.METADATA_KEY
-    p.value = json.dumps({"exp": {"A": e_a if a_exp is None else a_exp, "Y": fo}})
+    meta = {"exp": {"A": e_a if a_exp is None else a_exp, "Y": fo}}
+    if dma:
+        meta["dma"] = dma
+    p.value = json.dumps(meta)
     return mo, w, np.asarray(fo, np.int64)
 
 
@@ -78,6 +81,17 @@ class TestMatmul8(unittest.TestCase):
             want = s8.requant(acc, gg[None, :], fo[None, :], -32768, 32767) / 2.0 ** fo[None, :]
             np.testing.assert_array_equal(np.asarray(got).reshape(-1, m), want)
 
+    def test_int8_simulation_is_the_spec(self):
+        """int8 A (static: x 2^7, int8_spec.matmul) into int8 C ([-128, 127])."""
+        from src.codegen import CodeGenerator
+        g, sn, w, fo = self._graph(3, 64, 40, e_a=4, f_out=[3] * 40, dma={"A": "i8", "Y": "i8"})
+        self.assertEqual(sn.fmt8, 0)
+        xq = np.random.default_rng(2).integers(-128, 128, (3, 64))
+        got = CodeGenerator(g, model_path="t.onnx").simulate({"A": xq / 2.0 ** 4})["Y"]
+        wq, fw = s8.encode_weights(w.astype(np.float64), axis=1)
+        acc, gg = s8.matmul(xq, 4, 0, np.asarray(wq), np.asarray(fw))
+        np.testing.assert_array_equal(np.asarray(got), s8.requant(acc, gg[None, :], 3) / 8.0)
+
     def test_records_and_image(self):
         g, sn, w, fo = self._graph(1, 128, 48, gemv="always", gemv_kw={"W": 4})
         self.assertEqual(sn.gemv_kw, 4)
@@ -104,7 +118,11 @@ class TestMatmul8(unittest.TestCase):
         cases = [((1, 256, 96), {}), ((8, 128, 80), {}), ((5, 64, 130), {"gemv": "off"}),
                  ((1, 128, 48), {"gemv": "always", "gemv_kw": {"W": 4}}),
                  ((1, 128, 64), {"gemv": "always", "gemv_kw": {"W": 8}}),
-                 ((3, 64, 40), {"a_batch": (2,)}), ((2, 96, 24), {"a_batch": (3,), "gemv": "off"})]
+                 ((3, 64, 40), {"a_batch": (2,)}), ((2, 96, 24), {"a_batch": (3,), "gemv": "off"}),
+                 # int8 tensors: A, C, both with an odd byte count (a pad byte in the last word)
+                 ((4, 64, 48), {"e_a": 4, "f_out": [8] * 48, "dma": {"A": "i8"}}),
+                 ((1, 64, 48), {"f_out": [3] * 48, "dma": {"Y": "i8"}}),
+                 ((3, 64, 47), {"e_a": 4, "f_out": [2] * 47, "dma": {"A": "i8", "Y": "i8"}})]
         for (n, k, m), kw in cases:
             with self.subTest(n=n, k=k, m=m, **{k_: str(v) for k_, v in kw.items()}):
                 g, *_ = self._graph(n, k, m, seed=n + k + m, **kw)
@@ -132,7 +150,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("5 passed", r.stdout)
+        self.assertIn("6 passed", r.stdout)
 
 
 if __name__ == "__main__":

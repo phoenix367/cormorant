@@ -432,6 +432,16 @@ class _SimulateMixin:
             if t.is_host:
                 ramp_inputs[t.onnx_name] = self._host_fill_values(t).reshape(t.shape)
                 continue
+            if t.dma == "i8":
+                # an int8 input (the 8-bit platform): the harness's word ramp p[i] = i over its
+                # Data_t words, read as little-endian int8 pairs
+                if t.exp is None:
+                    raise ValueError(f"int8 input '{t.onnx_name}' needs an exponent (exp)")
+                words = (np.arange(t.alloc_numel, dtype=np.int64) & 0xFFFF).astype("<u2")
+                q = words.view(np.int8)[:t.numel].astype(np.float64)
+                ramp_inputs[t.onnx_name] = (q / np.power(
+                    2.0, t.exp_full(dtype.frac_bits).reshape(-1).astype(np.float64))).reshape(t.shape)
+                continue
             if t.exp is not None:
                 ramp_inputs[t.onnx_name] = dtype.ramp_to_float_exp(
                     idx, t.exp_full(dtype.frac_bits).reshape(-1)).reshape(t.shape)
@@ -624,7 +634,7 @@ class _SimulateMixin:
                 # both engines (test_matmul_on_conv.py checks the conv view).
                 a = arrays[sn.inputs[0].onnx_name]
                 b = arrays[sn.inputs[1].onnx_name]
-                if getattr(sn, "fmt8", 0):
+                if getattr(sn, "k8", False):
                     # MatmulKernel8 (the 8-bit platform): int8_spec's W8A16 arithmetic
                     from ..matmul8 import simulate as _mm8
                     q = _mm8(sn, a)
@@ -641,7 +651,7 @@ class _SimulateMixin:
                              shape=sn.output.shape)
                 continue
 
-            if isinstance(sn, ConvNode) and sn.fmt8:
+            if isinstance(sn, ConvNode) and sn.k8:
                 # ConvKernel8 (the 8-bit platform): int8_spec's W8A16 convolution
                 from ..conv8 import simulate as _cv8
                 arrays[sn.output.onnx_name] = _cv8(sn, arrays[sn.inputs[0].onnx_name]).reshape(
@@ -888,6 +898,20 @@ class _SimulateMixin:
         lay   = self._layouts.get(name)
         alloc = lay.alloc if lay is not None else len(logical.flatten())
         buf   = np.zeros(alloc, dtype=dtype.np_storage)
+        if t is not None and t.dma == "i8":
+            # an int8 tensor (the 8-bit platform): its bytes, two in each Data_t word
+            if lay and lay.n_chunks > 1:
+                raise ValueError(f"int8 tensor '{name}': a chunked layout")
+            if t.chexp is not None:
+                e = np.broadcast_to(np.asarray(t.chexp, np.int64)[None, :, None, None], tuple(t.shape))
+            else:
+                e = t.exp_full(dtype.frac_bits)
+            raw = np.clip(np.rint(flat * np.power(2.0, e.reshape(-1).astype(np.float64))), -128, 127)
+            b = raw.astype(np.int8).tobytes()
+            b += b"\0" * (len(b) % 2)
+            w = np.frombuffer(b, "<u2").astype(np.uint16).view(dtype.np_storage)
+            buf[:w.size] = w
+            return buf
         if t is not None and t.is_int:
             encoded = dtype.int_to_storage(flat.astype(np.float64))   # raw integers
         elif t is not None and t.exp is not None:

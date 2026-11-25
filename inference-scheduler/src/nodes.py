@@ -693,12 +693,14 @@ class MatmulNode:
     # ._plan_matmul): 0 = the tiled path, kw = the image path at kw; None =
     # choose_gemv decides.  Read by choose_gemv only.
     plan_kw:        Optional[int] = None
-    # MatmulKernel8 (the 8-bit platform, src/matmul8.py): its fmt register (0 = the
-    # int16 MatmulKernel's call); inputs then [A, B, P] (P the column records), the
-    # columns' output shifts and A's exponent (the simulator's)
+    # MatmulKernel8 (the 8-bit platform, src/matmul8.py): k8 = a MatmulKernel8 call
+    # (inputs then [A, B, P], P the column records), its fmt register, the columns'
+    # output shifts and A's exponent and kind (the simulator's)
+    k8:             bool = False
     fmt8:           int = 0
     mm8_shift:      Optional[np.ndarray] = field(default=None, repr=False)
     mm8_aexp:       int = 0
+    mm8_a8:         bool = False
 
     # Compatibility shims for _compute_alloc_sizes / _broadcast_io_map.
     # These are always derived constants — never set by callers.
@@ -1009,7 +1011,7 @@ class MatmulNode:
         a = self.inputs[0].c_name
         b = self.inputs[1].c_name
         c = self.output.c_name
-        if self.fmt8:
+        if self.k8:
             return self._emit_call8(layouts, a, b, c)
 
         if self.outer_count == 1:
@@ -1058,11 +1060,15 @@ class MatmulNode:
         byte, so the element counts carry over)."""
         p = self.inputs[2].c_name
         tail = f" {int(self.b_packed)}u, {self.gemv_kw}u, {self.fmt8}u);"
+        ab = self.inputs[0].dma_elem_bytes                 # an int8 A / C: elements are bytes
+        cb = self.output.dma_elem_bytes
         if self.outer_count == 1:
             a_lay = layouts.get(self.inputs[0].onnx_name)
             y_lay = layouts.get(self.output.onnx_name)
             a_row_stride = a_lay.stride if (a_lay and a_lay.gap > 0) else 0
             c_row_stride = y_lay.stride if (y_lay and y_lay.gap > 0) else 0
+            if (a_row_stride and ab != 2) or (c_row_stride and cb != 2):
+                raise SchedulerError(f"MatMul '{self.onnx_node.name}': an int8 A / C with row gaps")
             if a_row_stride != 0 or c_row_stride != 0:
                 eff_a = a_row_stride if a_row_stride != 0 else self.k
                 eff_c = c_row_stride if c_row_stride != 0 else self.m
@@ -1073,11 +1079,11 @@ class MatmulNode:
                     f"                {self.n}u, {self.k}u, {self.m}u, {self.batch}u,\n"
                     f"                {self.a_batch_stride}u, {self.b_batch_stride}u,"
                     f" {self.c_batch_stride}u," + tail)
-        return "\n".join([
+        return "\n".join([      # byte offsets (A / C elements of their own width, B bytes)
             f"    for (unsigned _i = 0u; _i < {self.outer_count}u; _i++) {{",
-            f"        run_matmul8_at({a}, _i * {self.a_outer_stride}u,",
+            f"        run_matmul8_at({a}, _i * {self.a_outer_stride * ab}u,",
             f"                       {b}, _i * {self.b_outer_stride}u,",
-            f"                       {c}, _i * {self.c_outer_stride}u, {p},",
+            f"                       {c}, _i * {self.c_outer_stride * cb}u, {p},",
             f"                       {self.n}u, {self.k}u, {self.m}u, {self.batch}u,",
             f"                       {self.a_batch_stride}u, {self.b_batch_stride}u,"
             f" {self.c_batch_stride}u," + tail,
@@ -1248,13 +1254,15 @@ class ConvNode:
     # Depthwise channel slices (OnnxGraph(dw_slice=...), cost_model.dw_slice):
     # channels per ConvKernel call; 0 = one call over every channel.
     dw_slice:    int = 0
-    # ConvKernel8 (the 8-bit platform, src/conv8.py): its fmt register (0 = the int16
-    # ConvKernel's call); inputs then [x, w, P] (P the channel records), the channels'
-    # shifts and biases at the accumulator's grid, x's exponent (the simulator's)
+    # ConvKernel8 (the 8-bit platform, src/conv8.py): k8 = a ConvKernel8 call (inputs
+    # then [x, w, P], P the channel records), its fmt register, the channels' shifts
+    # and biases at the accumulator's grid, x's exponent and kind (the simulator's)
+    k8:          bool = False
     fmt8:        int = 0
     cv8_shift:   Optional[np.ndarray] = field(default=None, repr=False)
     cv8_bias:    Optional[np.ndarray] = field(default=None, repr=False)
     cv8_xexp:    int = 0
+    cv8_x8:      bool = False
 
     # Compatibility shims — never set by callers.
     outer_count:        int  = field(default=1,    init=False)
@@ -1573,7 +1581,7 @@ class ConvNode:
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         x      = self.inputs[0].c_name
         weight = self.inputs[1].c_name
-        if self.fmt8:
+        if self.k8:
             # ConvKernel8 (src/conv8.py): the records P in place of the bias, fmt, xpad 0
             return (
                 f"    run_conv8({x}, {weight}, {self.inputs[2].c_name}, {self.output.c_name},\n"

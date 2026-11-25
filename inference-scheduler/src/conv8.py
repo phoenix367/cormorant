@@ -5,14 +5,15 @@
 (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §10.3 – §10.6, §11.3 step 2.2;
 the contract doc/kernels/CONV_I8_RTL_KERNEL.md).
 
-Step 2.2a: the W8A16 convolution —
-
-    x   int16 at ONE exponent e (two sweeps per channel tile in the kernel)
+    x   int16 at ONE exponent e (W8A16: two sweeps per channel tile in the kernel),
+        or int8 static at e (``dma: "i8"``: x' = x 2^7)
     w   int8 in [-127, 127] at a power-of-two exponent per output channel
         (int8_spec.encode_weights, axis 0)
-    acc = bias + sum_taps x w            exact, wrapping at 40 bits; a tap outside
-                                         the input reads xpad = 0
-    y   = sat16(rne(acc / 2^s_m))        s_m = e + f_w[m] - f_out[m], 0 <= s_m <= 39
+    acc = bias + sum_taps x' w           exact, wrapping at 40 bits; a tap outside
+                                         the input reads xpad = 0; the grid
+                                         g_m = e + f_w[m] (+ 7 for an int8 x)
+    y   = sat(rne(acc / 2^s_m))          s_m = g_m - f_out[m], 0 <= s_m <= 39; int16,
+                                         or int8 in [-128, 127] (``dma: "i8"``)
 
 The bias is the conv's own, rounded to the accumulator's grid 2^-(e + f_w[m])
 (int8_spec.bias_raw).  The kernel reads it, with the shift, from 8-byte records
@@ -21,8 +22,8 @@ The weights are written in ConvKernel8's layout — [M][ceil(C/16)][kh][kw][16],
 depthwise [M][roundup(kh kw, 16)] — as int8 bytes through the int16 weight-image
 path (``matmul8.bytes_as_data``); the logical ``data`` becomes wq * 2^-f_w.
 
-Not yet (step 2.2b): int8 x (static, offset, blocked) and int8 / blocked y, which
-need the int8 storage kind end to end; depthwise channel slices.
+Not yet: an offset (unsigned) or blocked int8 x, a blocked y, depthwise channel
+slices.
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ from .matmul8 import bytes_as_data, records
 from .nodes import SchedulerError
 from .tensor import TensorInfo
 
+FMT_X8 = 0                      # fmt b1:0: x int8 static
 FMT_X16 = 2                     # fmt b1:0: x int16
-FMT_Y16 = 4                     # fmt b2:   y int16
+FMT_Y16 = 4                     # fmt b2:   y int16 (else int8)
 SHIFT_MAX = 39
 
 
@@ -103,9 +105,9 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
         if w.data is None:
             raise Conv8Error(f"Conv '{name}': the weights must be a constant")
         for t, what in ((x, "x"), (y, "y")):
-            if t.dma is not None or t.is_host:
-                raise Conv8Error(f"Conv '{name}': {what} '{t.onnx_name}' must be an int16 DMA tensor "
-                                 f"(int8 activations: step 2.2b)")
+            if t.dma not in (None, "i8") or t.is_host:
+                raise Conv8Error(f"Conv '{name}': {what} '{t.onnx_name}' must be an int16 or int8 "
+                                 f"DMA tensor")
         ex = _channel_exps(x, sn.in_ch, name, "x")
         if ex is None or (ex != ex[0]).any():
             raise Conv8Error(f"Conv '{name}': x '{x.onnx_name}' needs one exponent (axi.numeric exp)")
@@ -127,7 +129,8 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
         fo = _channel_exps(y, sn.out_ch, name, "y")
         if fo is None:
             fo = np.full(sn.out_ch, 8, np.int64)
-        g = e + fw
+        x8 = x.dma == "i8"
+        g = e + (7 if x8 else 0) + fw
         sh = g - fo
         if sh.min() < 0 or sh.max() > SHIFT_MAX:
             raise Conv8Error(f"Conv '{name}': the output shift e + f_w - f_out spans "
@@ -144,7 +147,9 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
         tensors[p.onnx_name] = p
         sn.inputs = [x, w, p]
         sn.has_bias = False
-        sn.fmt8 = FMT_X16 | FMT_Y16
+        sn.k8 = True
+        sn.fmt8 = (FMT_X8 if x8 else FMT_X16) | (0 if y.dma == "i8" else FMT_Y16)
+        sn.cv8_x8 = x8
         sn.cv8_shift = sh
         sn.cv8_bias = bias
         sn.cv8_xexp = e
@@ -169,7 +174,8 @@ def _im2col(a: np.ndarray, sn, pad: int) -> np.ndarray:
 
 def simulate(sn, x: np.ndarray) -> np.ndarray:
     """The kernel's y values for x values (float64, on x's grid), as int8_spec
-    computes them (the ConvKernel8 fixtures' conv_spec, int16 x)."""
+    computes them (the ConvKernel8 fixtures' conv_spec): an int16 x as it is, an
+    int8 x times 2^7; y int16 or int8."""
     w = sn.inputs[1]
     fw = np.asarray(w.wexp8, np.int64)
     m = sn.out_ch
@@ -180,7 +186,8 @@ def simulate(sn, x: np.ndarray) -> np.ndarray:
     xr = np.asarray(x, np.float64).reshape(sn.batch, sn.in_ch, sn.in_h, sn.in_w) * 2.0 ** e
     if not np.array_equal(xr, np.rint(xr)):
         raise ValueError(f"Conv '{_label(sn)}': x is not on its 2^-{e} grid")
-    xs = xr.astype(np.int64)
+    x8 = getattr(sn, "cv8_x8", False)
+    xs = xr.astype(np.int64) << (_s8.DELTA_MAX if x8 else 0)
     cols = _im2col(xs, sn, 0)                                        # [N, OH, OW, kh, kw, C]
     if sn.is_depthwise:
         acc = np.einsum("nyxabc,cab->ncyx", cols, wq.reshape(m, sn.kh, sn.kw))
@@ -190,9 +197,10 @@ def simulate(sn, x: np.ndarray) -> np.ndarray:
         acc = (k @ wk).reshape(sn.batch, sn.out_h, sn.out_w, m).transpose(0, 3, 1, 2)
     acc = _s8.wrap(acc + np.asarray(sn.cv8_bias, np.int64)[None, :, None, None])
     sh = np.asarray(sn.cv8_shift, np.int64)[None, :, None, None]
-    r = np.clip(_s8.rne_shr(acc, np.broadcast_to(sh, acc.shape)), -32768, 32767)
-    fo = (e + fw - np.asarray(sn.cv8_shift, np.int64))[None, :, None, None]
+    lo, hi = (-128, 127) if sn.output.dma == "i8" else (-32768, 32767)
+    r = np.clip(_s8.rne_shr(acc, np.broadcast_to(sh, acc.shape)), lo, hi)
+    fo = (e + (_s8.DELTA_MAX if x8 else 0) + fw - np.asarray(sn.cv8_shift, np.int64))[None, :, None, None]
     return r / np.power(2.0, fo)
 
 
-__all__ = ("enabled", "finalize", "simulate", "w_image", "Conv8Error", "FMT_X16", "FMT_Y16")
+__all__ = ("enabled", "finalize", "simulate", "w_image", "Conv8Error", "FMT_X8", "FMT_X16", "FMT_Y16")
