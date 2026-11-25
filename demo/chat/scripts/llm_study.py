@@ -633,7 +633,7 @@ class Model:
 
     # the 8-bit configuration's switches (set in __init__; the class defaults keep the models of
     # the other studies, which reuse these methods without this __init__, on the int16 path)
-    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = False
+    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = i8_r1 = i8_p16 = False
     i8cal = None
 
     def __init__(self, W, cfg, pol=None, fmt=None, cos_sin=None, sink=None, sink_model=None,
@@ -659,6 +659,11 @@ class Model:
         self.i8_head_a16 = self.i8_head and bool(self.pol.get("i8_head_a16"))
         self.i8_a16 = self.i8 and bool(self.pol.get("i8_a16"))    # every linear W8A16 (§10.9)
         self.i8_pt = self.i8 and bool(self.pol.get("i8_pt"))      # P2: prefill rows per token
+        # the row-ops unit's int8 outputs (INT8_PLAN §10.10): q / k from ROPE rounded once at
+        # the int8 exponents, sat8 to [-127, 127] (i8r1); P.V as W8A16 on MatmulKernel8, the
+        # softmax's int16 P times the int8 V cache (i8p16; no blocked P)
+        self.i8_r1 = self.i8_attn and bool(self.pol.get("i8_r1"))
+        self.i8_p16 = self.i8_attn and bool(self.pol.get("i8_p16"))
         self.fmt = fmt or {}
         if self.pol.get("res_bits") and ("res", cfg.L) in self.fmt:
             # the calibrated int32 residual's exponent (make_formats: a residual beyond 2^16)
@@ -941,11 +946,16 @@ class Model:
         acc = self.acc8(acc, "s", l)
         s = s8.requant(acc, g, int(fs), I16_LO, I16_HI) / p2(fs)
         p = self.softmax(s, mask, fs, self.P8_SRC, l, unit=unit)
-        pad = (-p.shape[1]) % s8.BLOCK
-        A = np.rint(np.pad(p, ((0, 0), (0, pad))) * p2(self.P8_SRC)).astype(np.int64)
-        P8, Pd = s8.block_round(A, self.P8_SRC - self.P8_BASE)
         v8 = np.clip(np.rint(Vg * p2(fv8)[None, :]), s8.W8_LO, s8.W8_HI).astype(np.int64)
-        acc, g = s8.matmul(P8, self.P8_BASE, Pd, np.pad(v8, ((0, pad), (0, 0))), fv8, acc_bits=63)
+        if self.i8_p16:
+            # W8A16 on MatmulKernel8: the softmax's int16 P (2^-14) times the int8 V, exact
+            A16 = np.rint(p * p2(self.P8_SRC)).astype(np.int64)
+            acc, g = s8.matmul_w8a16(A16, self.P8_SRC, v8, fv8, acc_bits=63)
+        else:
+            pad = (-p.shape[1]) % s8.BLOCK
+            A = np.rint(np.pad(p, ((0, 0), (0, pad))) * p2(self.P8_SRC)).astype(np.int64)
+            P8, Pd = s8.block_round(A, self.P8_SRC - self.P8_BASE)
+            acc, g = s8.matmul(P8, self.P8_BASE, Pd, np.pad(v8, ((0, pad), (0, 0))), fv8, acc_bits=63)
         acc = self.acc8(acc, "pv", l)
         if self.i8_oblk:                                   # blocks of 32 along the head's channels
             fo = int(self.fmt[("pvb", l)])
@@ -1031,9 +1041,22 @@ class Model:
             if kind not in self._rope_raw:
                 self._rope_raw[kind] = rowops().rope_tables_raw(cos, sin)
             cr, sr = self._rope_raw[kind]
-            yr = rowops().rope(np.rint(x * p2(fx)[None]).astype(np.int64), fx,
-                               cr[pos], sr[pos], self.Eh(cls, l, nh))
             ev = self.Eh(cls, l, nh)
+            if self.i8_r1 and cls in ("q", "k"):
+                # RowOpsKernel8's K_I8: one rounding at the int8 exponents (I8Cal's q8 / k8,
+                # else the int16 ones - 8), saturated to [-127, 127]
+                c8 = cls + "8"
+                ev = (np.asarray(self.fmt[(c8, l)], np.int64).reshape(-1) if (c8, l) in self.fmt
+                      else np.asarray(ev, np.int64) - 8)
+                ev = np.broadcast_to(ev, (nh,)).astype(np.int64)
+                yr = rowops().sat8(rowops().rope(np.rint(x * p2(fx)[None]).astype(np.int64), fx,
+                                                 cr[pos], sr[pos], ev))
+                yv = yr / p2(ev)[None, :, None]
+                self.stats.add(cls, l, float(np.abs(yv).max()) if yv.size else 0.0,
+                               int((np.abs(yr) == 127).sum()), yr.size)
+                return yv
+            yr = rowops().rope(np.rint(x * p2(fx)[None]).astype(np.int64), fx,
+                               cr[pos], sr[pos], ev)
             yv = yr / p2(ev)[None, :, None]
             self.stats.add(cls, l, float(np.abs(yv).max()) if yv.size else 0.0,
                            int(((yr == I16_LO) | (yr == I16_HI)).sum()), yr.size)
@@ -1453,6 +1476,10 @@ _MODS = {"i8": dict(i8=True),
          # output's) within 7 of the coarsest; the decode linears and the LM head W8A16
          "i8pt": dict(i8=True, i8_pt=True, i8_a16=True, i8_head_a16=True),
          "i8pta": dict(i8=True, i8_pt=True, i8_pt_noclamp=True, i8_a16=True, i8_head_a16=True),  # ablation
+         # INT8_PLAN §11 step 3: the attention as the 8-bit kernels compute it — q / k rounded once
+         # by the row-ops unit (i8r1), P.V as W8A16 with the int16 P (i8p16)
+         "i8r1": dict(i8_r1=True),
+         "i8p16": dict(i8_p16=True),
          "vsmx": dict(vsmx="prefill"),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),

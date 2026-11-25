@@ -48,7 +48,7 @@ exponent its shifts give (an int8 output's exponent, from the job's parameters),
 `rowops_spec.sat8` saturates the int16 or int32 result again to [−127, 127].
 Saturations nest and ReLU commutes with them, so this is the value saturated once.
 The range is symmetric so the bytes serve as either ConvKernel8 operand: its weights are
-in [−127, 127] (q of q·Kᵀ, V of P·V).
+in [−127, 127] (the K cache of q·Kᵀ).
 
 **Layouts:** an int8 row of n elements is `ceil(n / 16)` words, the last word's bytes past
 n zero (the int16 rows' rule).  Run starts stay 16-byte aligned; scattered TRANSPOSE

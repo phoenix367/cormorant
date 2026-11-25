@@ -1653,13 +1653,14 @@ about 20.5 k LUT, 22 BRAM tiles and 146 DSP.  ConvKernel8 would then need:
 
 The maintainer kept MatmulKernel8 and P1.
 
-**The attention** (§9.2 – §9.3, both modes):
-- q (ROPE's output) static int8 per head, as ConvKernel8's conv weights of q·Kᵀ;
+**The attention** (§9.2 – §9.3, both modes; corrected in §11.4 step 3):
 - K / V caches static int8 per KV head (ROPE / COPY into the caches; prefill's TRANSPOSE
   into the q·Kᵀ image needs byte granules);
-- P from VectorOP's softmax unit as int8 (static at 2^-6, or blocks) for P·V;
-- P·V writes o_proj's input blocked along pixels (§10.3 step 2a, done), or int16 for a
-  W8A16 o_proj.
+- q·Kᵀ keeps the int16 roles on ConvKernel8: the K cache rows are the conv weights, q
+  (ROPE's int8 output) the image;
+- P·V: in the int16 design P is the conv weight, which ConvKernel8 takes only as int8
+  per query row.  It becomes W8A16 on MatmulKernel8 instead: the softmax's int16 P times
+  the int8 V cache (no blocked P), C int16 for the W8A16 o_proj.
 
 **What RowOpsKernel8 needs, whatever the prefill choice:**
 1. **int8 static outputs:** the C kind 3 (`K_I8`), saturation to int8 instead of int16
@@ -1689,8 +1690,8 @@ read int16, so NORM and MULACT keep their int16 outputs and no block writer is b
 - **COPY, ADDX, MULACT, GATE and ROPE:** the op's own rounding at the exponent its
   shifts give, then `rowops_spec.sat8`, the int16 / int32 result saturated again to
   [−127, 127].  Saturations nest and ReLU commutes with them, so this is the value
-  saturated once.  The range is symmetric because ConvKernel8's weights are (q of q·Kᵀ,
-  V of P·V).
+  saturated once.  The range is symmetric because ConvKernel8's weights are (the K
+  cache of q·Kᵀ).
 - **TRANSPOSE with A = C = `K_I8`:** bytes, rows of L ≤ 1 024 and granules of R.
 - **DEQUANT, NORM, FOLD:** outside the contract.
 
@@ -1700,14 +1701,10 @@ read int16, so NORM and MULACT keep their int16 outputs and no block writer is b
   element d / 2, and the packer and strobes count bytes.
 
 **For the study (phase 3).**  The study's attention (`llm_study.Model.attn8_head`) rounds q
-and K to int8 from their int16 values, and clips q to [−128, 127].  The unit rounds ROPE's
-sum once, at the int8 exponent, and clips symmetrically.  V is the same both ways: the
-COPY rounds the int16 once, as the study does.  Phase 3 switches the study to the unit's
-arithmetic:
-- q, k = `sat8(rope(…, f8))`;
-- q clipped to [−127, 127].
-
-It then re-measures; the difference is one rounding of q and k.
+and K to int8 from their int16 values.  The unit rounds ROPE's sum once, at the int8
+exponent, and saturates to ±127.  V is the same both ways: the COPY rounds the int16
+once, as the study does.  Phase 3 switches the study to the unit's arithmetic (q, k =
+`sat8(rope(…, f8))`, the policy `i8r1`) and re-measures: no cost (§11.4, step 3).
 
 **Results:**
 - **Bit-exact:**
@@ -1987,6 +1984,36 @@ are the LLM attention prep's (step 3), so this step builds the general part:
 - **Tests:** `test_rowops8.py`: three byte transposes (granules apart or contiguous; 3-D
   and 2-D) on `host_emu`, and the refusals.
 - **Step 3 brings the rest:** the attention prep's ROPE / COPY into int8 caches.
+
+**Step 3, SmolLM2-135M: the study (2026-11-25).**  The attention as the 8-bit kernels
+compute it.
+
+**The operands' roles are the int16 design's** (`llm_nodes.LlmAttnConvNode`).
+§10.9 had q·Kᵀ's and P·V's conv weights the wrong way round.
+- **q·Kᵀ on ConvKernel8:**
+  - the weights are the K cache rows: int8 at ±127, the row-ops unit's `K_I8`, rows of
+    HD = the layout of a 1 × 1 weight;
+  - the image is q: int8 static from ROPE's `K_I8`, transposed by the byte TRANSPOSE;
+  - one record per key, shift `f_q8 + 7 + f_k8 − f_s`.
+  This is what the study computed already.
+- **P·V on MatmulKernel8 (W8A16):** in the int16 design P is the conv weight, which
+  ConvKernel8 would take only as int8 with one exponent per query row.  Instead:
+  - A is the softmax's int16 P (query-major, at 2^-14), B the int8 V cache rows, k the
+    runtime key count;
+  - one call per head writes its rows into the merged `[T][H·HD]` at row stride `H·HD`;
+  - no VectorOPKernel8 block writer is needed.
+
+**The study's new policies:** `i8r1` (q / k rounded once by ROPE at the int8 exponents,
+`sat8`) and `i8p16` (P·V as `matmul_w8a16` of the int16 P).  12 windows, the fine-tuned
+models, Δ against the original float:
+
+| | ppl | Δ | top-1 held-out | KL held-out | identical answers |
+|---|---:|---:|---:|---:|---:|
+| 135M `…+i8a16` | 18.267 | +0.61 % | 0.945 | 0.010 | 4/12 |
+| **135M `…+i8a16+i8r1+i8p16`** | **18.264** | **+0.59 %** | **0.941** | **0.010** | **2/12** |
+
+The attention as the kernels compute it costs nothing.  `…+i8a16+i8r1+i8p16` is the
+8-bit LLM's policy.
 
 ## Sources
 
