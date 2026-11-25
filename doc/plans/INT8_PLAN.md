@@ -2320,6 +2320,65 @@ The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
   multiplies the linears at 512 MAC/cycle, P4 at 256.
 - Decode is 1.7× faster than int16's; its 0.8 ms over P1's is the GEMVs' kw = 4 image.
 
+### 11.6 SmolLM2-360M, and the 8-bit kernels on the board (2026-11-25)
+
+**SmolLM2-360M** (the fine-tuned checkpoint of §9.9, `llm_study.py formats` of the 8-bit
+policy), on the bitstream `9bba6431cc33` with P4:
+- **the gates:** the scheduler's sessions (`factual` / `code`, three chunks, then 8 decode
+  steps) equal the study bit for bit; the library on the software kernels
+  (`llm_host_emu.py`) equals the simulation; **on the board the logits equal the
+  simulation** (`llm_board.py`, every gate prompt 33/33, a re-open identical);
+- **the library:** DMA pool 433.1 MiB (int16: 758), of which weights 399.3 MiB, no weight
+  in a second layout; its 503 MB of weight files went into the board's `/dev/shm` (the
+  root file system has 670 MB free).
+
+| SmolLM2-360M | 8-bit (`9bba6431cc33`) | int16 (production) |
+|---|---:|---:|
+| decode | **70.8 ms/token** | ≤ 129 ms/token |
+| prefill 16 / 64 / 256 tokens | 160 / 443 / 1855 ms | ≈ 1040 ms at 256 |
+| CMA used | 426 MB | ≈ 758 MB |
+
+**The 8-bit kernels' benchmarks** (`run_remote_perf.py --config perf_config_i8.json`: 45
+cases over the 8-bit drivers, `bench_src/bench_<k>8.c`; baseline
+`.claude/skills/perf-regression/baselines/kv260_i8-9bba6431cc33.json`), against the
+production run of the int16 kernels the same day (× = int16 latency / 8-bit latency):
+
+| kernel | case | 8-bit | int16 | × |
+|---|---|---:|---:|---:|
+| MatmulKernel8 | GEMV 1 × 576 × 1536, W8A16, kw 4 | 0.145 ms (24 MAC/cycle) | 0.330 ms | **2.28** |
+| | GEMV 1 × 1536 × 576, W8A16, kw 4 | 0.147 ms | 0.303 ms | **2.06** |
+| | FC 1 × 512 × 1000, int8 A | 0.076 ms | 0.154 ms | **2.03** |
+| | GEMV 4 × 576 × 1536, W8A16 | 0.141 ms (101 MAC/cycle) | | |
+| | GEMM 256 × 256 × 256 packed, W8A16 / int8 A | 0.628 / 0.614 ms (107 / 109) | 0.592 ms | 0.94 / 0.96 |
+| | GEMM 256 × 576 × 576, W8A16, kw 4 (P1) | 3.50 ms (97) | | |
+| ConvKernel8 | 3 × 3, 64 ch, 56² (int8 blocked x) | 0.916 ms (505 MAC/cycle) | 0.921 ms | 1.01 |
+| | 1 × 1, 64 → 128, 56² | 0.435 ms (236) | 0.437 ms | 1.01 |
+| | dw 3 × 3, 64 ch, 56² | 0.268 ms | 0.271 ms | 1.01 |
+| | 3 × 3, 64 ch, 28², int16 x (W8A16) | 0.493 ms (234) | 0.269 ms | 0.55 |
+| | P4: 576 → 576 / 576 → 1536 / 1536 → 576, 256 tokens | 1.40 / 3.59 / 4.23 ms (243 / 253 / 214) | | |
+| VectorOPKernel8 | ADD 64K / 256K, int8 | 0.038 / 0.136 ms | 0.051 / 0.185 ms | 1.36 / 1.36 |
+| | RELU 64K, int8 | 0.038 ms | 0.039 ms | 1.02 |
+| PoolingKernel8 | MaxPool 2 × 2 / AvgPool 3 × 3, 28², int8 | 0.061 / 0.061 ms | 0.093 / 0.093 ms | 1.52 / 1.54 |
+| | MaxPool / AvgPool 2 × 2, 56², int8 | 0.298 / 0.291 ms | 0.248 / 0.248 ms | **0.83 / 0.85** |
+| RowOpsKernel8 | ROPE → int8, 576 × 256 | 0.196 ms | 0.196 ms | 1.00 |
+| | TRANSPOSE: the int8 q image (G = 3, T = 256) | 0.066 ms | 0.078 ms | 1.19 |
+| | TRANSPOSE: one-row byte tiles (256 rows × 3 groups) | 0.216 ms (0.91 GB/s) | | |
+
+- **The weight-bound GEMVs are 2.0–2.3× faster** (half the bytes): the LLMs' decode.
+- **The compute-bound GEMMs and int8 convs are as fast as int16's**, with fewer DSPs
+  (ConvKernel8's grid packs two MACs a DSP: 294 DSPs for the int16 grid's 512 MACs a
+  cycle).  The 8-bit design wins memory, decode bandwidth and area there, not speed.
+- **The int16 operands' modes are slower by design:** two passes (W8A16 x 0.55×; P4 about
+  half of the grid's 512, still 2.5× MatmulKernel8's GEMM on the same linear).
+- **Open:**
+  - PoolingKernel8's int8 mode is 14–17 % slower than int16 on 56 × 56 planes (and 1.5×
+    faster on 28 × 28 ones): the loader's byte expansion, or the writer, on long rows;
+  - VectorOPKernel8's int8 mode gains 1.3× from half the bytes, not 2×;
+  - the one-row byte TRANSPOSEs (the int8 cache writes and the prefill merge) run at
+    0.91 GB/s.
+- The int16 modes of VectorOPKernel8, PoolingKernel8 and RowOpsKernel8 time as the int16
+  kernels do.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

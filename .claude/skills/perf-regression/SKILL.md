@@ -60,7 +60,11 @@ BID=$($SSH 'sha256sum /lib/firmware/pl.bin' | cut -c1-12); echo $BID      # b4e6
 ls .claude/skills/perf-regression/baselines/                               # kv260-b4e63457057a.json; kv260-04259a7af917.json (before the second area pass and the capture path); kv260-33a799febc56.json (no GATE / SCALE); kv260-de968ccc45da.json (no y pattern, no descriptor chains); kv260-1cedaf2ed816.json (no FOLD, before the area pass); kv260-f70ce632a97a.json (no row-ops unit), kv260-8599aa7a5f12.json (ConvKernel x on HPC0); kv260-588d721997cb.json (VectorOP b on HPC0); kv260-6436623029f7.json (no softmax unit); kv260-986cef4866a0.json (no activation unit); kv260-c2b2a6e5e50e.json (100 MHz), kv260-dbb320fb7297.json (HLS ConvKernel), kv260-b3309f424562.json (HLS PoolingKernel), kv260-68665fc1833a.json (MatmulKernel without bus parameters), kv260-bbb9a37f73f8.json (HLS VectorOPKernel), kv260-1d28630fbfa4.json (no pool guard), kv260-caa67f49a5a3.json (HLS MatmulKernel)
 ```
 The board's id is what gets measured; always pass it (`--bitstream-id
-$BID`).  A local id that differs means the board runs another bitstream
+$BID`).  **The 8-bit bitstream** (`9bba6431cc33`, INT8_PLAN §11.5) has its own
+suite and baseline: `run_remote_perf.py --config perf_config_i8.json` (a local
+copy of `perf_config_i8.json.example`, 45 cases over the 8-bit drivers) and
+`$CMP ... --platform kv260_i8` (`baselines/kv260_i8-9bba6431cc33.json`); its
+int16 drivers are absent, so the 72-case suite does not run there.  A local id that differs means the board runs another bitstream
 than `bitstream_config_kv260.json` names — say so.  No
 `baselines/kv260-$BID.json` → nothing to compare against; run anyway,
 show the numbers, offer to record them as the new baseline (step 7):
