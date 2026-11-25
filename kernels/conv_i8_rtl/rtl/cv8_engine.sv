@@ -25,7 +25,10 @@
 // 1's at position 1; the window's sums leave them TIC + 6 cycles after its
 // last instant and are stored, pixel 0 then pixel 1.  A depthwise sweep is a
 // standard one with a single m-tile and diagonal weight words (channel m1
-// holds only lane m1).
+// holds only lane m1).  With int16 weights (fmt b5, INT8_PLAN §11.5: P4) a
+// tap is two instants, its high plane then its low plane (cache positions
+// 2p and 2p + 1): one patch beat serves both — it is popped at the second —
+// and the high instant's code takes 8 more (15 - δ).
 //
 // The grid's DSPs and the 48 UltraRAMs fill a large part of the device,
 // so every signal that reaches all chains or all RAMs is a fan-out tree of
@@ -101,7 +104,7 @@ module cv8_engine
   if (WC_ROW != 8 || MAXK > WC_ROW || MPG != 4 || WC_WORDS != 512) begin : g_wc_check
     $error("cv8_engine: the weight cache address assumes WC_ROW = 8, MPG = 4");
   end
-  if (HAZ < LAT + WBS - (SRD + 2) + MAXK * MAXK) begin : g_haz_check
+  if (HAZ < LAT + WBS - (SRD + 2) + MAXWIN || MAXWIN < MAXK * MAXK || WC_POS < MAXWIN) begin : g_haz_check
     $error("cv8_engine: HAZ too short for the store latency");
   end
   if (D_E != 6 || TMP % NG != 0) begin : g_pipe_check
@@ -111,7 +114,10 @@ module cv8_engine
   // the job constants the engine uses, registered here: j is stable from one
   // cycle before the units' reset, so the copy is valid from the reset on
   logic [2:0]  jq_kh, jq_kw;
-  logic [5:0]  jq_n_pos, jq_n_win;
+  logic [5:0]  jq_n_pos;
+  logic [6:0]  jq_n_win;
+  logic [6:0]  jq_n_tap;                   // the window's instants that take a tap: n_pos, 2 * n_pos (w16)
+  logic        jq_w16;
   logic [CHB-1:0] jq_out_ch;
   logic [6:0]  jq_m_tiles;
   logic [12:0] jq_row_words;
@@ -121,6 +127,8 @@ module cv8_engine
     jq_kw        <= j.kw;
     jq_n_pos     <= j.n_pos;
     jq_n_win     <= j.n_win;
+    jq_n_tap     <= j.wpos;
+    jq_w16       <= j.w16;
     jq_out_ch    <= CHB'(j.out_ch);    // <= MAXOC inside the contract
     jq_m_tiles   <= j.m_tiles;
     jq_row_words <= j.row_words;
@@ -181,7 +189,7 @@ module cv8_engine
   always_comb begin
     wc_we   = f_std_w || f_dw_w;
     wc_col  = f_m1[3:0];
-    wc_addr = {f_bank, f_t[1:0], f_khi, f_kwi};
+    wc_addr = {f_bank, f_t[1:0], jq_w16 ? f_pos : {f_khi, f_kwi}};
     if (f_dw) begin
       wc_data = '0;
       for (int l = 0; l < TIC; l++)
@@ -217,24 +225,31 @@ module cv8_engine
       f_init <= 1'b0;
     end else if (!f_dw) begin
       if (f_std_w) begin
-        // order (t, m1, khi, kwi)
+        // order (t, m1, khi, kwi); int16 weights (t, m1, position f_pos: the taps'
+        // planes, high then low)
+        logic plast;
+        plast = jq_w16 ? (7'(f_pos) + 7'd1 == jq_n_tap)
+                       : (f_kwi == jq_kw - 3'd1 && f_khi == jq_kh - 3'd1);
+        f_pos <= f_pos + 6'd1;
         if (f_kwi != jq_kw - 3'd1) f_kwi <= f_kwi + 3'd1;
         else begin
           f_kwi <= '0;
-          if (f_khi != jq_kh - 3'd1) f_khi <= f_khi + 3'd1;
+          f_khi <= f_khi + 3'd1;
+        end
+        if (plast) begin
+          f_pos <= '0;
+          f_khi <= '0;
+          f_kwi <= '0;
+          if (f_m1 + 5'd1 != f_mv) f_m1 <= f_m1 + 5'd1;
           else begin
-            f_khi <= '0;
-            if (f_m1 + 5'd1 != f_mv) f_m1 <= f_m1 + 5'd1;
-            else begin
-              f_m1 <= '0;
-              if (f_t + 3'd1 == f_gn) begin
-                f_act <= 1'b0;
-                f_done_pulse <= 1'b1;
-              end else begin
-                f_t    <= f_t + 3'd1;
-                f_mrem <= f_mrem - CHB'(TM);
-                f_mv   <= mvalid(f_mrem - CHB'(TM));
-              end
+            f_m1 <= '0;
+            if (f_t + 3'd1 == f_gn) begin
+              f_act <= 1'b0;
+              f_done_pulse <= 1'b1;
+            end else begin
+              f_t    <= f_t + 3'd1;
+              f_mrem <= f_mrem - CHB'(TM);
+              f_mv   <= mvalid(f_mrem - CHB'(TM));
             end
           end
         end
@@ -364,13 +379,15 @@ module cv8_engine
   typedef enum logic [1:0] {B_FREE, B_ENG, B_DRAIN} own_t;
   own_t        own [2];
 
+  // need: the instant takes a patch beat (tile 0's taps); with int16 weights a
+  // beat serves its tap's two instants and is popped at the second (odd) one
   logic need, adv, s_lastit, s_first, s_lastp, s_v0, s_v1, s_atpos;
-  assign s_atpos  = (s_pos < jq_n_pos);
+  assign s_atpos  = ({1'b0, s_pos} < jq_n_tap);
   assign need     = s_act && s_atpos && (s_g == 3'd0);
   assign adv      = s_act && (!need || pt_valid);
-  assign pt_ready = adv && need;
+  assign pt_ready = adv && need && (s_pos[0] || !jq_w16);
   assign s_first  = (s_pos == 6'd0);
-  assign s_lastp  = (s_pos + 6'd1 == jq_n_win);
+  assign s_lastp  = ({1'b0, s_pos} + 7'd1 == jq_n_win);
   assign s_v0     = (s_owa >= sd.ow_start);
   assign s_v1     = (s_owa + 13'd1 < sd.ow_end);
   assign s_lastit = s_lastp && (s_g + 3'd1 == sd.g_n) && (s_pair + 13'd1 == sd.n_pairs) &&
@@ -386,13 +403,13 @@ module cv8_engine
 
   // replay file: the window's patch beats, written at tile 0 (a cycle after
   // the issue, from the first patch register), read at tiles 1..G-1 — at
-  // least n_win >= 2 instants later
+  // least n_win >= 2 instants later (int16 weights: both instants of a tap)
   logic [PATCH_W-1:0] rf_rdata;
   logic [PATCH_W-1:0] pd [1:D_E];           // the patch root chain: pd[k] at I + k
   (* max_fanout = 64 *) logic rf_we_q;
   logic [5:0] rf_wa_q;
   always_ff @(posedge clk) begin
-    rf_we_q <= pt_ready;
+    rf_we_q <= adv && need;
     rf_wa_q <= s_pos;
   end
   for (genvar x = 0; x < PIX2; x++) begin : g_rf
@@ -546,7 +563,7 @@ module cv8_engine
 
   // weights: the address tree (one copy, then one per column and group)
   always_ff @(posedge clk) begin
-    wa1 <= {s_bank, s_g[1:0], s_khi, s_kwi};
+    wa1 <= {s_bank, s_g[1:0], jq_w16 ? s_pos : {s_khi, s_kwi}};
     wa_dl[1] <= wa1;
     for (int d = 2; d <= WSK; d++) wa_dl[d] <= wa_dl[d - 1];
     for (int m = 0; m < TM; m++) begin
@@ -707,14 +724,21 @@ module cv8_engine
 
   // The block shifts: each pixel's code rides in its patch column; from the
   // gated root (pd[2], I + 2) a delay line to I + SHT - 3, the one-hot 2^code
-  // at I + SHT - 2, NG copies at I + SHT - 1, one per chain at I + SHT.
+  // at I + SHT - 2, NG copies at I + SHT - 1, one per chain at I + SHT.  The
+  // high-plane instant of an int16 weight's tap adds 8 to the code (an int8
+  // x's code is 7 - δ <= 7: bit 3 is free); hi2 is the flag at I + 2.
+  logic hi1, hi2;
+  always_ff @(posedge clk) begin
+    hi1 <= jq_w16 && !s_pos[0];
+    hi2 <= hi1;
+  end
   logic [SCW-1:0] cdl [PIX2][SHT - 5];            // cdl[x][k] at I + 3 + k
   logic [SHW-1:0] sh0 [PIX2];
   (* keep = "true" *) logic [SHW-1:0] sh1 [PIX2][NG];
   (* keep = "true" *) logic [SHW-1:0] sh2 [PIX2][TMP];
   always_ff @(posedge clk) begin
     for (int x = 0; x < PIX2; x++) begin
-      cdl[x][0] <= pd[2][x * WW + TIC * XW +: SCW];
+      cdl[x][0] <= pd[2][x * WW + TIC * XW +: SCW] | {hi2, 3'b0};
       for (int k = 1; k < SHT - 5; k++) cdl[x][k] <= cdl[x][k - 1];
       sh0[x] <= SHW'(1) << cdl[x][SHT - 6];
       for (int g = 0; g < NG; g++) sh1[x][g] <= sh0[x];

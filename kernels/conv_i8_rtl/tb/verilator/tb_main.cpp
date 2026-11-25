@@ -18,9 +18,9 @@
 //     (bursts never cross 4 KiB, WLAST, at most the declared outstanding
 //     bursts), ap_done / interrupt behaviour.
 // Jobs outside the contract (a window past the line buffer, kh or kw > 7, a
-// padded accumulator row past 65 536 entries) and jobs with a zero size must
-// write nothing (the model's behaviour there is not defined, so no
-// oracle).
+// padded accumulator row past 65 536 entries; int16 weights with an int16 x,
+// depthwise or kh * kw > 32) and jobs with a zero size must write nothing (the
+// model's behaviour there is not defined, so no oracle).
 //
 // Usage:
 //   Vtb [--fixtures DIR] [--random N] [--seed S] [--timing fast|rand|slow]
@@ -28,7 +28,8 @@
 //       [--case-file F] [--only I,J,...] [--no-oracle] [--quiet] [--max-cycles N]
 //       [--trace FILE]
 //   --case-file reads one --case geometry per line (17 numbers — the 16th is
-//   fmt, b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16 — the y
+//   fmt, b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16, b3 / b4 y
+//   blocked along pixels / channels, b5 conv weights int16 — the y
 //   pattern's three optional, then an optional label; '#' comments).  --only
 //   runs the listed cases (0-based positions in the list built above).
 //   --no-oracle skips the oracle (cycle counts only: the protocol and
@@ -125,7 +126,8 @@ static bool in_contract(const Case& t) {
          (uint64_t)(t.kh - 1) * t.dh < 16 && (uint64_t)(t.kw - 1) * t.dw < 64 &&
          (uint64_t)t.ow * mt * 16 <= 65536 &&
          t.ycn % 16 == 0 && t.ycn <= 1280 && (!y_pattern(t) || t.n == 1 || (!t.ycs && !t.ycn)) &&
-         (!cv8_ycblk(t) || (!t.ycs && !t.ycn));            // a y blocked along channels: dense
+         (!cv8_ycblk(t) || (!t.ycs && !t.ycn)) &&           // a y blocked along channels: dense
+         cv8_w16_ok(t);                                     // int16 weights: int8 x, standard, <= 32 taps
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +239,8 @@ struct Tb {
   int U(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); }
 
   // random fill of the regions the job reads: x, the δ plane, the weights
-  // (zero in the padding lanes and positions), the parameter records — a shift
+  // (zero in the padding lanes and positions; int16 weights: full range, a
+  // tenth at the operand rule's corners), the parameter records — a shift
   // that puts y around its range (some outputs saturated, some rounded)
   void fill(Case& t) {
     const int xf = cv8_xfmt(t);
@@ -253,12 +256,24 @@ struct Tb {
       for (uint32_t c = (t.dwm ? m : 0); c < (t.dwm ? m + 1 : t.ic); c++)
         for (uint32_t khi = 0; khi < t.kh; khi++)
           for (uint32_t kwi = 0; kwi < t.kw; kwi++)
-            mem.wr8(t.wt + cv8_w_index(t, m, c, khi, kwi),
-                    (uint8_t)(int8_t)U(-127, 127));     // symmetric: the packed pair
+            if (cv8_w16(t) && !t.dwm) {
+              // the operand rule's corners: saturation and a low byte 0x80
+              static const int16_t corner[] = {-32768, -32767, -32641, -32640, -32639, -32638,
+                                               32767, 32766, 32640, 32639, 32638, -128, 128, 0x80,
+                                               -0x80 - 256, 0x7F80, -0x7F80};
+              const int mode = U(0, 9);
+              const int16_t v = mode == 0 ? corner[U(0, (int)(sizeof corner / sizeof *corner) - 1)]
+                              : mode == 1 ? (int16_t)((U(-128, 127) * 256) | 0x80)
+                              : (int16_t)U(-32768, 32767);
+              mem.wr16(t.wt + cv8_w_index(t, m, c, khi, kwi), (uint16_t)v);
+            } else {
+              mem.wr8(t.wt + cv8_w_index(t, m, c, khi, kwi),
+                      (uint8_t)(int8_t)U(-127, 127));   // symmetric: the packed pair
+            }
     const double xmag = xf == 2 ? (t.data_mode ? 18000.0 : 300.0)
                                 : (t.data_mode ? 70.0 : 14.0) * (xf == 1 ? 16.0 : 128.0);
     const double taps = (double)(t.dwm ? 1 : t.ic) * t.kh * t.kw;
-    const double amag = std::sqrt(std::max(1.0, taps)) * xmag * 73.0;
+    const double amag = std::sqrt(std::max(1.0, taps)) * xmag * (cv8_w16(t) ? 18900.0 : 73.0);
     const int cbits = cv8_yb(t) == 2 ? 15 : 7;
     const int s0 = std::max(0, (int)std::lround(std::log2(std::max(1.0, amag))) - cbits);
     const int bmode = U(0, 2);
@@ -568,6 +583,12 @@ static Case random_case(std::mt19937& rng) {
   // dense — with the y pattern, outside the contract (the job writes nothing)
   else if (!t.no_oracle && (!y_pattern(t) ? U(0, 3) == 0 : U(0, 15) == 0))
     t.fmt = t.fmt | 16;                                // with b2 (y int16): an int16 y, unblocked
+  // int16 conv weights (fmt b5): a quarter of the standard jobs with an int8
+  // x; a few outside the contract (an int16 x, depthwise, more than 32 taps)
+  if (!t.no_oracle) {
+    if (!t.dwm && (t.fmt & 3) != 2 && t.kh * t.kw <= 32 ? U(0, 3) == 0 : U(0, 19) == 0)
+      t.fmt |= 32;
+  }
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
     case 1:  t.xpad = (t.fmt & 3) == 2 ? (int16_t)U(0, 65535) : (int16_t)(((int)U(0, 255) - 128) * 128); break;

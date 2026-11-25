@@ -7,8 +7,10 @@
 // map plus fmt / xpad / d; int8 weights, two output channels per DSP; int8
 // (static or blocked) x, each pixel's 16-term sums shifted by its block's
 // 7 - δ, or an int16 x as two sweeps per channel tile (its high, then its low
-// bytes; §10.6); 40-bit accumulators, per-channel {bias, shift} records, int8
-// or int16 y — bit-exact with int8_spec.  ConvKernel8.v is the Verilog-2001
+// bytes; §10.6); or int16 weights (fmt b5, §11.5: P4) as two int8 planes per
+// tap, each tap two instants of the window (the high plane at 15 - δ);
+// 40-bit accumulators, per-channel {bias, shift} records, int8 or int16 y —
+// bit-exact with int8_spec.  ConvKernel8.v is the Verilog-2001
 // IP top level around it.
 //
 //   ctrl ─► config ─► sweep sequencer ─┬► x loader (gmem0) ─► column FIFO ─► patch producer ─┐
@@ -338,7 +340,8 @@ module cv8_core
   logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy;
   logic [31:0] q_ycs, q_ycn, q_ygs;
   logic [1:0]  q_xfmt;
-  logic        q_y16, q_yblk, q_ycblk;
+  logic        q_y16, q_yblk, q_ycblk, q_w16;
+  logic        w16_bad;                    // int16 weights outside their contract
   logic [15:0] q_xpad;
   logic [31:0] d_img, dy_img;
   logic [31:0] ma, mb, ma_q, mb_q, mp1, mp2, mp3;
@@ -396,7 +399,7 @@ module cv8_core
       T_PB: case (ci)
         4'd0: begin ma = q_in_ch;                  mb = in_hw;                end
         4'd1: begin ma = q_out_ch;                 mb = out_hw;               end
-        4'd2: begin ma = n_pos;                    mb = {25'b0, ic_tiles};    end
+        4'd2: begin ma = q_w16 ? {n_pos[30:0], 1'b0} : n_pos;  mb = {25'b0, ic_tiles};  end
         4'd3: begin ma = (q_in_ch + 32'd31) >> 5;  mb = in_hw;                end
         4'd4: begin ma = (q_out_ch + 32'd31) >> 5; mb = out_hw;               end
         default: ;
@@ -463,6 +466,11 @@ module cv8_core
                     // a y blocked along channels: dense
                     (!q_ycblk || (q_ycs == '0 && q_ycn == '0));
 
+  // int16 conv weights (fmt b5): an int8 x, standard, kh * kw <= W16_MAXPOS (n_pos
+  // holds from T_PA's cycle 10, so the register is valid in T_PB)
+  always_ff @(posedge clk)
+    w16_bad <= q_w16 && ((q_xfmt == 2'd2) || q_dwm || (n_pos > 32'(W16_MAXPOS)));
+
   // the registers, taken every cycle while idle: the job runs on the values
   // of the ap_start cycle (the enable is a state bit, not a function of
   // ap_start — it reaches several hundred registers)
@@ -475,6 +483,7 @@ module cv8_core
       q_ycblk <= r_fmt[4] && !r_fmt[3] && !r_fmt[2];
       q_xfmt <= (r_fmt[1:0] == 2'd3) ? 2'd2 : r_fmt[1:0];
       q_y16  <= r_fmt[2];
+      q_w16  <= r_fmt[5];
       q_xpad <= r_xpad[15:0];
       {q_batch, q_in_ch, q_in_h, q_in_w} <= {r_batch, r_in_ch, r_in_h, r_in_w};
       {q_out_ch, q_out_h, q_out_w}       <= {r_out_ch, r_out_h, r_out_w};
@@ -529,7 +538,7 @@ module cv8_core
             4'd7: d_img <= mp3;
             4'd8: begin
               dy_img <= mp3;
-              if (contract && reach_h < 32'(LBR) && reach_w < 32'(LBC) &&
+              if (contract && !w16_bad && reach_h < 32'(LBR) && reach_w < 32'(LBC) &&
                   row_words <= 32'(ACCN / TM)) begin
                 dv_start <= 1'b1;
                 {dv_pend0, dv_pend1, dv_pend2} <= 3'b111;
@@ -612,13 +621,15 @@ module cv8_core
   // is wires; the four fields computed from them are registered at j_ld (a
   // cycle ahead of T_SEQ: ci counts up in T_PC).
   logic        j_ld;
-  logic [5:0]  j_n_win;
+  logic [6:0]  j_n_win, j_wpos;
   logic [3:0]  j_dw_words;
   logic [31:0] j_y_cs, j_y_cs16;
   always_ff @(posedge clk) j_ld <= (tstate == T_PC) && (ci == 4'd7);
   always_ff @(posedge clk) begin
     if (j_ld) begin
-      j_n_win    <= (n_pos[5:0] < 6'd2) ? 6'd2 : n_pos[5:0];
+      // int16 weights: each tap's two planes are two instants of the window
+      j_n_win    <= q_w16 ? {n_pos[5:0], 1'b0} : ((n_pos[5:0] < 6'd2) ? 7'd2 : {1'b0, n_pos[5:0]});
+      j_wpos     <= q_w16 ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};
       j_dw_words <= 4'((7'(n_pos[5:0]) + 7'd15) >> 4);   // 7 bits: 49 + 15 overflows 6
       j_y_cs     <= (q_ycs != '0) ? q_ycs : out_hw;
       j_y_cs16   <= {((q_ycs != '0) ? q_ycs[27:0] : out_hw[27:0]), 4'b0};
@@ -626,7 +637,7 @@ module cv8_core
   end
   always_comb begin
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
-    j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;
+    j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;  j.w16 = q_w16;
     j.d_img = d_img;
     j.yblk = q_yblk;  j.ycblk = q_ycblk;  j.dy_w = q_dy;  j.dy_img = dy_img;
     j.batch = q_batch;  j.in_ch = q_in_ch;  j.in_h = q_in_h;  j.in_w = q_in_w;
@@ -642,6 +653,7 @@ module cv8_core
     j.ic_tiles    = ic_tiles;
     j.n_pos       = n_pos[5:0];
     j.n_win       = j_n_win;
+    j.wpos        = j_wpos;
     j.reach_h     = reach_h[3:0];
     j.row_words   = row_words[12:0];
     j.per_m_words = pmw[12:0];
@@ -797,7 +809,7 @@ module cv8_core
                 s_ct    <= s_ct + 7'd1;
                 s_xct   <= s_xct + {j.in_hw[27:0], 4'b0};
                 if (s_ct[0]) s_dct <= s_dct + j.in_hw;   // two tiles to a δ block
-                s_cwo   <= s_cwo + (j.dwm ? {24'b0, j.dw_words, 4'b0} : {26'b0, j.n_pos});
+                s_cwo   <= s_cwo + (j.dwm ? {24'b0, j.dw_words, 4'b0} : {25'b0, j.wpos});
                 s_chrem <= s_chrem - CHB'(TIC);
               end else begin
                 s_lo    <= 1'b0;

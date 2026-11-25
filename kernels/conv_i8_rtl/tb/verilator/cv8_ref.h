@@ -10,6 +10,9 @@
 //
 //   x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16)
 //         xpad for a tap outside the input
+//   w   = the int8 weight, or (fmt b5, INT8_PLAN §11.5) the int16 weight as
+//         int8_spec.w16_operand reads it: saturated to [−32 639, 32 639], a low byte
+//         0x80 read one higher
 //   acc = bias + Σ_taps x' · w            (40 bits, wrapping)
 //   y   = sat(rne(acc / 2^s))             (per output channel; int8 or int16)
 //   blocked y (fmt b3): per 32 pixels of a channel the largest d in [0, 7] at which
@@ -19,7 +22,8 @@
 //   at dy + (ni * ceil(oc / 32) + c / 32) * oh * ow + pixel
 //
 // Layouts: x NCHW (int8 or int16); the δ plane [N][ceil(C/32)][H][W] bytes;
-// weights int8 [out_ch][ic_tiles][kh][kw][16] (depthwise [out_ch][roundup(kh·kw, 16)]);
+// weights int8 [out_ch][ic_tiles][kh][kw][16] (depthwise [out_ch][roundup(kh·kw, 16)]),
+// or int16 in the standard layout (2-byte little-endian elements: two words a position);
 // parameters 8 bytes per output channel {int32 bias, uint8 shift}; y NCHW with
 // the y channel pattern, int8 or int16.
 // ---------------------------------------------------------------------------
@@ -34,7 +38,8 @@ struct Cv8Job {
   uint32_t sh = 1, sw = 1, dh = 1, dw = 1, pt = 0, pl = 0, dwm = 0;
   uint32_t ycs = 0, ycn = 0, ygs = 0;      // the y channel pattern; 0 0 0 = dense NCHW
   uint32_t fmt = 0;                         // b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16,
-                                            // b3 / b4 y blocked along pixels / channels
+                                            // b3 / b4 y blocked along pixels / channels,
+                                            // b5 conv weights int16
   int32_t  xpad = 0;                        // 16-bit, the widened padding value
   uint64_t x = 0, wt = 0, b = 0, y = 0, d = 0, dy = 0;   // byte addresses
 };
@@ -45,15 +50,31 @@ inline uint32_t cv8_yb(const Cv8Job& t) { return (t.fmt & 4) ? 2 : 1; }
 inline bool cv8_yblk(const Cv8Job& t) { return (t.fmt & 8) && !(t.fmt & 4); }
 inline uint64_t cv8_nyb(const Cv8Job& t) { return ((uint64_t)t.oh * t.ow + 31) / 32; }   // blocks per plane
 inline bool cv8_ycblk(const Cv8Job& t) { return (t.fmt & 16) && !(t.fmt & 8) && !(t.fmt & 4); }
+inline bool cv8_w16(const Cv8Job& t) { return (t.fmt & 32) != 0; }
+// int16 weights inside their contract: an int8 x, standard, kh * kw <= 32
+inline bool cv8_w16_ok(const Cv8Job& t) {
+  return !cv8_w16(t) || (cv8_xfmt(t) != 2 && !t.dwm && t.kh * t.kw <= 32);
+}
+inline uint32_t cv8_wb(const Cv8Job& t) { return cv8_w16(t) && !t.dwm ? 2 : 1; }   // weight bytes
 inline uint32_t cv8_ic_tiles(uint32_t ic) { return (ic + 15) / 16; }
 inline uint32_t cv8_nb(uint32_t ic) { return (ic + 31) / 32; }
-inline uint64_t cv8_per_m(const Cv8Job& t) { return (uint64_t)t.kh * t.kw * cv8_ic_tiles(t.ic) * 16; }
+inline uint64_t cv8_per_m(const Cv8Job& t) {
+  return (uint64_t)t.kh * t.kw * cv8_ic_tiles(t.ic) * 16 * cv8_wb(t);
+}
 inline uint64_t cv8_dw_stride(const Cv8Job& t) { return ((uint64_t)t.kh * t.kw + 15) / 16 * 16; }
 inline uint64_t cv8_w_bytes(const Cv8Job& t) { return t.dwm ? t.oc * cv8_dw_stride(t) : t.oc * cv8_per_m(t); }
-// byte index of weight (m, c, khi, kwi) (c: the input channel; depthwise: c = m, unused)
+// byte index of weight (m, c, khi, kwi) (c: the input channel; depthwise: c = m, unused);
+// an int16 weight's low byte
 inline uint64_t cv8_w_index(const Cv8Job& t, uint32_t m, uint32_t c, uint32_t khi, uint32_t kwi) {
   if (t.dwm) return (uint64_t)m * cv8_dw_stride(t) + khi * t.kw + kwi;
-  return (uint64_t)m * cv8_per_m(t) + (uint64_t)(c / 16) * t.kh * t.kw * 16 + (khi * t.kw + kwi) * 16 + c % 16;
+  return (uint64_t)m * cv8_per_m(t) +
+         ((uint64_t)(c / 16) * t.kh * t.kw * 16 + (khi * t.kw + kwi) * 16 + c % 16) * cv8_wb(t);
+}
+// int8_spec.w16_operand: the int16 conv weight as the kernel reads it (its planes
+// hi = (w + 128) >> 8 and lo = w - 256 hi both in [-127, 127])
+inline int64_t cv8_w16_operand(int16_t w) {
+  int64_t v = std::min<int64_t>(32639, std::max<int64_t>(-32639, w));
+  return ((v & 0xFF) == 0x80) ? v + 1 : v;
 }
 inline bool cv8_y_pattern(const Cv8Job& t) { return t.ycs || t.ycn || t.ygs; }
 // element offset of image ni's channel c: (c mod y_cn) * y_cs + (c div y_cn) * y_gs
@@ -82,7 +103,7 @@ template <class Mem>
 void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                    std::vector<uint8_t>* dout = nullptr) {
   const int xf = cv8_xfmt(t);
-  const bool y16 = (t.fmt & 4) != 0;
+  const bool y16 = (t.fmt & 4) != 0, w16 = cv8_w16(t) && !t.dwm;
   const uint64_t hw = (uint64_t)t.h * t.w, ohw = (uint64_t)t.oh * t.ow;
   out.assign((size_t)t.n * t.oc * ohw, 0);
   const bool yblk = cv8_yblk(t), ycblk = cv8_ycblk(t);
@@ -136,7 +157,9 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                 const int64_t iw = (int64_t)ox * t.sw - t.pl + (int64_t)kwi * t.dw;
                 const int64_t xv = (ih < 0 || ih >= t.h || iw < 0 || iw >= t.w)
                     ? xpad : xs[((uint64_t)ni * t.ic + c) * hw + (uint64_t)ih * t.w + iw];
-                const int64_t wv = (int8_t)mem.rd8(t.wt + cv8_w_index(t, m, c, khi, kwi));
+                const uint64_t wa = t.wt + cv8_w_index(t, m, c, khi, kwi);
+                const int64_t wv = w16 ? cv8_w16_operand((int16_t)(mem.rd8(wa) | (mem.rd8(wa + 1) << 8)))
+                                       : (int64_t)(int8_t)mem.rd8(wa);
                 acc += xv * wv;
               }
           accs[(size_t)m * ohw + (uint64_t)oy * t.ow + ox] = cv8_wrap40(acc);

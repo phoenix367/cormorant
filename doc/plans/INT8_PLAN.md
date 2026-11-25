@@ -2226,11 +2226,45 @@ The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
    scheduler's and the study's W8A16 (done 2026-11-25);
 2. ConvKernel8's int16-weight mode: the weight loader's planes and clamp, two sweeps
    per channel tile with codes `7 − δ` and `15 − δ`, the one-hot grown to 16 bits; the
-   oracle, fixtures, random jobs, timing;
+   oracle, fixtures, random jobs, timing (done 2026-11-25, below: the planes interleaved
+   in one window instead of two sweeps);
 3. the scheduler: the prefill linears in swapped roles on ConvKernel8 (the activation the
    int16 conv weight, the LLM weight the blocked int8 x with its δ per feature, one
    record shift), sharing the decode GEMV's weight bytes where the image allows;
 4. the block design, then the board (`llm_board.py`).
+
+**Sub-step 2: ConvKernel8's int16 conv weights (2026-11-25).**
+[CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md):
+- **The contract:** fmt b5 = conv weights int16, in the standard layout at 2 bytes an
+  element (two 16-byte words a position).  Only with an int8 x (static or blocked), a
+  standard conv and kh · kw ≤ 32; a job outside that writes nothing.  The y modes, the
+  records and the padding are unchanged; the register map too (the driver is unchanged).
+- **The arithmetic** is `w16_operand`'s: acc = bias + Σ w16_operand(w) · x' (40 bits,
+  wrapping), then the usual requantization.  The weight loader applies the rule per lane
+  on the bytes and writes a position's two planes as two cache positions.
+- **One window, not two sweeps.**  Each tap is two instants of the window: its high
+  plane at code 15 − δ, then its low plane at 7 − δ (the high instant ORs 8 into the
+  code; the one-hot grew to 16 bits).  One patch beat serves both instants.
+  - Two sweeps would have needed the low sweep next to its high one for the weight slab
+    they share (the int16 x's order runs all of a tile's high sweeps first), a line-buffer
+    replay with the chunk height capped for it, and the slab protocol changed.
+  - One window stores each window's sums once and has no accumulator round trip.
+  - Its sums are the same sums in another order, of a 40-bit accumulator that wraps: the
+    same arithmetic, bit for bit.
+- **Speed** (Verilator, ideal memory, blocked x, int16 y):
+  - the 576 → 576 linear over 256 tokens (1 × 4 kernel): 169 553 → 335 694 cycles (1.98×,
+    253 MAC/cycle);
+  - with kw = 1: 334 984 → 335 002, as int8 weights (that window was half idle before);
+  - 576 → 1536 and 1536 → 576: 1.98× and 1.99×.
+- **Area and timing:** 300 MHz out of context on the first run (WNS +0.015 ns), 18.6 k
+  LUT (+0.4 k), 30.7 k FF (+0.3 k); BRAM, URAM and DSPs unchanged.
+- **Verified:**
+  - 10 new fixtures from `int8_spec`, with the operand rule's corners planted: P4's
+    linears (kw 1 / 2 / 4, blocked and static x, int8 / int16 / blocked y), a 3 × 3 conv
+    with padding, a 5 × 6 window, three raw ones;
+  - 5 400 random jobs, about 12 % with int16 weights;
+  - the DSP48E2 check with codes 0–15;
+  - the 28 earlier fixtures unchanged, and every existing mode at its earlier cycles.
 
 ## Sources
 

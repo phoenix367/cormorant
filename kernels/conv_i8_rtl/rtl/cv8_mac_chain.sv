@@ -15,7 +15,9 @@
 //
 // sh is the one-hot 2^code of the pixel's block shift (int8_spec: the block
 // sum enters the accumulator shifted left by DELTA_MAX - δ; a W8A16 sweep's
-// high bytes by 8, its low bytes by 0).  With weights in [-127, 127] and
+// high bytes by 8, its low bytes by 0; an int16 weight's high plane by
+// 15 - δ, its low plane by 7 - δ — sh up to 2^15 on the 18-bit signed B
+// port, the product within 2^34).  With weights in [-127, 127] and
 // patch lanes in [-128, 128] every product is within ±16 256, so the 16
 // products of a field fit FIELD = 19 bits (int8_spec.unpack): both sums are
 // exact.  The fields are taken apart by the accumulating DSPs' pre-adders —

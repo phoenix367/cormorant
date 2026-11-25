@@ -6,8 +6,9 @@
 // (doc/plans/INT8_PLAN.md §10.3, §10.6): int8 weights, two output channels
 // per DSP48E2; int8 (static or blocked) activations, each 16-term block sum
 // shifted by its block's 7 - δ, or int16 activations as two sweeps of byte
-// halves; 40-bit accumulators, per-channel {bias, shift} records, int8 or
-// int16 outputs.
+// halves; or int16 weights (§11.5, P4) as two int8 planes per tap, the high
+// one at 15 - δ; 40-bit accumulators, per-channel {bias, shift} records, int8
+// or int16 outputs.
 //
 // The tile constants are the platform's kernels.conv bounds (platforms/kv260.json;
 // CMakeLists.txt checks them at configure time).  The AXI limits are the HLS
@@ -46,8 +47,13 @@ package cv8_pkg;
 
   // weight cache: per column, 2 banks x MPG tiles x WC_POS positions
   localparam int WC_ROW   = 8;         // >= MAXK
-  localparam int WC_POS   = 64;        // >= MAXK * WC_ROW
+  localparam int WC_POS   = 64;        // >= MAXK * WC_ROW, and >= 2 * W16_MAXPOS
   localparam int WC_WORDS = 2 * MPG * WC_POS;
+
+  // int16 conv weights (fmt b5, INT8_PLAN §11.5): a tap's two planes are two
+  // cache positions and two instants of the window, so kh * kw <= W16_MAXPOS
+  localparam int W16_MAXPOS = 32;
+  localparam int MAXWIN     = 2 * W16_MAXPOS;   // the longest window (>= MAXK * MAXK)
 
   localparam int DSEG = 256;           // drain segment (pixels per channel run)
 
@@ -56,6 +62,7 @@ package cv8_pkg;
     logic [WA-1:0] x_w, w_w, b_w, y_w, d_w; // 16-byte word addresses (b: the parameter records, d: the δ plane)
     logic [1:0]  xfmt;                 // 0 int8 static, 1 int8 blocked, 2 int16
     logic        x16, y16;             // x / y are int16
+    logic        w16;                  // conv weights int16 (fmt b5): two planes per tap, one window
     logic        yblk;                 // y int8 in blocks of 32 pixels (step 2a), its δ plane at dy_w
     logic        ycblk;                // y int8 in blocks of 32 channels (step 2b), its δ plane at dy_w
     logic [31:0] dy_img;               // the latter's δ bytes of one image: ceil(out_ch / 32) * out_hw
@@ -71,10 +78,11 @@ package cv8_pkg;
     logic [6:0]  m_tiles;              // ceil(out_ch / TM)
     logic [6:0]  ic_tiles;             // ceil(in_ch / TIC)
     logic [5:0]  n_pos;                // kh * kw
-    logic [5:0]  n_win;                // max(n_pos, 2)
+    logic [6:0]  n_win;                // instants per window: max(n_pos, 2), 2 * n_pos with int16 weights
+    logic [6:0]  wpos;                 // weight words per (output channel, tile): n_pos, 2 * n_pos (w16)
     logic [3:0]  reach_h;              // (kh - 1) * dh  (< LBR)
     logic [12:0] row_words;            // out_w * m_tiles accumulator words per output row
-    logic [12:0] per_m_words;          // weight words per output channel (standard): n_pos * ic_tiles
+    logic [12:0] per_m_words;          // weight words per output channel (standard): wpos * ic_tiles
     logic [3:0]  dw_words;             // ceil(kh * kw / 16) words per channel (depthwise)
     // the y channel pattern (RPU_PLAN §13.2): channel c of the output starts at
     // (c mod y_cn) * y_cs + (c div y_cn) * y_gs elements; dense when the
@@ -129,8 +137,9 @@ package cv8_pkg;
   localparam int FIELD = 19;
   localparam int XW    = 9;            // a patch lane: an int8 x, or a byte half of an int16 x
                                       // (the high half rounded: x[15:8] + x[7], in [-128, 128])
-  localparam int SCW   = 4;            // a pixel's shift code: its block sum enters at 2^code (0..8)
-  localparam int SHW   = 9;            // the code as a one-hot multiplier
+  localparam int SCW   = 4;            // a pixel's shift code: its block sum enters at 2^code (0..15:
+                                      // an int8 x 7 - δ, its high weight plane 15 - δ; an int16 x 8 / 0)
+  localparam int SHW   = 16;           // the code as a one-hot multiplier (the 18-bit B port takes 2^15)
   localparam int COLW  = TIC * XW + 3; // an input column from the x loader: TIC lanes, its δ
   localparam int PXW   = TIC * XW + SCW;   // a pixel's patch column: TIC lanes, its shift code
 

@@ -12,6 +12,14 @@
 // requested when the vector FIFO has room for all of it, so RREADY stays
 // high.  Out come TIC-lane int8 vectors (standard) or 16-position beats
 // (depthwise): every beat is one entry.
+//
+// int16 weights (fmt b5, doc/plans/INT8_PLAN.md §11.5): a position is two
+// beats, lanes 0-7 and 8-15 (2-byte little-endian elements), and the run the
+// channel's 2 * n_pos.  Each weight is read as int8_spec.w16_operand does
+// (saturated to [-32 639, 32 639], a low byte 0x80 read one higher) and split
+// into its planes (w16_planes: hi = w[15:8] + w[7], lo = w[7:0], both in
+// [-127, 127]); the position's two beats become its two entries, the high
+// plane, then the low one — still one entry per beat.
 // ---------------------------------------------------------------------------
 module cv8_wload
   import cv8_pkg::*;
@@ -43,9 +51,10 @@ module cv8_wload
   localparam int FW = $clog2(FD) + 1;
   localparam int OW = $clog2(W_OUTS) + 1;
 
-  // a standard run (one beat per kernel position) is one burst unless it crosses 4 KiB
-  if (W_BURST < MAXK * MAXK) begin : g_burst_check
-    $error("cv8_wload: W_BURST must hold a run of MAXK * MAXK words");
+  // a standard run (one beat per kernel position, two with int16 weights) is
+  // one burst unless it crosses 4 KiB
+  if (W_BURST < MAXK * MAXK || W_BURST < MAXWIN) begin : g_burst_check
+    $error("cv8_wload: W_BURST must hold a run of MAXK * MAXK (2 * W16_MAXPOS) words");
   end
 
   // ---- runs -------------------------------------------------------------------------
@@ -107,7 +116,7 @@ module cv8_wload
         s_nruns  <= (nrem >= CHB'({sq.g_n, 4'b0})) ? {4'b0, sq.g_n, 4'b0} : 11'(nrem);
         s_waddr  <= j.w_w + WA'(sq.w_off);
         s_stride <= j.dwm ? {9'b0, j.dw_words} : j.per_m_words;
-        s_len    <= j.dwm ? {4'b0, j.dw_words} : {2'b0, j.n_pos};
+        s_len    <= j.dwm ? {4'b0, j.dw_words} : {1'b0, j.wpos};
       end
       if (issue) begin
         arvalid  <= 1'b1;
@@ -150,12 +159,56 @@ module cv8_wload
   end
 
   // the beat through a register into the FIFO: the credits reserved its room
-  // when the run was requested
+  // when the run was requested.  int16 weights: a position's first beat (d_b
+  // even: lanes 0-7) is held as its planes; at its second the high plane's
+  // entry is pushed, the low plane's the cycle after (the next first beat
+  // pushes nothing, so the FIFO still takes at most one entry a cycle).
+  localparam int HL = TIC / 2;             // int16 lanes per beat
+  function automatic logic [15:0] w16_split(input logic [15:0] w);   // {hi, lo}
+    logic [7:0] h, l;
+    h = w[15:8];
+    l = w[7:0];
+    if (h == 8'h7F && l[7])          return {8'h7F, 8'h7F};   // >= 32 640: 32 639
+    else if (h == 8'h80 && l <= 8'h80) return {8'h81, 8'h81}; // <= -32 640: -32 639
+    else return {h + {7'b0, l[7]}, (l == 8'h80) ? 8'h81 : l};  // a low byte 0x80 read one higher
+  endfunction
+
+  logic          jw16;                     // the job's weights are int16 (stable while it runs)
+  logic [HL*WLW-1:0] hold_hi, hold_lo;     // a position's first beat: its planes
+  logic [HL*WLW-1:0] bh, bl;               // this beat's planes
+  logic          lo_pend;                  // the low plane's entry is next
+  logic [TIC*WLW-1:0] lo_q;
+  always_comb begin
+    for (int i = 0; i < HL; i++) begin
+      logic [15:0] hl;
+      hl = w16_split(rdata[16 * i +: 16]);
+      bh[WLW * i +: WLW] = hl[15:8];
+      bl[WLW * i +: WLW] = hl[7:0];
+    end
+  end
+
   logic          push_q;
   logic [TIC*WLW-1:0] push_data_q;
   always_ff @(posedge clk) begin
-    push_q      <= rvalid && !rst;
-    push_data_q <= rdata;
+    jw16 <= j.w16;
+    if (rst) begin
+      push_q  <= 1'b0;
+      lo_pend <= 1'b0;
+    end else if (!jw16) begin
+      push_q  <= rvalid;
+      lo_pend <= 1'b0;
+    end else begin
+      push_q  <= (rvalid && d_b[0]) || lo_pend;
+      lo_pend <= rvalid && d_b[0];
+    end
+    if (!jw16) push_data_q <= rdata;
+    else if (rvalid && d_b[0]) push_data_q <= {bh, hold_hi};
+    else                        push_data_q <= lo_q;
+    if (rvalid && !d_b[0]) begin
+      hold_hi <= bh;
+      hold_lo <= bl;
+    end
+    if (rvalid && d_b[0]) lo_q <= {bl, hold_lo};
   end
 
   logic fifo_in_ready;
@@ -166,7 +219,7 @@ module cv8_wload
   );
   assign fifo_pop = wv_valid && wv_ready;
 
-  assign idle = !s_act && !s_ld && !arvalid && (outs == '0) && !push_q && !wv_valid;
+  assign idle = !s_act && !s_ld && !arvalid && (outs == '0) && !push_q && !lo_pend && !wv_valid;
 
   logic unused;
   assign unused = fifo_in_ready ^ ^fifo_n ^ ^run_n ^ ^j ^ ^sq;

@@ -12,7 +12,8 @@ enable_testing()
 # ---------------------------------------------------------------------------
 # ConvKernel8 — the 8-bit ConvKernel of the 8-bit configuration
 # (doc/plans/INT8_PLAN.md §10.3): a fork of kernels/conv_rtl at 512 MAC/cycle
-# with int8 weights, int8 (static or blocked) or int16 x widened as it loads,
+# with int8 weights (or int16 ones as two int8 planes, §11.5), int8 (static or
+# blocked) or int16 x widened as it loads,
 # 40-bit accumulators, per-channel {bias, shift} records, int8 or int16 y.
 # Its reference is inference-scheduler/src/int8_spec.py: the fixtures
 # (scripts/gen_fixtures.py) and the testbench's C++ oracle (tb/verilator/cv8_ref.h).

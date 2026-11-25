@@ -6,8 +6,10 @@
 (inference-scheduler/src/int8_spec.py; doc/plans/INT8_PLAN.md §10.3):
 hw/test_data/conv_i8_test_data/manifest.txt + test_NN_{x,d,w,b,y}.hex — the DDR
 images of a job's regions (x, the δ plane of a blocked x, the int8 weights in
-their layout, the per-channel parameter records) and y as int8_spec computes it:
-``matmul`` / ``matmul_w8a16`` over the im2col (blocks of 32 channels per tap),
+their layout — or int16 weights, fmt b5, INT8_PLAN §11.5 — the per-channel parameter
+records) and y as int8_spec computes it:
+``matmul`` / ``matmul_w8a16`` over the im2col (blocks of 32 channels per tap; int16
+weights read as ``w16_operand``),
 ``requant`` per output channel — or, for a y blocked along pixels (fmt b3),
 ``requant_blocked`` over each channel's pixels, its block shifts in dy.hex
 ([N][out_ch][pixels / 32]; the job writes block b of a plane at dy + e / 32), or for
@@ -23,14 +25,17 @@ may be short).  Manifest, one line per case:
   idx batch in_ch in_h in_w out_ch out_h out_w kh kw sh sw dh dw pt pl fmt is_dw
       y_cs y_cn y_gs xpad label
 (fmt b1:0 x 0 int8 / 1 int8 blocked / 2 int16, b2 y int16, b3 / b4 y blocked along pixels /
-channels; xpad the widened
+channels, b5 conv weights int16; xpad the widened
 padding value; y.hex holds y dense NCHW, the job writes it with the y channel
 pattern y_cs / y_cn / y_gs when they are set).
 
 Most cases are layers as the studies build them — float weights through
 encode_weights, the input through block_round_float (blocks of 32 channels
 per pixel), the output exponent from the result's range, shift = g - f_out —
-and one is raw integers: every shift 0..39, ties, saturation.
+and one is raw integers: every shift 0..39, ties, saturation.  The int16-weight
+cases (P4: an LLM linear in swapped roles, the activation the conv weight at one
+exponent) plant the operand rule's corners among the weights (saturation, a low
+byte 0x80).
 """
 import argparse
 import importlib.util
@@ -49,6 +54,11 @@ _spec.loader.exec_module(s8)
 
 XI8, XI8B, XI16 = 0, 1, 2
 XPAD_OFFSET = -128 << 7                    # an offset (unsigned) tensor's padding, widened
+# int16 conv weights: the operand rule's corners (int8_spec.w16_operand: saturation to
+# ±32 639, a low byte 0x80 read one higher)
+W16_CORNERS = np.array([-32768, -32767, -32641, -32640, -32639, -32638, -32513,
+                        32767, 32766, 32641, 32640, 32639, 32638, 32513,
+                        -384, -128, 128, 384, 0x7F80, -0x7F80, 0x4080, -0x4080, 0, 1, -1])
 
 
 def out_dim(n, p0, p1, k, d, s):
@@ -71,6 +81,31 @@ def w_image(wq, dwm, kh, kw):
     img[:, :ic] = wq
     img = img.reshape(oc, nt, 16, kh, kw).transpose(0, 1, 3, 4, 2)
     return (img.reshape(-1) & 0xFF).astype(np.uint8)
+
+
+def w_image16(wq, kh, kw):
+    """the int16 weight image (fmt b5): the standard layout [oc][ic_tiles][kh][kw][16] of
+    2-byte little-endian elements — two 16-byte words a position, lanes 0-7 then 8-15."""
+    oc, ic = wq.shape[:2]
+    nt = (ic + 15) // 16
+    img = np.zeros((oc, nt * 16, kh, kw), dtype=np.int64)
+    img[:, :ic] = wq
+    img = img.reshape(oc, nt, 16, kh, kw).transpose(0, 1, 3, 4, 2)
+    return (img.reshape(-1) & 0xFFFF).astype("<u2").view(np.uint8)
+
+
+def plant_corners(rng, wq, frac):
+    """a fraction of the int16 weights replaced by the operand rule's corners and values
+    with a low byte 0x80."""
+    w = wq.copy().reshape(-1)
+    k = max(len(W16_CORNERS), int(frac * w.size))
+    pos = rng.choice(w.size, size=min(k, w.size), replace=False)
+    vals = rng.choice(W16_CORNERS, size=len(pos))
+    half = rng.integers(0, 2, size=len(pos)) == 1             # half of them: any byte, then 0x80
+    vals[half] = (rng.integers(-128, 128, size=int(half.sum())) << 8) | 0x80
+    vals[:len(W16_CORNERS)] = W16_CORNERS                       # every corner at least once
+    w[pos] = vals
+    return w.reshape(wq.shape)
 
 
 def records(bias, shift):
@@ -145,6 +180,11 @@ def conv_spec(c):
             xd = 0
         wk = np.zeros((kh, kw, cp, oc), dtype=np.int64)
         wk[:, :, :ic] = wq.transpose(2, 3, 1, 0)
+        if c.get("w16"):
+            # int16 conv weights as the kernel reads them; matmul stays exact in float64
+            # (every partial sum below K * 2^14 * 2^15 < 2^53)
+            assert kh * kw * cp < 1 << 24
+            wk = s8.w16_operand(wk)
         acc, g = s8.matmul(cols.reshape(n * oh * ow, kh * kw * cp), fx, xd,
                            wk.reshape(kh * kw * cp, oc), fw, bias_acc=c["bias"])
     return acc.reshape(n, oh, ow, oc).transpose(0, 3, 1, 2), g
@@ -152,7 +192,7 @@ def conv_spec(c):
 
 def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, dwm=False,
                xfmt=XI8B, y16=False, unsigned=False, ypat=None, raw=False, yblk=False,
-               ycblk=False):
+               ycblk=False, w16=False, corners=0.03, xpad=None):
     kh, kw = (k, k) if isinstance(k, int) else k
     sh, sw = (s, s) if isinstance(s, int) else s
     dh, dw = (d, d) if isinstance(d, int) else d
@@ -164,11 +204,19 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         ic = oc
     c = dict(label=label, n=n, ic=ic, h=h, w=w, oc=oc, kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw,
              pt=pt, pl=pl, oh=oh, ow=ow, dwm=int(dwm), xfmt=xfmt, y16=y16, xpad=0, ypat=ypat,
-             yblk=yblk, ycblk=ycblk)
+             yblk=yblk, ycblk=ycblk, w16=w16)
+    if w16 and (dwm or xfmt == XI16 or kh * kw > 32 or unsigned):
+        # (an offset x's 128 * sum(w) * 2^7 would not fit the int32 bias)
+        raise ValueError(f"{label}: int16 weights need a signed int8 x, a standard conv, kh * kw <= 32")
+    if xpad is not None:                       # an int8 x's padding byte, widened (raw cases)
+        c["xpad"] = int(xpad)
     lo, hi = (-32768, 32767) if y16 else (-128, 127)
     taps = kh * kw * (1 if dwm else ic)
-    if raw:
+    if raw and w16:                            # full-range int16 weights, the corners planted
+        c["wq"] = plant_corners(rng, rng.integers(-32768, 32768, size=(oc, ic, kh, kw)), corners)
+    elif raw:
         c["wq"] = rng.integers(-127, 128, size=(oc, 1 if dwm else ic, kh, kw))
+    if raw:
         c["f_w"] = np.zeros(oc, dtype=np.int64)
         c["f_x"] = 0
         if xfmt == XI16:
@@ -185,8 +233,15 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         return c
     wf = rng.standard_normal((oc, 1 if dwm else ic, kh, kw)) * (0.6 / np.sqrt(taps)) \
         * rng.uniform(0.3, 3.0, size=(oc, 1, 1, 1))
-    c["wq"], c["f_w"] = s8.encode_weights(wf.reshape(oc, -1), axis=0)
-    c["wq"] = c["wq"].reshape(wf.shape)
+    if w16:
+        # P4's conv weight: an int16 activation at one exponent (the producers' e16), the
+        # corners planted
+        fw0 = s8.base_exponent(float(np.abs(wf).max())) + 8
+        c["wq"] = plant_corners(rng, np.clip(s8.rne_float(wf * 2.0 ** fw0), -32768, 32767), corners)
+        c["f_w"] = np.full(oc, fw0, dtype=np.int64)
+    else:
+        c["wq"], c["f_w"] = s8.encode_weights(wf.reshape(oc, -1), axis=0)
+        c["wq"] = c["wq"].reshape(wf.shape)
     xf = rng.standard_normal((n, ic, h, w)) * np.exp(rng.standard_normal((n, ic, 1, 1)) * 0.7)
     if unsigned:
         xf = np.abs(xf)
@@ -291,6 +346,27 @@ def build(rng):
     a(build_case(rng, "dw3x3_i8b_ycblk_48", oc=48, h=10, w=9, dwm=True, ycblk=True))
     a(build_case(rng, "3x3_i8_ycblk_24_segments", ic=16, oc=24, h=20, w=24, xfmt=XI8, ycblk=True))
     a(build_case(rng, "batch2_3x3s2_i8b_ycblk_36", n=2, ic=20, oc=36, h=9, w=9, s=2, ycblk=True))
+    # int16 conv weights (fmt b5, INT8_PLAN §11.5, P4): LLM linears in swapped roles —
+    # the activation [T][K] the conv weight (out_ch = tokens), the LLM weight's image x
+    # (in_ch = K / kw, a 1 x kw kernel at stride (1, kw)) — then a 3 x 3 conv with
+    # padding, the longest window (30 taps) and raw integers (one with a padding value)
+    a(build_case(rng, "p4_1x4_i8b_w16_y16_576", ic=144, oc=48, h=2, w=4 * 64, k=(1, 4), s=(1, 4),
+                 p=0, y16=True, w16=True))
+    a(build_case(rng, "p4_1x2_i8_w16_y8_128", ic=64, oc=16, h=3, w=2 * 96, k=(1, 2), s=(1, 2), p=0,
+                 xfmt=XI8, w16=True))
+    a(build_case(rng, "p4_1x1_i8b_w16_y8_96", ic=96, oc=64, h=4, w=80, k=1, p=0, w16=True))
+    a(build_case(rng, "p4_1x4_i8_w16_y16_mgroups", ic=80, oc=72, h=2, w=4 * 48, k=(1, 4), s=(1, 4),
+                 p=0, xfmt=XI8, y16=True, w16=True))
+    a(build_case(rng, "p4_1x4_i8b_w16_yblk", ic=64, oc=24, h=2, w=4 * 64, k=(1, 4), s=(1, 4), p=0,
+                 yblk=True, w16=True))
+    a(build_case(rng, "3x3_i8b_w16_pad_40_20", ic=40, oc=20, h=9, w=10, w16=True))
+    a(build_case(rng, "raw_3x3_i8b_w16_xpad", ic=20, oc=40, h=6, w=7, raw=True, w16=True,
+                 xpad=-37 << 7))
+    a(build_case(rng, "5x6_i8b_w16_n_pos30", ic=24, oc=20, h=9, w=10, k=(5, 6), y16=True, w16=True))
+    a(build_case(rng, "raw_shifts_i8b_w16_y16", ic=40, oc=40, h=2, w=6, k=(1, 2), s=(1, 2), p=0,
+                 y16=True, raw=True, w16=True, corners=0.1))
+    a(build_case(rng, "raw_shifts_i8_w16", ic=32, oc=40, h=3, w=4, k=1, xfmt=XI8, raw=True, w16=True,
+                 corners=0.1))
     return cs
 
 
@@ -305,7 +381,8 @@ def emit(cases):
            "y_cs y_cn y_gs xpad label (scripts/gen_fixtures.py)"]
     files = {}
     for idx, c in enumerate(cases):
-        fmt = c["xfmt"] | (4 if c["y16"] else 0) | (8 if c["yblk"] else 0) | (16 if c["ycblk"] else 0)
+        fmt = c["xfmt"] | (4 if c["y16"] else 0) | (8 if c["yblk"] else 0) | (16 if c["ycblk"] else 0) | \
+            (32 if c["w16"] else 0)
         xb, yb = (2 if c["xfmt"] == XI16 else 1), (2 if c["y16"] else 1)
         x = (c["x"].astype(np.int64).reshape(-1) & (0xFFFF if xb == 2 else 0xFF)).astype(
             np.uint16 if xb == 2 else np.uint8).view(np.uint8)
@@ -313,7 +390,8 @@ def emit(cases):
         files[pre + "x.hex"] = hexlines(x)
         if c["xfmt"] == XI8B:
             files[pre + "d.hex"] = hexlines(c["d"].astype(np.uint8).reshape(-1))
-        files[pre + "w.hex"] = hexlines(w_image(c["wq"], c["dwm"], c["kh"], c["kw"]))
+        files[pre + "w.hex"] = hexlines(w_image16(c["wq"], c["kh"], c["kw"]) if c["w16"]
+                                        else w_image(c["wq"], c["dwm"], c["kh"], c["kw"]))
         files[pre + "b.hex"] = hexlines(records(c["bias"], c["shift"]))
         # y: dense NCHW (the job writes it with its y channel pattern)
         yv = c["y"].astype(np.int64).reshape(-1)

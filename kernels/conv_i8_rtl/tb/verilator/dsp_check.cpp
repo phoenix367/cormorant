@@ -41,7 +41,9 @@ int main(int argc, char** argv) {
       in.b0[l] = w8(mode);
       in.b1[l] = w8(mode);
     }
-    in.sh   = (int)(rng() % 9);
+    // the codes 0..15: an int8 x's 7 - δ, an int16 x's 8 / 0, an int16 weight's
+    // high plane 15 - δ (INT8_PLAN §11.5); a quarter at the top code 15
+    in.sh   = (rng() % 4) ? (int)(rng() % 16) : 15;
     in.c0   = (int64_t)(((uint64_t)rng() << 32) | rng()) << 24 >> 24;   // 40-bit signed
     in.c1   = (int64_t)(((uint64_t)rng() << 32) | rng()) << 24 >> 24;
     in.crst = (rng() % 3) != 0;
