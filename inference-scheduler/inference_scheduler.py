@@ -57,10 +57,8 @@ from src.tensor           import LARGE_WEIGHT_THRESHOLD
 # Backward-compat aliases (used by some existing tests)
 # ---------------------------------------------------------------------------
 _VECTOROP_DRIVER_FILES = list(KERNEL_REGISTRY["VectorOPKernel"].driver_files)
-_MATMUL_DRIVER_FILES   = list(KERNEL_REGISTRY["MatmulKernel"].driver_files)
 _DRIVER_FILES          = _VECTOROP_DRIVER_FILES
 _VECTOROP_DRIVER_README = KERNEL_REGISTRY["VectorOPKernel"].driver_readme
-_MATMUL_DRIVER_README   = KERNEL_REGISTRY["MatmulKernel"].driver_readme
 _DRIVER_README          = _VECTOROP_DRIVER_README
 
 

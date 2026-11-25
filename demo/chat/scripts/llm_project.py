@@ -86,7 +86,7 @@ def drope_default(rowops: Optional[bool] = None, cfg=None) -> bool:
 FORMATS_POLICY = "pow2+sink+p12"        # their exponents (both use the p12 formats)
 # the 8-bit platform's (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §11.4): every
 # linear W8A16, the attention as the 8-bit kernels compute it, its own formats (I8Cal)
-I8_FLAGS = "+i8a16+i8r1+i8p16"
+I8_FLAGS = "+i8a16+i8r1+i8p16+i8o16"           # §11.9: o int16, every MatMul on ConvKernel8
 
 
 def i8_default() -> bool:

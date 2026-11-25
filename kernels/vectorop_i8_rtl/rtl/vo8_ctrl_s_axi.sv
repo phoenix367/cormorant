@@ -13,9 +13,11 @@
 //   0x10/14 a  0x1C/20 b  0x28/2C c  0x34 size  0x3C op  0x44 outer
 //   0x4C a_inc  0x54 b_inc  0x5C act  0x64 alpha
 //   0x6C smx_cm  0x74 smx_cfg  0x7C smx_mask  (the softmax ops, SOFTMAX_PLAN)
-//   0x84 fmt (b0 int8 mode; b1 / b2 / b3 a / b / c offset uint8, u - 128)
+//   0x84 fmt (b0 int8 mode; b1 / b2 / b3 a / b / c offset uint8, u - 128; b4 with b0:
+//        the table activation mode, int8_spec.act8)
 //   0x8C shift (b3:0 sa, b11:8 sb: the operands' pre-shifts; b20:16 so: the output's
 //        right shift)   0x94 clip_lo   0x9C clip_hi (int32, the clamp)
+//   0xA4/A8 tab (the table mode's 2 KiB image, int8_spec.act8_image)   0xB0 split (int32)
 //
 // Like the HLS slave, AW and W are taken one after the other and every
 // access gets an OKAY response.  (Derived from the RTL MatmulKernel's
@@ -68,14 +70,17 @@ module vo8_ctrl_s_axi (
   output logic [31:0] fmt,
   output logic [31:0] shift,
   output logic [31:0] clip_lo,
-  output logic [31:0] clip_hi
+  output logic [31:0] clip_hi,
+  output logic [63:0] tab,
+  output logic [31:0] split
 );
   localparam logic [7:0] A_CTRL = 8'h00, A_GIE = 8'h04, A_IER = 8'h08, A_ISR = 8'h0C,
                          A_A0 = 8'h10, A_A1 = 8'h14, A_B0 = 8'h1C, A_B1 = 8'h20,
                          A_C0 = 8'h28, A_C1 = 8'h2C, A_SIZE = 8'h34, A_OP = 8'h3C,
                          A_OUTER = 8'h44, A_AINC = 8'h4C, A_BINC = 8'h54, A_ACT = 8'h5C,
                          A_ALPHA = 8'h64, A_SCM = 8'h6C, A_SCFG = 8'h74, A_SMASK = 8'h7C,
-                         A_FMT = 8'h84, A_SHIFT = 8'h8C, A_CLO = 8'h94, A_CHI = 8'h9C;
+                         A_FMT = 8'h84, A_SHIFT = 8'h8C, A_CLO = 8'h94, A_CHI = 8'h9C,
+                         A_TAB0 = 8'hA4, A_TAB1 = 8'hA8, A_SPLIT = 8'hB0;
 
   // Write channel ------------------------------------------------------------------
   // Every AXI-Lite input is registered before it is decoded: the address and
@@ -147,6 +152,7 @@ module vo8_ctrl_s_axi (
       a_inc <= '0; b_inc <= '0; act <= '0; alpha <= '0;
       smx_cm <= '0; smx_cfg <= '0; smx_mask <= '0;
       fmt <= '0; shift <= '0; clip_lo <= 32'h8000_0000; clip_hi <= 32'h7FFF_FFFF;
+      tab <= '0; split <= '0;
     end else begin
       int_irq <= int_gie && (|int_isr);
 
@@ -196,6 +202,9 @@ module vo8_ctrl_s_axi (
           A_SHIFT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) shift[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_CLO: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) clip_lo[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_CHI: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) clip_hi[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_TAB0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) tab[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_TAB1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) tab[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_SPLIT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) split[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           default: ;
         endcase
       end
@@ -254,6 +263,9 @@ module vo8_ctrl_s_axi (
         A_SHIFT: rdata <= shift;
         A_CLO:   rdata <= clip_lo;
         A_CHI:   rdata <= clip_hi;
+        A_TAB0:  rdata <= tab[31:0];
+        A_TAB1:  rdata <= tab[63:32];
+        A_SPLIT: rdata <= split;
         default: ;
       endcase
     end

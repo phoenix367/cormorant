@@ -137,11 +137,6 @@ def _plan_gemv(sn, kw: int, baseline: bool, perf_model, plan_log) -> bool:
     return chosen
 
 
-def _matmul8_enabled() -> bool:
-    from . import platform_config
-    return platform_config.is_i8()
-
-
 def image_choice(sn, users: list, io, kw_hint: Dict[str, int], mode: str,
                  is_ap_fixed_16_8: bool = True) -> Optional[tuple]:
     """The unplanned rules for MatmulNode ``sn`` (``users``: every node
@@ -173,12 +168,6 @@ def image_choice(sn, users: list, io, kw_hint: Dict[str, int], mode: str,
     # the tiled path would need the packed layout as a second copy (a weight
     # this graph's ConvKernel lowering re-imaged has no other copy at all)
     shared = cost_model.MATMUL_IMPL == "rtl" and (b.onnx_name in kw_hint or b.packed_data is not None)
-    if mode == "auto" and _matmul8_enabled():
-        # MatmulKernel8 (the 8-bit platform): the GEMV for up to 4 rows (measured:
-        # 31 against 16 MAC/cycle for one row, 118 against 63 for four,
-        # doc/kernels/MATMUL_I8_RTL_KERNEL.md §Performance) until its cost model
-        # (INT8_PLAN §11.3 step 6)
-        return kw, relayout, sn.n <= 4 or shared, tiled, gemv
     return kw, relayout, mode != "auto" or gemv < tiled or shared, tiled, gemv
 
 

@@ -21,6 +21,8 @@
       "w16":                     true
     },
     "matmul": {
+      "present": false,
+      "_present_note": "MatmulKernel8 is not in the 8-bit design (doc/plans/INT8_PLAN.md §11.9): every MatMul runs on ConvKernel8; the bounds below only feed the cost models",
       "impl":   "rtl",
       "tile_n":   4,
       "tile_m":  64,

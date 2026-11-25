@@ -1076,7 +1076,7 @@ Tracked templates (copy, then edit the copy):
 | `bitstream_config_kv260.json.example` | `upload_bitstream.py` | Load Cormorant bitstream + xclbin + DTBO onto the board |
 | `remote_config.json.example` | `run_remote_tests.py` | Correctness tests — 159 models over all five kernels |
 | `perf_config.json.example` | `run_remote_perf.py`, `perf_calibrate.py run` | Performance benchmarks — 72 cases; the board config of the calibration campaign |
-| `perf_config_i8.json.example` | `run_remote_perf.py` | The 8-bit configuration's kernels on its bitstream ([INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.5): 45 cases over the 8-bit drivers (`bench_src/bench_<k>8.c`) |
+| `perf_config_i8.json.example` | `run_remote_perf.py` | The 8-bit configuration's kernels on its bitstream ([INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.5): 32 cases over the 8-bit drivers (`bench_src/bench_<k>8.c`) |
 
 Per-subset copies such as `remote_config_vectorop.json`, `remote_config_conv.json`
 or `remote_config_all_models.json` are local working files (not tracked):

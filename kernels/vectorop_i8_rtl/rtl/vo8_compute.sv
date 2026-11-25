@@ -25,6 +25,13 @@
 //   S10 saturation to int8 or to [0, 255] stored as u - 128 (fmt b3) into the
 //       word's half; the bytes of a run's last word past its `size` zeroed
 //       (every nw-th word); the word goes out with its second half
+//
+// The table activation mode (tq: fmt b0 + b4; int8_spec.act8_search; vo8_tab):
+// the a words are int16 (8 lanes, one word a cycle: nw = ceil(size / 8)),
+// each lane an int8 byte by the job's tables, two a words to an output word
+// (a run's last word alone when nw is odd).  The table (128 words) comes on
+// b's port first; the a words wait for it.  op, act, alpha, shift, the clamp
+// and the offset bits are ignored.
 // ---------------------------------------------------------------------------
 module vo8_compute
   import vo8_pkg::*;
@@ -39,7 +46,8 @@ module vo8_compute
   input  logic [31:0]   shift,
   input  logic [31:0]   clip_lo,
   input  logic [31:0]   clip_hi,
-  input  logic [31:0]   nw,                 // words per run
+  input  logic [31:0]   split,              // the table mode (fmt b4)
+  input  logic [31:0]   nw,                 // words per run (of a)
   input  logic [4:0]    tb8,                // bytes of a run's last word (1..16)
 
   input  logic          a_valid,
@@ -68,7 +76,7 @@ module vo8_compute
   logic [1:0] actc;
   logic [2:0] fnc;                          // vo8_act: 0 none, 3..6
   always_ff @(posedge clk) begin
-    binary <= i8 ? (op < OP_DIV) : (op < OP_RELU);
+    binary <= i8 ? (op < OP_DIV) && !fmt[4] : (op < OP_RELU);
     sel    <= (op == OP_ADD) ? 3'd0 : (op == OP_SUB) ? 3'd1 : (op == OP_MUL) ? 3'd2 :
               (op == OP_RELU) ? 3'd3 : (op == OP_RELU6) ? 3'd4 : 3'd5;
     actop  <= (op >= OP_LEAKY_RELU) && (op <= OP_GELU_TANH);
@@ -99,8 +107,14 @@ module vo8_compute
   // ALU pipeline -----------------------------------------------------------------------
   logic alu_take;
   // int8 mode: a word's second half (h1) holds the input registers and takes nothing
+  // table mode: one a word a cycle once the table is loaded; an output word's
+  // first a word (w_in_run even) reserves its FIFO entry
   logic h1;
-  assign alu_take = a_valid && (b_valid || !binary) && room && !h1;
+  logic i8q, tq, t_loaded;                  // the int8 mode, the table mode (job constants)
+  logic [31:0] w_in_run;                    // int8 / table modes: words taken in the run
+  logic        w_last;
+  assign alu_take = a_valid && (b_valid || !binary) && (room || (tq && w_in_run[0])) && !h1 &&
+                    (t_loaded || !tq);
 
   logic [BW-1:0] a1, b1;
   logic [15:0]   sum2 [E], dif2 [E], a2 [E], a3 [E], sum3 [E], dif3 [E], r4 [E], o5 [E];
@@ -165,7 +179,7 @@ module vo8_compute
   // right shift min(so, 25) (from 25 on, every v rounds to 0).
   localparam int VW = 25;                   // v: (A << 15) + (B << 15), A * B
   localparam int RW = 26;                   // v + the rounding term
-  logic                i8q, ka, kb, kc;
+  logic                ka, kb, kc;        // (i8q, tq: declared above)
   logic [3:0]          sa, sb;
   logic [4:0]          so, sr;
   logic signed [31:0]  lo25, hi25;
@@ -179,6 +193,7 @@ module vo8_compute
   endfunction
   always_ff @(posedge clk) begin
     i8q  <= i8;
+    tq   <= i8 && fmt[4];
     ka   <= fmt[1];
     kb   <= fmt[2];
     kc   <= fmt[3];
@@ -195,8 +210,6 @@ module vo8_compute
   end
 
   // the run's last word (its tail bytes are zeroed): every nw-th word taken
-  logic [31:0] w_in_run;
-  logic        w_last;
   assign w_last = (w_in_run + 32'd1 == nw);
   always_ff @(posedge clk) begin
     if (rst)          w_in_run <= '0;
@@ -209,18 +222,22 @@ module vo8_compute
   logic [10:2] last8;                       // ... and the run's last word
   logic        s1h;                         // stage 1 holds a word's second half
   logic        l1;                          // stage 1's word is a run's last
-  assign h1 = v[1] && i8q;                  // the cycle after an int8 take
+  logic        th1;                         // table mode: stage 1's word is a second half
+  assign h1 = v[1] && i8q && !tq;           // the cycle after an int8 take
   always_ff @(posedge clk) begin
     if (rst) begin
       v8  <= '0;
       s1h <= 1'b0;
     end else begin
-      v8  <= {v8[9:2], (v[1] || s1h) && i8q};
+      v8  <= {v8[9:2], (v[1] || s1h) && i8q && !tq};
       s1h <= h1;
     end
     hb8   <= {hb8[9:2], s1h};
     last8 <= {last8[9:2], l1};
-    if (alu_take) l1 <= w_last;
+    if (alu_take) begin
+      l1  <= w_last;
+      th1 <= w_in_run[0];
+    end
   end
 
   logic [7:0] o10 [16];
@@ -274,17 +291,27 @@ module vo8_compute
   logic [BW-1:0] o10w;
   always_comb for (int l = 0; l < 16; l++) o10w[8*l +: 8] = o10[l];
 
-  assign cf_in_valid = i8q ? (v8[10] && hb8[10]) : ac_valid;
-  assign cf_in_data  = i8q ? o10w : ac_data;
+  // table mode ------------------------------------------------------------------------------
+  logic          t_ready, to_valid;
+  logic [BW-1:0] to_data;
+  vo8_tab u_tab (
+    .clk, .rst, .split, .tb8,
+    .t_valid  (b_valid && tq), .t_ready, .t_data (b_data), .loaded (t_loaded),
+    .in_valid (v[1] && tq),    .in_data (a1), .in_half (th1), .in_last (l1),
+    .out_valid (to_valid), .out_data (to_data)
+  );
 
-  assign take = alu_take;
+  assign cf_in_valid = tq ? to_valid : i8q ? (v8[10] && hb8[10]) : ac_valid;
+  assign cf_in_data  = tq ? to_data : i8q ? o10w : ac_data;
+
+  assign take = alu_take && !(tq && w_in_run[0]);
   always_ff @(posedge clk) begin
     if (rst) inflight <= '0;
     else     inflight <= inflight + (FW+1)'(take) - (FW+1)'(cf_in_valid);
   end
 
   assign a_ready = alu_take;
-  assign b_ready = alu_take && binary;
+  assign b_ready = tq ? t_ready : alu_take && binary;
 
   assign idle = (inflight == '0) && !c_valid;
 

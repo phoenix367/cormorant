@@ -665,6 +665,9 @@ class Model:
         # softmax's int16 P times the int8 V cache (i8p16; no blocked P)
         self.i8_r1 = self.i8_attn and bool(self.pol.get("i8_r1"))
         self.i8_p16 = self.i8_attn and bool(self.pol.get("i8_p16"))
+        # INT8_PLAN §11.9: without MatmulKernel8, P.V writes the o input as int16 at the pv
+        # class's coarsest exponent and o_proj is a W8A16 linear like the others (i8o16)
+        self.i8_o16 = self.i8_attn and bool(self.pol.get("i8_o16"))
         self.fmt = fmt or {}
         if self.pol.get("res_bits") and ("res", cfg.L) in self.fmt:
             # the calibrated int32 residual's exponent (make_formats: a residual beyond 2^16)
@@ -850,7 +853,8 @@ class Model:
         K = wq.shape[0]
         if self.i8_pt and self.phase == "prefill" and key != "lm":
             return self.lin8_pt(x, l, key, ci, co)
-        if self.i8_a16 and key != "lm" and not (key == "o" and self.i8_attn and ("pv8", l) in self.fmt):
+        if self.i8_a16 and key != "lm" and not (key == "o" and self.i8_attn and ("pv8", l) in self.fmt
+                                                 and not getattr(self, "i8_o16", False)):
             # W8A16 (§10.9): the producer writes int16 at one exponent (a class with several
             # takes its coarsest), the kernel multiplies it as it is (an o projection whose
             # input P.V wrote as int8 reads it as int8: below)
@@ -961,6 +965,9 @@ class Model:
             P8, Pd = s8.block_round(A, self.P8_SRC - self.P8_BASE)
             acc, g = s8.matmul(P8, self.P8_BASE, Pd, np.pad(v8, ((0, pad), (0, 0))), fv8, acc_bits=63)
         acc = self.acc8(acc, "pv", l)
+        if getattr(self, "i8_o16", False):                 # int16 at the o input's one exponent
+            fo = int(np.asarray(self.Ev("pv", l, self.cfg.H * self.cfg.HD)).min())
+            return s8.requant(acc, g, fo, I16_LO, I16_HI) / p2(fo)
         if self.i8_oblk:                                   # blocks of 32 along the head's channels
             fo = int(self.fmt[("pvb", l)])
             q, d = s8.requant_blocked(acc, g, fo)
@@ -1485,6 +1492,7 @@ _MODS = {"i8": dict(i8=True),
          # by the row-ops unit (i8r1), P.V as W8A16 with the int16 P (i8p16)
          "i8r1": dict(i8_r1=True),
          "i8p16": dict(i8_p16=True),
+         "i8o16": dict(i8_o16=True),               # §11.9: P.V's o int16 at one exponent
          "vsmx": dict(vsmx="prefill"),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),

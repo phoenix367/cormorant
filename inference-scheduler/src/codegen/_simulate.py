@@ -644,9 +644,9 @@ class _SimulateMixin:
                 a = arrays[sn.inputs[0].onnx_name]
                 b = arrays[sn.inputs[1].onnx_name]
                 if getattr(sn, "k8", False):
-                    # MatmulKernel8 (the 8-bit platform): int8_spec's W8A16 arithmetic
-                    from ..matmul8 import simulate as _mm8
-                    q = _mm8(sn, a)
+                    # P4 on ConvKernel8 (the 8-bit platform): int8_spec's W8A16 arithmetic
+                    from ..matmul_conv8 import simulate as _p4
+                    q = _p4(sn, a)
                     arrays[sn.output.onnx_name] = q.reshape(sn.output.shape)
                     if errors_out is not None:
                         errors_out[sn.output.onnx_name] = _residual_stats(

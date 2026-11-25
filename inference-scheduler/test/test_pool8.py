@@ -5,7 +5,7 @@
 step 2.4): the Q8.8 MAX / AVG under the 8-bit driver's names, the int8 mode on int8
 tensors, Lp refused.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it).  Gates: the
 int8 mode's simulation equals the float computation (the largest tap; the mean
 rounded half to even into the output's format, as kernels/pool_i8_rtl's fixtures

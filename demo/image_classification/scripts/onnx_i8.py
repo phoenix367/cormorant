@@ -637,10 +637,14 @@ def conv_i8(xt, W, b, a, wenc, depthwise):
         assert xt.fmt.kind != "c" or depthwise, "a per-channel input feeds depthwise Convs only"
         q = s8.rne_float(xt.v * xt.fmt.scale(xt.v.ndim))
         d = None
-    g = f + dmax + np.asarray(fw, np.int64)
+    # an int16 x (o16: the image, in16) enters ConvKernel8's sums as it is (its int16-x mode:
+    # x' = x, the grid f + f_w, the bias rounded there); an int8 one times 2^7
+    x16 = xt.fmt.kind == "o16"
+    dx = 0 if x16 else dmax
+    g = f + dx + np.asarray(fw, np.int64)
     if depthwise:
         if d is None:
-            xs = q << dmax
+            xs = q << dx
         else:
             xs = (q * (np.int64(1) << np.repeat(dmax - d, s8.BLOCK, axis=1)))[:, :C]
         v = windows(xs.astype(np.float64), kh, kw, sh, sw, dh, dw, pads, OH, OW)
@@ -651,7 +655,10 @@ def conv_i8(xt, W, b, a, wenc, depthwise):
         if d is None:
             v = windows(q.astype(np.float64), kh, kw, sh, sw, dh, dw, pads, OH, OW)
             cols = v.transpose(0, 2, 3, 4, 5, 1).reshape(N * OH * OW, kh * kw * C)
-            acc, g = s8.matmul(cols.astype(np.int64), f, 0, wq.reshape(-1, O), fw, acc_bits=63)
+            if x16:                       # ConvKernel8's int16 x keeps the full range (no clamp)
+                acc, g = s8.matmul_w8a16(cols.astype(np.int64), f, wq.reshape(-1, O), fw, acc_bits=63)
+            else:
+                acc, g = s8.matmul(cols.astype(np.int64), f, 0, wq.reshape(-1, O), fw, acc_bits=63)
         else:
             Cp = q.shape[1]
             wp = np.zeros((kh, kw, Cp, O), np.int64)

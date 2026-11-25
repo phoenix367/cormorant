@@ -4,8 +4,8 @@
 """CNNs on the 8-bit platform as the study computes them (doc/plans/INT8_PLAN.md §11.7):
 the formats of ``demo/image_classification/scripts/onnx_i8.py``'s calibration in the ONNX
 model's ``axi.numeric`` (``onnx_i8.annotate``: static int8 tensors, unsigned ones as
-``u8``, the outputs int16), a Conv's Relu / Relu6 and a Gemm's bias folded into the
-kernel nodes (src/fuse8.py).
+``u8``, the outputs int16), a Conv's Relu / Relu6 folded into the kernel node, a one-row
+Gemm a ConvKernel8 conv (src/fuse8.py; no MatmulKernel8, INT8_PLAN §11.9).
 
 Gates: the scheduler's simulation equals ``onnx_i8``'s 8-bit run bit for bit (tiny CNNs
 with unsigned and signed tensors, a residual Add + Relu, MaxPool, AveragePool,
@@ -13,7 +13,7 @@ GlobalAveragePool, Flatten, a depthwise and a strided Conv, a Gemm with its bias
 generated C on the software 8-bit kernels (test/host_emu.py) equals the simulation; what
 ConvKernel8 cannot express is refused.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
 
 import os
@@ -90,6 +90,52 @@ def tiny_resnet(seed=0, c=8, hw=16, classes=10, relu6=False, stem7=False):
     return mo
 
 
+def tiny_yolo(seed=0, c=8, hw=32, stem6=False):
+    """YOLOv5's pattern: Conv -> x * Sigmoid(x) (SiLU) everywhere; a C3-like split into two
+    convs, a residual Add, a channel Concat; SPPF's MaxPool 5x5; a nearest x2 Resize and a
+    Concat with an earlier map; three heads.  ``stem6``: the 6x6 stride-2 stem."""
+    rng = np.random.default_rng(seed)
+    nodes, inits = [], []
+
+    def conv(x, y, ci, co, k=1, s=1, silu=True):
+        w, b = f"{y}_w", f"{y}_b"
+        inits.extend([_init(w, _conv_w(rng, co, ci, k)), _init(b, rng.standard_normal(co) * 0.1)])
+        p = (k - 1) // 2 if k != 6 else 2
+        out = f"{y}_c" if silu else y
+        nodes.append(oh.make_node("Conv", [x, w, b], [out], kernel_shape=[k, k], strides=[s, s],
+                                  pads=[p] * 4, name=y))
+        if silu:
+            nodes.append(oh.make_node("Sigmoid", [out], [f"{y}_sg"]))
+            nodes.append(oh.make_node("Mul", [out, f"{y}_sg"], [y]))
+        return y
+    x0 = conv("X", "stem", 3, c, 6 if stem6 else 3, 2 if stem6 else 1)
+    a = conv(x0, "c3a", c, c // 2)
+    b = conv(x0, "c3b", c, c // 2)
+    m = conv(conv(a, "bt1", c // 2, c // 2), "bt2", c // 2, c // 2, k=3)
+    nodes.append(oh.make_node("Add", [a, m], ["res"], name="res"))
+    nodes.append(oh.make_node("Concat", ["res", b], ["cat"], axis=1, name="cat"))
+    y1 = conv("cat", "c3o", c, c)
+    d = conv(y1, "down", c, 2 * c, k=3, s=2)
+    nodes.append(oh.make_node("MaxPool", [d], ["mp"], kernel_shape=[5, 5], strides=[1, 1], pads=[2] * 4,
+                              name="sppf"))
+    up = conv("mp", "lat", 2 * c, c)
+    inits.append(_init("rs_scales", np.array([1.0, 1.0, 2.0, 2.0], np.float32)))
+    nodes.append(oh.make_node("Resize", [up, "", "rs_scales"], ["up"], mode="nearest",
+                              coordinate_transformation_mode="asymmetric", nearest_mode="floor", name="up"))
+    nodes.append(oh.make_node("Concat", ["up", y1], ["cat2"], axis=1, name="cat2"))
+    f = conv("cat2", "fuse", 2 * c, c, k=3)
+    h = hw // (2 if stem6 else 1)
+    outs = []
+    for i, (src, ci) in enumerate(((f, c), ("mp", 2 * c), (y1, c))):
+        outs.append(conv(src, f"head{i}", ci, 9, silu=False))
+    sh = {0: [1, 9, h, h], 1: [1, 9, h // 2, h // 2], 2: [1, 9, h, h]}
+    g = oh.make_graph(nodes, "tiny_yolo", [vi("X", TP.FLOAT, [1, 3, hw, hw])],
+                      [vi(o, TP.FLOAT, sh[i]) for i, o in enumerate(outs)], initializer=inits)
+    mo = oh.make_model(g, opset_imports=[oh.make_opsetid("", 17)])
+    mo.ir_version = 8
+    return mo
+
+
 def _study(mo, policy="i8", signed_input=False, n_cal=4, seed=1):
     """(onnx_i8 Graph, formats, the annotated model) calibrated on random inputs."""
     import onnx_i8 as oi
@@ -109,19 +155,22 @@ def _study(mo, policy="i8", signed_input=False, n_cal=4, seed=1):
 
 class TestCnn8(unittest.TestCase):
 
-    def _check(self, mo, signed_input=False, n=3, **kw):
-        """The scheduler's simulation == onnx_i8.run_i8 on n random inputs; returns the graph."""
+    def _check(self, mo, signed_input=False, n=3, policy="i8", **kw):
+        """The scheduler's simulation == onnx_i8.run_i8 on n random inputs (every output);
+        returns the graph."""
         from src.codegen import CodeGenerator
         from src.graph import OnnxGraph
-        g8, fm, ann, sample = _study(mo, signed_input=signed_input)
+        g8, fm, ann, sample = _study(mo, policy=policy, signed_input=signed_input)
         og = OnnxGraph(ann, **kw)
         cg = CodeGenerator(og, model_path="cnn8.onnx")
         xn = g8.inputs[0]
         for i in range(n):
             tr = {}
-            want = g8.run_i8({xn: sample()}, fm, trace=tr)[0]
-            got = cg.simulate({xn: tr[xn].v})[g8.outputs[0]]
-            np.testing.assert_array_equal(np.asarray(got).reshape(want.shape), want, err_msg=f"input {i}")
+            wants = g8.run_i8({xn: sample()}, fm, trace=tr)
+            got = cg.simulate({xn: tr[xn].v})
+            for o, want in zip(g8.outputs, wants, strict=True):
+                np.testing.assert_array_equal(np.asarray(got[o]).reshape(want.shape), want,
+                                              err_msg=f"input {i}, output {o}")
         return og, cg, fm
 
     def test_tiny_resnet_unsigned_input(self):
@@ -130,9 +179,10 @@ class TestCnn8(unittest.TestCase):
         convs = [s for s in og.nodes if isinstance(s, ConvNode)]
         self.assertEqual([s.act8 for s in convs if getattr(s, "act8", None)], ["relu"] * 3)
         self.assertTrue(all(s.k8 for s in convs))
-        mm, = [s for s in og.nodes if isinstance(s, MatmulNode)]
-        self.assertIsNotNone(mm.mm8_bias)
-        self.assertTrue(mm.mm8_au and not mm.mm8_cu)
+        self.assertFalse(any(isinstance(s, MatmulNode) for s in og.nodes))     # no MatmulKernel8 (§11.9)
+        fc = convs[-1]                                                          # the Gemm: a 1 x 1 conv
+        self.assertEqual((og.gemm_conv8_count, fc.in_h, fc.in_w, fc.out_h, fc.out_w), (1, 1, 1, 1, 1))
+        self.assertTrue(fc.cv8_xu and not fc.cv8_yu and fc.output.dma is None)
         add, = [s for s in og.nodes if type(s) is ScheduledNode]
         self.assertTrue(add.k8 and add.vop8_u[2])                        # the Relu: an unsigned output
         self.assertTrue(fm["X"].unsigned and not fm["t2"].unsigned)
@@ -155,6 +205,49 @@ class TestCnn8(unittest.TestCase):
                 rc, out = host_emu.build_and_run(cg, td, incoherent=True)
             self.assertEqual(rc, 0, out[-3000:])
             self.assertIn("test_inference PASSED", out)
+
+    def test_tiny_yolo(self):
+        """YOLOv5's policy without blocks (i8+a16+in16): the int16 input into the first conv,
+        every conv's output int16 into its SiLU, which VectorOPKernel8's table mode writes as
+        static int8 (int8_spec.act8); the int8 Add, MaxPool, Concat (in place) and Resize."""
+        from src.nodes import ConvNode, ScheduledNode
+        from src.host_nodes import ConcatNode, ResizeNode
+        for stem6 in (False, True):
+            og, cg, fm = self._check(tiny_yolo(seed=13, stem6=stem6), signed_input=False,
+                                     policy="i8+a16+in16", s2d_stem=True, fuse_act=True)
+            acts = [s for s in og.nodes if getattr(s, "act8", False)]
+            self.assertEqual(len(acts), 9)
+            self.assertTrue(all(s.inputs[0].dma is None and s.output.dma == "i8" for s in acts))
+            convs = [s for s in og.nodes if isinstance(s, ConvNode)]
+            self.assertTrue(all(s.k8 and s.output.dma is None for s in convs))     # int16 y (a16)
+            self.assertEqual(convs[0].inputs[0].dma, None)                          # int16 x (in16)
+            self.assertTrue(any(isinstance(s, ResizeNode) for s in og.nodes))
+            self.assertEqual(len([s for s in og.nodes if isinstance(s, ConcatNode)]), 2)
+            self.assertTrue(any(type(s) is ScheduledNode and s.k8 and not getattr(s, "act8", False)
+                                for s in og.nodes))                                  # the int8 Add
+        src = cg.generate_source()
+        for f in ("run_act8(", "host_copy_nd8(", "run_pool8("):
+            self.assertIn(f, src)
+        if host_emu.which_cc():
+            with tempfile.TemporaryDirectory() as td:
+                rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+            self.assertEqual(rc, 0, out[-3000:])
+            self.assertIn("test_inference PASSED", out)
+
+    def test_cli(self):
+        """inference_scheduler.py on the 8-bit platform (no MatmulKernel8 in its registry): a
+        project of the annotated model, its drivers the 8-bit ones."""
+        import inference_scheduler as cli
+        _g8, _fm, ann, _s = _study(tiny_resnet(seed=17))
+        import onnx
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "m.onnx")
+            onnx.save(ann, p)
+            self.assertEqual(cli.main([p, "--out-dir", os.path.join(td, "out")]), 0)
+            src = open(os.path.join(td, "out", "src", "inference.c")).read()
+        self.assertIn('#include "xconvkernel8.h"', src)
+        for k in ("XMatmulkernel", "xmatmulkernel", "run_matmul"):
+            self.assertNotIn(k, src)
 
     def test_tiny_resnet_relu6(self):
         """A Relu6 folds where the unsigned output's saturation reaches 6 first (f >= 6: r1 at
@@ -187,8 +280,9 @@ class TestCnn8(unittest.TestCase):
         from src.graph import OnnxGraph
         cg = CodeGenerator(OnnxGraph(ann), model_path="cnn8.onnx")
         src = cg.generate_source()
-        for f in ("run_conv8(", "run_matmul8(", "run_op8(", "run_pool8("):
+        for f in ("run_conv8(", "run_op8(", "run_pool8("):
             self.assertIn(f, src)
+        self.assertNotIn("matmul8", src)
         self.assertIn("(uint32_t)(-16384)", src)                          # an unsigned x's xpad
         with tempfile.TemporaryDirectory() as td:
             rc, out = host_emu.build_and_run(cg, td, incoherent=True)
@@ -230,7 +324,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__],
                            cwd=os.path.join(HERE, ".."), env=env, capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("6 passed", r.stdout)
+        self.assertIn("8 passed", r.stdout)
 
 
 if __name__ == "__main__":

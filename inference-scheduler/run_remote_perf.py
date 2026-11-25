@@ -18,9 +18,9 @@ Test cases cover:
   RowOpsKernel   — LayerNorm / RMSNorm, residual add, SiLU·up, copy, RoPE, transpose
 
 The 8-bit configuration's kernels (doc/plans/INT8_PLAN.md) have their own sections —
-VectorOPKernel8, MatmulKernel8, ConvKernel8, PoolingKernel8, RowOpsKernel8, each case with
+VectorOPKernel8, ConvKernel8, PoolingKernel8, RowOpsKernel8 (no MatmulKernel8: INT8_PLAN §11.9), each case with
 the kernel's fmt register — and benchmarks (bench_src/bench_<k>8.c) over the 8-bit drivers:
-perf_config_i8.json.example, 45 cases, on the 8-bit bitstream.
+perf_config_i8.json.example, 32 cases, on the 8-bit bitstream.
 
 Usage:
   python run_remote_perf.py --config remote_config.json
@@ -93,8 +93,7 @@ _DRIVER_FILES: Dict[str, List[str]] = {
 }
 # the 8-bit platform's kernels (doc/plans/INT8_PLAN.md; perf_config_i8.json.example): the same
 # UIO devices, their own drivers and benchmarks
-for _k, _p in (("VectorOPKernel8", "xvectoropkernel8"), ("MatmulKernel8", "xmatmulkernel8"),
-               ("ConvKernel8", "xconvkernel8"), ("PoolingKernel8", "xpoolingkernel8"),
+for _k, _p in (("VectorOPKernel8", "xvectoropkernel8"), ("ConvKernel8", "xconvkernel8"), ("PoolingKernel8", "xpoolingkernel8"),
                ("RowOpsKernel8", "xrowopskernel8")):
     _DRIVER_FILES[_k] = [f"{_p}.h", f"{_p}_hw.h", f"{_p}.c", f"{_p}_linux.c"]
 
@@ -105,7 +104,6 @@ _BENCH_BINARY = {
     "PoolingKernel":  "bench_pool",
     "RowOpsKernel":   "bench_rowops",
     "VectorOPKernel8": "bench_vectorop8",
-    "MatmulKernel8":   "bench_matmul8",
     "ConvKernel8":     "bench_conv8",
     "PoolingKernel8":  "bench_pool8",
     "RowOpsKernel8":   "bench_rowops8",
@@ -153,7 +151,6 @@ _CASE_FIELDS: Dict[str, List[str]] = {
                        "aux", "win_lo", "win_hi", "iters"],
     # the 8-bit kernels (bench_src/bench_<k>8.c): fmt the kernel's fmt register
     "VectorOPKernel8": ["op", "size", "fmt", "shift", "clip_lo", "clip_hi", "iters"],
-    "MatmulKernel8":   ["n", "k", "m", "b_packed", "gemv_kw", "fmt", "iters"],
     "ConvKernel8":     ["batch", "in_ch", "in_h", "in_w", "out_ch",
                         "kh", "kw", "stride_h", "stride_w",
                         "dilation_h", "dilation_w", "pad_top", "pad_left",
@@ -480,14 +477,6 @@ def _rowops_detail(args: List[str]) -> str:
     return f"{op_s:<7} n={n:<5} rows={rows}{extra}"
 
 
-def _mm8_detail(args: List[str]) -> str:
-    n, k, m = (int(args[i]) if len(args) > i else 0 for i in range(3))
-    kw  = int(args[4]) if len(args) > 4 else 0
-    fmt = int(args[5]) if len(args) > 5 else 0
-    a = ("int8", "int8 blocked", "int16", "?")[fmt & 3]
-    return f"N={n:<4} K={k:<4} M={m:<4} A {a}, C {'int16' if fmt & 4 else 'int8'}" + (f" GEMV kw={kw}" if kw else "")
-
-
 def _conv8_detail(args: List[str]) -> str:
     fmt = int(args[14]) if len(args) > 14 else 0
     x = ("x int8", "x int8 blocked", "x int16", "?")[fmt & 3]
@@ -511,7 +500,6 @@ _DETAIL_FN = {
     "PoolingKernel":  _pool_detail,
     "RowOpsKernel":   _rowops_detail,
     "VectorOPKernel8": _vop8_detail,
-    "MatmulKernel8":   _mm8_detail,
     "ConvKernel8":     _conv8_detail,
     "PoolingKernel8":  _pool8_detail,
     "RowOpsKernel8":   _rowops_detail,

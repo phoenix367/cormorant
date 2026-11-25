@@ -20,6 +20,8 @@
 //     inside a run equals c.hex, every tail lane is 0;
 //   * int8 jobs: every byte of the output words equals vo8_ref.h's, run on the
 //     same DDR image (the oracle against the int8 fixtures' c.hex too);
+//   * table-mode jobs (fmt 0x11, int8_spec.act8_search): the same, and that
+//     gmem1 read the 128 words of the table;
 //   * that nothing outside the output words was written, that a unary op
 //     issued nothing on gmem1, the AXI protocol on all ports, ap_done /
 //     interrupt behaviour.
@@ -32,9 +34,11 @@
 // edge values, 3: a[i] = i mod 2^16 — size 65536 covers every Q8.8 input.)
 // The softmax ops (10 row mode, 11 column mode; SOFTMAX_PLAN) write with
 // c_inc = b_inc; column mode reads size key rows of outer queries and writes
-// outer & ~15 rows of size.  A third of the random jobs are int8 ones.
+// outer & ~15 rows of size.  A third of the random jobs are int8 ones, a
+// quarter of those in the table mode (random tables, sorted or not, and splits).
 // ---------------------------------------------------------------------------
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
@@ -76,6 +80,7 @@ enum : uint8_t {
   R_AINC = 0x4C, R_BINC = 0x54, R_ACT = 0x5C, R_ALPHA = 0x64,
   R_SCM = 0x6C, R_SCFG = 0x74, R_SMASK = 0x7C,
   R_FMT = 0x84, R_SHIFT = 0x8C, R_CLO = 0x94, R_CHI = 0x9C,   // the int8 mode
+  R_TAB = 0xA4, R_SPLIT = 0xB0,                               // the table mode
 };
 
 // ---------------------------------------------------------------------------
@@ -90,8 +95,12 @@ struct Case {
   uint64_t a = 0, b = 0, c = 0;          // byte addresses
   std::vector<uint16_t> av, bv, cv;      // fixture data (empty: random)
   std::vector<uint8_t> av8, bv8, cv8;    // int8 fixture data: a / b regions, c [outer][size]
+  uint64_t tab = 0;                      // the table mode (fmt 0x11): the image's address,
+  int32_t  split = 0;                    //   the split and the table T[2][256]
+  std::vector<int32_t> tv;
   int data_mode = 0;
   bool i8() const { return fmt & 1; }
+  bool tabm() const { return vo8_table(fmt); }
 };
 
 static uint64_t n_words(uint32_t size) { return ((uint64_t)size + 7) / 8; }    // Q8.8: 8 a word
@@ -105,6 +114,10 @@ static uint32_t out_rows(const Case& t) { return (!t.i8() && t.op == 11) ? (t.ou
 // Words of an operand / output that the kernel touches, from its base.
 static uint64_t span_words(const Case& t, uint32_t inc, bool input) {
   if (t.size == 0 || t.outer == 0) return 0;
+  if (t.tabm() && input) {      // the table mode's a: int16 runs at o * (inc / 8) words
+    if (t.outer == 1) return n_words(t.size);
+    return (uint64_t)(t.outer - 1) * (inc / 8) + n_words(t.size);
+  }
   if (t.i8()) {                 // int8: runs at o * (inc / 16) words (vo8_ref.h)
     if (t.outer == 1) return n_words8(t.size);
     return (uint64_t)(t.outer - 1) * (inc / 16) + n_words8(t.size);
@@ -254,8 +267,11 @@ struct Tb {
   void wr_i8_regs(const Case& t) {
     lite.write(R_FMT, t.fmt); lite.write(R_SHIFT, t.shift);
     lite.write(R_CLO, (uint32_t)t.clip_lo); lite.write(R_CHI, (uint32_t)t.clip_hi);
+    wr64(R_TAB, t.tab); lite.write(R_SPLIT, (uint32_t)t.split);
     if (lite.read(R_FMT) != t.fmt || lite.read(R_SHIFT) != t.shift ||
-        lite.read(R_CLO) != (uint32_t)t.clip_lo || lite.read(R_CHI) != (uint32_t)t.clip_hi)
+        lite.read(R_CLO) != (uint32_t)t.clip_lo || lite.read(R_CHI) != (uint32_t)t.clip_hi ||
+        lite.read(R_TAB) != (uint32_t)t.tab || lite.read(R_TAB + 4) != (uint32_t)(t.tab >> 32) ||
+        lite.read(R_SPLIT) != (uint32_t)t.split)
       tb_fatal("int8 register read-back mismatch");
   }
 
@@ -292,20 +308,49 @@ struct Tb {
     return (uint8_t)rng();
   }
 
+  // A table-mode input: data mode 0 near the job's thresholds and split (and the
+  // int16 edges) half of the time, 1 any int16, 2 a conv output's spread.
+  uint16_t rnd_x(const Case& t) {
+    auto clamp16 = [](int64_t v) { return (uint16_t)(int16_t)std::min<int64_t>(32767, std::max<int64_t>(-32768, v)); };
+    static const int16_t edge[] = {-32768, -32767, -1, 0, 1, 32766, 32767};
+    if (t.data_mode == 0 && (rng() & 1)) {
+      const int64_t d = (int64_t)(rng() % 4) - 2;
+      switch (rng() % 4) {
+        case 0:  return (uint16_t)edge[rng() % (sizeof edge / sizeof edge[0])];
+        case 1:  return clamp16((int64_t)t.split + d);
+        default: {
+          const size_t i = rng() % 512;
+          const int64_t e = (int64_t)t.tv[i] + d;
+          return clamp16(i >= 256 ? -e : e);               // x' = -x on the lower branch
+        }
+      }
+    }
+    if (t.data_mode == 2) return clamp16((int64_t)std::lround(std::normal_distribution<double>(0, 3000)(rng)));
+    return (uint16_t)rng();
+  }
+
   // An int8 job: the data, the oracle (and the fixture), the run, the check.
   uint64_t run8(Case& t) {
     const uint32_t c_inc = c_inc_of(t);
     const uint64_t a_w = span_words(t, t.a_inc, true) + 1;
     const uint64_t b_w = span_words(t, t.b_inc, true) + 1;
     const uint64_t c_w = span_words(t, c_inc, false);
-    for (uint64_t i = 0; i < 16 * a_w; i++) mem.wr8(t.a + i, i < t.av8.size() ? t.av8[i] : rnd8(t.data_mode));
-    for (uint64_t i = 0; i < 16 * b_w; i++) mem.wr8(t.b + i, i < t.bv8.size() ? t.bv8[i] : rnd8(t.data_mode));
+    if (t.tabm()) {                                     // int16 a, the table image
+      for (uint64_t i = 0; i < 8 * a_w; i++)
+        mem.wr16(t.a + 2 * i, 2 * i + 1 < t.av8.size() ? (uint16_t)(t.av8[2 * i] | (t.av8[2 * i + 1] << 8))
+                                                        : rnd_x(t));
+      for (int i = 0; i < 512; i++)
+        for (int k = 0; k < 4; k++) mem.wr8(t.tab + 4 * i + k, (uint8_t)((uint32_t)t.tv[i] >> (8 * k)));
+    } else {
+      for (uint64_t i = 0; i < 16 * a_w; i++) mem.wr8(t.a + i, i < t.av8.size() ? t.av8[i] : rnd8(t.data_mode));
+      for (uint64_t i = 0; i < 16 * b_w; i++) mem.wr8(t.b + i, i < t.bv8.size() ? t.bv8[i] : rnd8(t.data_mode));
+    }
     for (uint64_t i = 0; i < 16 * c_w; i++) mem.wr8(t.c + i, (uint8_t)(0xDE ^ (i & 1)));   // poison
 
     Vo8Job j;
     j.size = t.size; j.op = t.op; j.outer = t.outer; j.a_inc = t.a_inc; j.b_inc = t.b_inc;
     j.fmt = t.fmt; j.shift = t.shift; j.clip_lo = t.clip_lo; j.clip_hi = t.clip_hi;
-    j.a = t.a; j.b = t.b; j.c = t.c;
+    j.a = t.a; j.b = t.b; j.c = t.c; j.tab = t.tab; j.split = t.split;
     const std::map<uint64_t, uint8_t> ref = vo8_reference(mem, j);
     if (!t.cv8.empty()) {                               // the oracle against the specification
       if (t.cv8.size() < (size_t)t.outer * t.size) tb_fatal("%s: c.hex too short", t.label.c_str());
@@ -319,7 +364,7 @@ struct Tb {
     }
 
     mem.written.clear();
-    const uint64_t rd1_bursts0 = rd1.bursts_total;
+    const uint64_t rd1_bursts0 = rd1.bursts_total, rd1_beats0 = rd1.beats_total;
     wr64(R_A, t.a); wr64(R_B, t.b); wr64(R_C, t.c);
     lite.write(R_SIZE, t.size); lite.write(R_OP, t.op); lite.write(R_OUTER, t.outer);
     lite.write(R_AINC, t.a_inc); lite.write(R_BINC, t.b_inc); lite.write(R_ACT, t.act);
@@ -330,7 +375,14 @@ struct Tb {
     if (!(lite.read(R_CTRL) & 4)) tb_fatal("kernel not idle before start");
     const uint64_t cyc = kick(t);
     if (!cyc) return 0;
-    if (unary(t) && rd1.bursts_total != rd1_bursts0) tb_fatal("%s: unary op read gmem1", t.label.c_str());
+    if (t.tabm()) {
+      const uint64_t want = (t.size && t.outer) ? 128 : 0;
+      if (rd1.beats_total - rd1_beats0 != want)
+        tb_fatal("%s: gmem1 read %llu words, not the table's %llu", t.label.c_str(),
+                 (unsigned long long)(rd1.beats_total - rd1_beats0), (unsigned long long)want);
+    } else if (unary(t) && rd1.bursts_total != rd1_bursts0) {
+      tb_fatal("%s: unary op read gmem1", t.label.c_str());
+    }
 
     size_t bad = 0, stray = 0;
     for (const auto& kv : ref) {
@@ -550,6 +602,7 @@ static void place(Case& t, std::mt19937& rng) {
   t.a = next(span_words(t, t.a_inc, true) + 1);
   t.b = next(span_words(t, t.b_inc, true) + 1);
   t.c = next(span_words(t, c_inc, false));
+  if (t.tabm()) t.tab = next(128);
 }
 
 static uint32_t round8(uint32_t v) { return (v + 7) / 8 * 8; }
@@ -630,6 +683,7 @@ static Case random_case(std::mt19937& rng) {
     t.a_inc = U(0, 120); t.b_inc = U(0, 120);
   }
   t.data_mode = (int)U(0, 2);
+  if (U(0, 9) == 0) t.fmt = U(0, 0x7FFF) << 1;         // without b0 the int8 registers are ignored
   char buf[96];
   std::snprintf(buf, sizeof buf, "rand_s%u_op%u_o%u_i%u_%u_act%u_al%x", t.size, t.op, t.outer,
                 t.a_inc, t.b_inc, t.act, t.alpha);
@@ -643,13 +697,16 @@ static uint32_t round16(uint32_t v) { return (v + 15) / 16 * 16; }
 // shifts and clamps of real layers (an add of two grids a few bits apart, a
 // Relu / Relu6) and any register value at times; sometimes outside the
 // contract (other strides, op codes past MUL: a alone).
+static Case random_case_tab(std::mt19937& rng);
+
 static Case random_case8(std::mt19937& rng) {
   auto U = [&](uint32_t lo, uint32_t hi) { return std::uniform_int_distribution<uint32_t>(lo, hi)(rng); };
+  if (U(0, 3) == 0) return random_case_tab(rng);
   Case t;
   const uint32_t ops[] = {0, 0, 0, 1, 2, 2, 4, 4, 5, 3, 7, 10, 11};
   t.op  = ops[U(0, 12)];
   t.fmt = 1 | (U(0, 7) << 1);
-  if (U(0, 9) == 0) t.fmt |= U(0, 0xFFFF) << 4;        // ignored bits
+  if (U(0, 9) == 0) t.fmt |= U(0, 0x7FFF) << 5;        // ignored bits (b4: the table mode)
   const bool any = U(0, 7) == 0;
   const uint32_t sa = any ? U(0, 15) : U(0, 4), sb = any ? U(0, 15) : U(0, 4);
   const uint32_t so = any ? U(0, 31) : (t.op == 2 ? U(0, 16) : U(0, 8));
@@ -690,6 +747,97 @@ static Case random_case8(std::mt19937& rng) {
   char buf[128];
   std::snprintf(buf, sizeof buf, "rand8_s%u_op%u_o%u_i%u_%u_f%x_sh%x_%d_%d", t.size, t.op, t.outer,
                 t.a_inc, t.b_inc, t.fmt & 15, t.shift & 0x3F0F0F, t.clip_lo, t.clip_hi);
+  t.label = buf;
+  return t;
+}
+
+// A random table T[2][256] (int8_spec.act8_table's layout: T[b][0..254] the
+// thresholds, T[b][255] the pad, never read): mostly sorted thresholds within
+// the int16 range with "never" entries (the pad's 65536, or any value past
+// 32768) at the end, as an activation's; sometimes sorted over any int32 (the
+// 17-bit saturation), unsorted (the search, not the count), or constant.
+static std::vector<int32_t> random_table(std::mt19937& rng) {
+  auto U = [&](uint32_t lo, uint32_t hi) { return std::uniform_int_distribution<uint32_t>(lo, hi)(rng); };
+  auto I = [&](int32_t lo, int32_t hi) { return std::uniform_int_distribution<int32_t>(lo, hi)(rng); };
+  std::vector<int32_t> T(512);
+  const uint32_t kind = U(0, 9);
+  for (int b = 0; b < 2; b++) {
+    int32_t* t = &T[256 * b];
+    if (kind <= 5) {
+      int32_t lo = I(-33000, 33000), hi = I(-33000, 33000);
+      if (lo > hi) std::swap(lo, hi);
+      const int n_inf = (U(0, 2) == 0) ? (int)U(0, 255) : (int)U(0, 8);
+      const int32_t inf = (U(0, 3) == 0) ? I(32769, INT32_MAX) : 65536;
+      for (int i = 0; i < 255; i++) t[i] = I(lo, hi);
+      std::sort(t, t + 255);
+      for (int i = 255 - n_inf; i < 255; i++) t[i] = inf;
+    } else if (kind == 6) {
+      for (int i = 0; i < 255; i++) t[i] = (int32_t)rng();
+    } else if (kind <= 8) {
+      for (int i = 0; i < 255; i++)
+        t[i] = (U(0, 1) == 0) ? (int32_t)rng() : I(-70000, 70000);
+      t[U(0, 254)] = INT32_MIN; t[U(0, 254)] = INT32_MAX;
+      std::sort(t, t + 255);
+    } else {
+      const int32_t v[] = {INT32_MIN, -32768, 0, 32768, 65536, INT32_MAX};
+      const int32_t c = v[U(0, 5)];
+      for (int i = 0; i < 255; i++) t[i] = c;
+    }
+    t[255] = (U(0, 3) == 0) ? (int32_t)rng() : 65536;   // the pad (never read)
+  }
+  return T;
+}
+
+// A table-mode job (fmt 0x11): random tables and splits, mostly within the
+// contract (a_inc 0 or a multiple of 16, the c stride a_inc + b_inc a multiple
+// of 16), sometimes outside it; the ignored registers random.
+static Case random_case_tab(std::mt19937& rng) {
+  auto U = [&](uint32_t lo, uint32_t hi) { return std::uniform_int_distribution<uint32_t>(lo, hi)(rng); };
+  Case t;
+  t.fmt = 0x11 | (U(0, 7) << 1);                        // the offset bits are ignored
+  if (U(0, 9) == 0) t.fmt |= U(0, 0x7FF) << 5;
+  t.op = U(0, 14); t.act = U(0, 9); t.alpha = (uint32_t)rng();
+  t.shift = (U(0, 1) == 0) ? 0 : (uint32_t)rng();
+  if (U(0, 1)) { t.clip_lo = (int32_t)rng(); t.clip_hi = (int32_t)rng(); }
+  t.tv = random_table(rng);
+  switch (U(0, 5)) {
+    case 0:  t.split = -32768; break;                   // the lower table unused
+    case 1:  t.split = (int32_t)rng(); break;            // any int32
+    case 2:  t.split = (int32_t)U(32760, 32776) - (U(0, 1) ? 65536 : 0); break;   // the int16 edges
+    default: t.split = std::uniform_int_distribution<int32_t>(-32768, 32767)(rng);
+  }
+  const uint32_t shape = U(0, 9);
+  if (shape <= 2) {                                    // one run
+    t.size = (U(0, 2) == 0) ? U(1, 40) : U(1, 9000);
+    t.outer = 1;
+  } else if (shape <= 5) {                             // rows: a strided, c at a_inc + b_inc
+    t.size = (U(0, 2) == 0) ? U(1, 40) : U(1, 700);
+    t.outer = U(2, 40);
+    t.a_inc = (U(0, 2) == 0 && t.size % 16 == 0) ? t.size : round16(t.size) + 16 * U(0, 3);
+    t.b_inc = 16 * U(0, 3);
+  } else if (shape == 6) {                             // a broadcast (replayed up to 2048 elements)
+    t.size = (U(0, 1) == 0) ? U(1, 300) : U(2030, 2070);
+    t.outer = U(2, 6);
+    t.a_inc = 0;
+    t.b_inc = round16(t.size) + 16 * U(0, 2);
+  } else if (shape == 7) {                             // contiguous a and c
+    t.size = 16 * U(1, 200);
+    t.outer = U(2, 30);
+    t.a_inc = t.size; t.b_inc = 0;
+  } else if (shape == 8) {                             // short runs, tails
+    const uint32_t sizes[] = {1, 7, 8, 9, 15, 16, 17, 24, 31, 33};
+    t.size = sizes[U(0, 9)];
+    t.outer = U(1, 8);
+    t.a_inc = round16(t.size) + 16 * U(0, 1);
+    t.b_inc = 16 * U(0, 2);
+  } else {                                             // outside the contract / corner
+    t.size = U(0, 3) == 0 ? 0 : U(1, 100);
+    t.outer = U(0, 6);
+    t.a_inc = U(0, 120); t.b_inc = U(0, 120);
+  }
+  t.data_mode = (int)U(0, 2);
+  char buf[128];
+  std::snprintf(buf, sizeof buf, "randt_s%u_o%u_i%u_%u_sp%d", t.size, t.outer, t.a_inc, t.b_inc, t.split);
   t.label = buf;
   return t;
 }
@@ -741,9 +889,11 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
 }
 
 // int8 fixtures (scripts/gen_fixtures.py): manifest.txt
-//   idx size op outer a_inc b_inc fmt shift clip_lo clip_hi label
+//   idx size op outer a_inc b_inc fmt shift clip_lo clip_hi label [split]
 // + test_NN_{a,b}.hex (the regions' bytes from the base) and test_NN_c.hex
-// (c [outer][size]); 16 bytes a line, byte 0 first.
+// (c [outer][size]); 16 bytes a line, byte 0 first.  The table mode (fmt 0x11):
+// a.hex the int16 region's bytes, test_NN_t.hex the table image (2 KiB), the
+// split the line's last column.
 static std::vector<uint8_t> read_hex8(const std::string& path) {
   std::ifstream f(path);
   if (!f) tb_fatal("cannot open %s", path.c_str());
@@ -774,7 +924,18 @@ static std::vector<Case> load_fixtures8(const std::string& dir) {
     char pre[32];
     std::snprintf(pre, sizeof pre, "/test_%02d_", idx);
     t.av8 = read_hex8(dir + pre + "a.hex");
-    if (vo8_binary(t.op)) t.bv8 = read_hex8(dir + pre + "b.hex");
+    if (t.tabm()) {
+      long long sp;
+      if (!(is >> sp)) tb_fatal("table-mode manifest line without its split: %s", line.c_str());
+      t.split = (int32_t)sp;
+      const std::vector<uint8_t> img = read_hex8(dir + pre + "t.hex");
+      if (img.size() != 2048) tb_fatal("%s: the table image is %zu bytes", t.label.c_str(), img.size());
+      t.tv.resize(512);
+      for (int i = 0; i < 512; i++)
+        t.tv[i] = (int32_t)(img[4 * i] | (img[4 * i + 1] << 8) | (img[4 * i + 2] << 16) | ((uint32_t)img[4 * i + 3] << 24));
+    } else if (vo8_binary(t.op)) {
+      t.bv8 = read_hex8(dir + pre + "b.hex");
+    }
     t.cv8 = read_hex8(dir + pre + "c.hex");
     out.push_back(std::move(t));
   }
@@ -866,7 +1027,6 @@ int main(int argc, char** argv) {
     add("perf_add_64k", 65536, 0, 1, 0, 0);
     add("perf_mul_64k", 65536, 2, 1, 0, 0);
     add("perf_relu_64k", 65536, 4, 1, 0, 0);
-    add("perf_div_8k", 8192, 3, 1, 0, 0);
     add("perf_bias_64x1024", 1024, 0, 64, 1024, 0);        // replay of a 1024-element b
     add("perf_bcast_12_stride16", 12, 0, 1000, 16, 0);    // two-word runs
     add("perf_bcast_8_x4096", 8, 0, 4096, 8, 0);          // contiguous a, one-word b replay
@@ -887,6 +1047,15 @@ int main(int argc, char** argv) {
     add8("perf8_relu_64k", 65536, 4, 1, 0, 0);
     add8("perf8_bias_64x1024", 1024, 0, 64, 1024, 0);
     add8("perf8_res_add_56x56x64", 3136, 0, 64, 3136, 3136);   // a residual add, NCHW planes
+    auto addt = [&](const char* l, uint32_t size, uint32_t outer, uint32_t ai, uint32_t bi) {
+      Case t;
+      t.label = l; t.size = size; t.outer = outer; t.a_inc = ai; t.b_inc = bi;
+      t.fmt = 0x11; t.split = -300; t.tv = random_table(crng);
+      cases.push_back(t);
+    };
+    addt("perf8_act_64k", 65536, 1, 0, 0);               // the table mode: int16 in, int8 out
+    addt("perf8_act_64x1024", 1024, 64, 1024, 0);
+    addt("perf8_act_80x80x16_planes", 6400, 16, 6400, 0);   // YOLOv5n: a SiLU over a conv's planes
   }
   for (int i = 0; i < n_random; i++) cases.push_back(random_case(crng));
   if (cases.empty()) tb_fatal("nothing to run (use --fixtures, --random, --case or --perf)");

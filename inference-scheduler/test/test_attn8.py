@@ -1,21 +1,21 @@
 # Copyright 2026 Ivan Gubochkin
 # SPDX-License-Identifier: Apache-2.0
 
-"""A Llama on the 8-bit platform (doc/plans/INT8_PLAN.md §11.4 step 3, src/attn8.py;
-src/llama.py ``i8``): the linears W8A16 on MatmulKernel8, the attention prep on
-RowOpsKernel8 (K_I8: ROPE of q / k and the COPY of v into int8, rounded once), q.K^T on
-ConvKernel8 (the K cache rows as runtime weights, the q image blocked with a constant δ
-plane: one shift per head), the softmax on VectorOPKernel8's unit (a prefill) or the host
-(a decode step), P.V on MatmulKernel8 (W8A16: the softmax's int16 P times the int8 V cache
-rows) into o_proj's int8 input — merged in place in a decode step, by the row-ops unit's
-byte TRANSPOSEs in a prefill.
+"""A Llama on the 8-bit platform (doc/plans/INT8_PLAN.md §11.4 step 3, §11.9, src/attn8.py;
+src/llama.py ``i8``): every linear W8A16 on ConvKernel8 in P4's roles (no MatmulKernel8),
+the attention prep on RowOpsKernel8 (K_I8: ROPE of q / k and the COPY of v into int8,
+rounded once), q.K^T on ConvKernel8 (the K cache rows as runtime weights, the q image
+blocked with a constant δ plane: one shift per head), the softmax on VectorOPKernel8's unit
+(a prefill) or the host (a decode step), P.V on ConvKernel8 (W8A16: the softmax's int16 P as
+the conv weights, the int8 V cache rows as x) into o_proj's int16 input — merged in place
+in a decode step, through ConvKernel8's y channel pattern in a prefill.
 
 Gates on the tiny Llama of gen_llama_models.py: a session of the entries (prefills of one
 and two chunks, the head, decode steps; test_llama.Session) equals the study's
-...+i8a16+i8r1+i8p16 bit for bit; the generated C of the decode and prefill entries on
+...+i8a16+i8r1+i8p16+i8o16 bit for bit; the generated C of the decode and prefill entries on
 the software kernels (test/host_emu.py) equals the simulation.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
 
 import os
@@ -55,8 +55,8 @@ class TestLlama8(_Tiny, unittest.TestCase):
         from src.codegen import CodeGenerator
         from src.graph import OnnxGraph
         from src.llm_nodes import LlmAttnMergeNode
-        from src.nodes import MatmulNode
-        from src.rowops_nodes import AttnMerge8RoNode, AttnPrepRoNode
+        from src.nodes import MatmulConvNode, MatmulNode
+        from src.rowops_nodes import AttnPrepRoNode
         c = self.G.TINY
         L, KV = c["num_hidden_layers"], c["num_key_value_heads"]
         for kind, T in (("decode", 1), ("prefill", 16)):
@@ -67,22 +67,23 @@ class TestLlama8(_Tiny, unittest.TestCase):
                 self.assertEqual(kinds.count(LlmAttnScores8Node), L * KV)
                 self.assertEqual(kinds.count(LlmAttnPV8Node), L * KV)
                 self.assertTrue(all(sn.i8 for sn in g.nodes if isinstance(sn, AttnPrepRoNode)))
-                self.assertTrue(all(sn.k8 for sn in g.nodes if isinstance(sn, MatmulNode)))
+                self.assertEqual(kinds.count(MatmulNode), 0)                 # no MatmulKernel8
+                self.assertGreaterEqual(kinds.count(MatmulConvNode), 7 * L)  # q k v o gate up down (+ head)
+                self.assertTrue(all(sn.k8 for sn in g.nodes if isinstance(sn, MatmulConvNode)))
                 for sn in g.nodes:
                     if isinstance(sn, LlmAttnScores8Node):
                         self.assertTrue(0 <= sn.S and sn.delta.min() == 0 and sn.delta.max() <= 7)
                     if isinstance(sn, LlmAttnPV8Node):
-                        self.assertEqual(sn.gemv_kw, int(T * sn.G <= 4))
-                merges = [sn for sn in g.nodes if isinstance(sn, (LlmAttnMergeNode, AttnMerge8RoNode))]
+                        self.assertEqual((sn.k8, sn.output.dma, sn.fmt8), (True, None, 36))
+                merges = [sn for sn in g.nodes if isinstance(sn, LlmAttnMergeNode)]
                 self.assertEqual(len(merges), L)
-                if T == 1:                     # merged in place: the helper (the LLM library's) never called
-                    self.assertTrue(all(isinstance(sn, LlmAttnMergeNode) and sn.in_place for sn in merges))
-                else:
-                    self.assertTrue(all(isinstance(sn, AttnMerge8RoNode) for sn in merges))
+                # merged in place: views in a decode step, the y channel pattern in a prefill
+                self.assertTrue(all(isinstance(sn, LlmAttnMergeNode) and sn.in_place for sn in merges))
+                self.assertEqual(all(sn.patterned for sn in merges), T > 1)
                 src = cg.generate_source()
-                for k in ("run_conv8_at(", "run_matmul8_off(", "XRowopskernel8_"):
+                for k in ("run_conv8_at(", "XRowopskernel8_"):
                     self.assertIn(k, src)
-                for k in ("XConvkernel_", "XMatmulkernel_", "XRowopskernel_", "XVectoropkernel_"):
+                for k in ("XConvkernel_", "XMatmulkernel", "run_matmul8", "XRowopskernel_", "XVectoropkernel_"):
                     self.assertNotIn(k, src)
                 self.assertEqual(src.count("llm_attn_merge("), src.count("static void llm_attn_merge("))
 
@@ -110,31 +111,29 @@ class TestLlama8(_Tiny, unittest.TestCase):
                 np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
 
     def test_library_keeps_one_copy_per_weight(self):
-        """llm_entries.entry_graphs: every reader of a weight reads it in one layout — a
-        weight a prefill reads in the image of kernel width matmul_conv8.kw_for(K)
-        (MatmulKernel8 streams B per 4-row panel in any layout; P4's x is that image) — so
-        no weight has a second copy (multi.py would rename it '<name>@1')."""
+        """llm_entries.entry_graphs: every reader of a weight — the decode and prefill
+        linears and the LM head, all P4 convs — reads it as the image of kernel width
+        matmul_conv8.kw_for(K), so no weight has a second copy (multi.py would rename it
+        '<name>@1')."""
         from src.codegen.multi import MultiEntryGenerator
         from src.llm_entries import entry_graphs
         from src.matmul_conv8 import kw_for
-        from src.nodes import MatmulNode
+        from src.nodes import MatmulConvNode, MatmulNode
         fe = self._fe()
         models = {"decode": fe.entry("decode", 1), "head": fe.entry("head", 1)}
         models.update({f"prefill_{b}": fe.entry("prefill", b) for b in BUCKETS})
         gs = entry_graphs(models)
         layouts = {}
         for _name, g in gs:
+            self.assertFalse(any(isinstance(sn, MatmulNode) and not isinstance(sn, MatmulConvNode)
+                                 for sn in g.nodes))
             for sn in g.nodes:
-                if isinstance(sn, MatmulNode) and sn.m >= 64:        # the GEMV image's plane
-                    layouts.setdefault(sn.inputs[1].onnx_name, set()).add((sn.gemv_kw, bool(sn.b_packed)))
+                if isinstance(sn, MatmulConvNode):
+                    layouts.setdefault(sn.inputs[1].onnx_name, set()).add((sn.kw, kw_for(sn.k)))
         self.assertTrue(layouts)
         for w, lay in layouts.items():
             self.assertEqual(len(lay), 1, f"{w}: {lay}")
-        # a weight a prefill reads is pinned to kw_for(K) (P4's x, the decode GEMVs' B)
-        pre = {sn.inputs[1].onnx_name: kw_for(sn.k) for name, g in gs if name.startswith("prefill_")
-               for sn in g.nodes if isinstance(sn, MatmulNode)}
-        for w, kw in pre.items():
-            self.assertEqual(layouts.get(w, {(kw, False)}), {(kw, False)}, w)
+            self.assertEqual(len(set(next(iter(lay)))), 1, f"{w}: {lay}")      # the pinned kw_for(K)
         mg = MultiEntryGenerator(gs, "llama_tiny_i8")
         names = [n for n, t in mg.cg._graph._tensors.items() if getattr(t, "is_weight", False)]
         self.assertTrue(names)

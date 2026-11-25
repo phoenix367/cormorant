@@ -5,7 +5,7 @@
 doc/plans/INT8_PLAN.md §11.3 step 2.2a): W8A16 — int16 x at one exponent, int8
 weights per output channel, the conv's bias at the accumulator's grid, int16 y.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+The 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it).  Gates: the
 simulation equals int8_spec (im2col + matmul_w8a16 + requant, as ConvKernel8's
 fixtures compute it); the weight image is the fixture generator's; the

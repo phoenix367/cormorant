@@ -23,6 +23,11 @@ route B; doc/plans/YOLO_PLAN.md §3).  Host only.
             in blocks of 32 channels; onnx_i8.policy_options), calibrated on
             every 4th image
             -> assets/study/yolo_i8_study[_TAG].json
+  sched     the scheduler on the 8-bit platform (INT8_PLAN §11.8): the policy's calibrated
+            formats in the cut graph's axi.numeric (onnx_i8.annotate) ->
+            assets/study/yolov5n_<policy>[_TAG].onnx, then the scheduler's simulation
+            (AXI_PLATFORM=kv260_i8, the CLI's graph options) against onnx_i8's 8-bit run on
+            the images, every head bit for bit (--policies one policy, --onnx a fine-tuned graph)
 
 usage: inference-scheduler/.venv/bin/python demo/object_detection/scripts/yolo_study.py CMD
            [--images N] [--workers K]
@@ -282,16 +287,61 @@ def cmd_i8(a) -> int:
     return 0
 
 
+def cmd_sched(a) -> int:
+    os.environ.setdefault("AXI_PLATFORM", "kv260_i8")
+    sys.path.insert(0, os.path.join(REPO, "demo", "image_classification", "scripts"))
+    import onnx_i8 as oi
+    from src import platform_config
+    from src.codegen import CodeGenerator
+    from src.graph import OnnxGraph
+    if not platform_config.is_i8():
+        raise SystemExit(f"sched: AXI_PLATFORM={platform_config.name()} is not an 8-bit platform")
+    pol = a.policies.split(",")[0]
+    t0 = time.time()
+    xs = []
+    for im, _lab in coco128()[:a.images or 16]:
+        x, _r, _pad = yp.letterbox(Image.open(im))
+        xs.append(np.asarray(x, np.float64)[None])
+    src = a.onnx or model_path(True)
+    g = oi.Graph(src)
+    inp = g.inputs[0]
+    fm = oi.calibrate(g, [{inp: x} for x in xs[::4]], **oi.policy_options(pol))
+    os.makedirs(os.path.join(ASSETS, "study"), exist_ok=True)
+    dst = os.path.join(ASSETS, "study", f"yolov5n_{pol}{'_' + a.tag if a.tag else ''}.onnx")
+    oi.annotate(src, fm, dst)
+    og = OnnxGraph(dst, fuse_act=True, s2d_stem=True)            # the CLI's graph options
+    cg = CodeGenerator(og, model_path=dst)
+    kinds = {}
+    for sn in og.nodes:
+        k = type(sn).__name__ + ("8" if getattr(sn, "k8", False) else "")
+        kinds[k] = kinds.get(k, 0) + 1
+    print(f"{pol}: {dst}; nodes {kinds}, folded {og.fuse8_counts}  ({time.time() - t0:.0f} s)", flush=True)
+    bad = 0
+    for i, x in enumerate(xs):
+        tr = {}
+        want = g.run_i8({inp: x}, fm, trace=tr)
+        got = cg.simulate({inp: tr[inp].v})
+        same = all(np.array_equal(np.asarray(got[o]).reshape(w.shape), w)
+                   for o, w in zip(g.outputs, want, strict=True))
+        bad += int(not same)
+        if not same and bad == 1:
+            print(f"image {i}: the simulation differs from the study", flush=True)
+    print(f"{pol}: {len(xs) - bad} / {len(xs)} images bit-exact with the study (every head)  "
+          f"({time.time() - t0:.0f} s)", flush=True)
+    return 1 if bad else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.strip().split("\n\n")[0])
-    ap.add_argument("cmd", choices=("fetch", "validate", "study", "i8"))
+    ap.add_argument("cmd", choices=("fetch", "validate", "study", "i8", "sched"))
     ap.add_argument("--images", type=int, default=0, help="the first N COCO128 images (default: all)")
     ap.add_argument("--workers", type=int, default=6, help="study: simulation processes")
     ap.add_argument("--policies", default="i8,i8b", help="i8: onnx_i8.policy_options names")
-    ap.add_argument("--tag", default="", help="i8: suffix of the results file")
-    ap.add_argument("--onnx", default=None, help="i8: the cut graph to judge (yolo_qat.py's output)")
+    ap.add_argument("--tag", default="", help="i8 / sched: suffix of the results / annotated file")
+    ap.add_argument("--onnx", default=None, help="i8 / sched: the cut graph to judge (yolo_qat.py's output)")
     a = ap.parse_args(argv)
-    return {"fetch": cmd_fetch, "validate": cmd_validate, "study": cmd_study, "i8": cmd_i8}[a.cmd](a)
+    return {"fetch": cmd_fetch, "validate": cmd_validate, "study": cmd_study, "i8": cmd_i8,
+            "sched": cmd_sched}[a.cmd](a)
 
 
 if __name__ == "__main__":

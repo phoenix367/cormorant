@@ -582,7 +582,10 @@ class ScheduledNode:
 
     @property
     def uses_activation_unit(self) -> bool:
-        """An activation op, or an act the activation unit computes."""
+        """An activation op, or an act the activation unit computes (not VectorOPKernel8's
+        table activation, src/vectorop8.py)."""
+        if getattr(self, "act8", False):
+            return False
         return (self.op_code in ACTIVATION_OPS
                 or self.act in (ACT_LEAKY_RELU, ACT_SILU, ACT_GELU, ACT_GELU_TANH))
 
@@ -711,14 +714,9 @@ class MatmulNode:
     # ._plan_matmul): 0 = the tiled path, kw = the image path at kw; None =
     # choose_gemv decides.  Read by choose_gemv only.
     plan_kw:        Optional[int] = None
-    # MatmulKernel8 (the 8-bit platform, src/matmul8.py): k8 = a MatmulKernel8 call
-    # (inputs then [A, B, P], P the column records), its fmt register, the columns'
-    # output shifts and A's exponent and kind (the simulator's)
+    # (always MatmulKernel: the 8-bit platform has no MatmulKernel8 and lowers every
+    # MatMul onto ConvKernel8, src/matmul_conv8.py, INT8_PLAN §11.9)
     k8:             bool = False
-    fmt8:           int = 0
-    mm8_shift:      Optional[np.ndarray] = field(default=None, repr=False)
-    mm8_aexp:       int = 0
-    mm8_a8:         bool = False
 
     # Compatibility shims for _compute_alloc_sizes / _broadcast_io_map.
     # These are always derived constants — never set by callers.
@@ -1029,9 +1027,6 @@ class MatmulNode:
         a = self.inputs[0].c_name
         b = self.inputs[1].c_name
         c = self.output.c_name
-        if self.k8:
-            return self._emit_call8(layouts, a, b, c)
-
         if self.outer_count == 1:
             a_lay = layouts.get(self.inputs[0].onnx_name)
             y_lay = layouts.get(self.output.onnx_name)
@@ -1068,43 +1063,6 @@ class MatmulNode:
             f"                      {self.n}u, {self.k}u, {self.m}u, {self.batch}u,",
             f"                      {self.a_batch_stride}u, {self.b_batch_stride}u,"
             f" {self.c_batch_stride}u, {int(self.b_packed)}u, {self.gemv_kw}u);",
-            "    }",
-        ])
-
-    def _emit_call8(self, layouts: dict, a: str, b: str, c: str) -> str:
-        """run_matmul8() / run_matmul8_at(): MatmulKernel8 (src/matmul8.py) with the
-        column records P (inputs[2], broadcast across the batch) and fmt.  The
-        strides as run_matmul's: A / C in elements, B in bytes (one int8 weight a
-        byte, so the element counts carry over)."""
-        p = self.inputs[2].c_name
-        tail = f" {int(self.b_packed)}u, {self.gemv_kw}u, {self.fmt8}u);"
-        ab = self.inputs[0].dma_elem_bytes                 # an int8 A / C: elements are bytes
-        cb = self.output.dma_elem_bytes
-        if self.outer_count == 1:
-            a_lay = layouts.get(self.inputs[0].onnx_name)
-            y_lay = layouts.get(self.output.onnx_name)
-            a_row_stride = a_lay.stride if (a_lay and a_lay.gap > 0) else 0
-            c_row_stride = y_lay.stride if (y_lay and y_lay.gap > 0) else 0
-            if (a_row_stride and ab != 2) or (c_row_stride and cb != 2):
-                raise SchedulerError(f"MatMul '{self.onnx_node.name}': an int8 A / C with row gaps")
-            if a_row_stride != 0 or c_row_stride != 0:
-                eff_a = a_row_stride if a_row_stride != 0 else self.k
-                eff_c = c_row_stride if c_row_stride != 0 else self.m
-                return (f"    run_matmul8({a}, {b}, {c}, {p},\n"
-                        f"                1u, {self.k}u, {self.m}u, {self.n}u,\n"
-                        f"                {eff_a}u, {self.b_batch_stride}u, {eff_c}u," + tail)
-            return (f"    run_matmul8({a}, {b}, {c}, {p},\n"
-                    f"                {self.n}u, {self.k}u, {self.m}u, {self.batch}u,\n"
-                    f"                {self.a_batch_stride}u, {self.b_batch_stride}u,"
-                    f" {self.c_batch_stride}u," + tail)
-        return "\n".join([      # byte offsets (A / C elements of their own width, B bytes)
-            f"    for (unsigned _i = 0u; _i < {self.outer_count}u; _i++) {{",
-            f"        run_matmul8_at({a}, _i * {self.a_outer_stride * ab}u,",
-            f"                       {b}, _i * {self.b_outer_stride}u,",
-            f"                       {c}, _i * {self.c_outer_stride * cb}u, {p},",
-            f"                       {self.n}u, {self.k}u, {self.m}u, {self.batch}u,",
-            f"                       {self.a_batch_stride}u, {self.b_batch_stride}u,"
-            f" {self.c_batch_stride}u," + tail,
             "    }",
         ])
 

@@ -1618,8 +1618,6 @@ class LlmAttnMergeNode(LlmNode):
         once merged in place."""
         if self.patterned:
             return [(off, span) for off, _p, span in self.pattern_views()]
-        if self.output.dma == "i8":           # int8 (the 8-bit platform): bytes -> Data_t words
-            return [(off // 2, t.alloc_numel) for off, t in zip(self.view_offsets(), self.inputs, strict=True)]
         return [(off, t.numel) for off, t in zip(self.view_offsets(), self.inputs, strict=True)]
 
     @classmethod
@@ -1638,24 +1636,15 @@ class LlmAttnMergeNode(LlmNode):
         _require(list(y.shape) == [T, H * HD], node, f"output must be [{T}][{H * HD}]")
         sn = cls(onnx_node=node, inputs=list(ins), output=y, index=index,
                  align_elems=align_elems, T=T, H=H, KV=KV, HD=HD, R=R, F=ctx.frac_bits)
-        # int8 (the 8-bit platform's P.V outputs, src/attn8.py): a decode step's merged in
-        # place (CodeGenerator._merge_in_place; c_call copies Data_t words), a prefill's on
-        # the row-ops unit (rowops_nodes.AttnMerge8RoNode)
-        kind = "dma:i8" if y.dma == "i8" else None
+        # (the 8-bit platform's P.V writes int16 too, src/attn8.py, INT8_PLAN §11.9)
         for t in ins + [y]:
-            sn._want(t, kind, "tensor")
-        if kind and T > 1:                       # an 8-bit prefill: the row-ops unit's byte TRANSPOSEs
-            from .rowops_nodes import from_llm_attn_merge8
-            return from_llm_attn_merge8(sn, tensors)
+            sn._want(t, None, "tensor")
         return sn
 
     def describe(self):
         return f"{self.KV} groups x {self.H // self.KV} heads x {self.T} rows -> [{self.T}][{self.H * self.HD}]"
 
     def c_call(self, ins, out, scratch, direct, dtype):
-        if self.output.dma == "i8":
-            raise SchedulerError(f"LlmAttnMerge '{_label(self.onnx_node)}': an int8 merge runs in place only "
-                                 f"(its P.V outputs could not be views of '{self.output.onnx_name}')")
         if self.R == 1:
             return [
                 "{",

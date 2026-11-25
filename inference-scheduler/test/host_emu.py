@@ -316,6 +316,32 @@ _VOP8_EXTRA = r"""
 #define XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA 0x84
 static uint32_t emu_vo8_fmt, emu_vo8_shift;
 static int32_t emu_vo8_lo = INT32_MIN, emu_vo8_hi = INT32_MAX;
+static uint64_t emu_vo8_tab;
+static int32_t emu_vo8_split;
+static inline void XVectoropkernel8_Set_tab(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_tab = (uint64_t)v; }
+static inline void XVectoropkernel8_Set_split(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_split = (int32_t)(uint32_t)v; }
+/* the table activation (fmt b4, int8_spec.act8_search): int16 a, int8 c, the job's 2 KiB table */
+static inline void emu_vo8_act8(XVectoropkernel8 *p)
+{
+    const int32_t *T = (const int32_t *)(uintptr_t)emu_vo8_tab;
+    const unsigned outer = p->outer ? p->outer : 1u, nw = (p->size + 15u) / 16u * 16u;
+    unsigned o, i;
+    for (o = 0; o < outer; o++) {
+        const int16_t *A = (const int16_t *)(uintptr_t)p->a + (size_t)o * p->a_inc;
+        int8_t *C = (int8_t *)(uintptr_t)p->c + (size_t)o * (p->a_inc + p->b_inc);
+        for (i = 0; i < nw; i++) {
+            int32_t x, xp, pos = 0, s;
+            const int32_t *t;
+            if (i >= p->size) { C[i] = 0; continue; }
+            x = A[i];
+            t = T + (x < emu_vo8_split ? 256 : 0);
+            xp = x < emu_vo8_split ? -x : x;
+            for (s = 7; s >= 0; s--)
+                if (t[pos + (1 << s) - 1] <= xp) pos += 1 << s;
+            C[i] = (int8_t)(pos - 128);
+        }
+    }
+}
 static inline void XVectoropkernel8_Set_fmt(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_fmt = (uint32_t)v; }
 static inline void XVectoropkernel8_Set_shift(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_shift = (uint32_t)v; }
 static inline void XVectoropkernel8_Set_clip_lo(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_lo = (int32_t)(uint32_t)v; }
@@ -338,6 +364,7 @@ static inline void XVectoropkernel8_Start(XVectoropkernel8 *p)
     const unsigned outer = p->outer ? p->outer : 1u;
     unsigned o, i, nw;
     if (!(emu_vo8_fmt & 1u)) { emu_vo16_start(p); return; }
+    if (emu_vo8_fmt & 16u) { emu_vo8_act8(p); return; }
     nw = (p->size + 15u) / 16u * 16u;
     for (o = 0; o < outer; o++) {
         const int8_t *A = (const int8_t *)(uintptr_t)p->a + (size_t)o * p->a_inc;
@@ -428,92 +455,6 @@ static inline void XMatmulkernel_Start(XMatmulkernel *p)
                 C[(size_t)r * p->m + j] = emu_sat(emu_floor_shift(acc, 8));
             }
     }
-}
-"""
-
-# MatmulKernel8 (the 8-bit platform, src/matmul8.py): the testbench oracle
-# kernels/matmul_i8_rtl/tb/verilator/m8_ref.h behind the 8-bit driver's API (bit-exact
-# with int8_spec): A int8 (x 2^(7 - δ)) or int16, B int8 in its layout, the column
-# records {int32 bias, u8 shift}, acc wrapped at 40 bits, C = sat(rne(acc / 2^s)).
-_MM8 = r"""
-#include "emu_common.h"
-#include <stdlib.h>
-typedef struct { u64 Ctrl_BaseAddress; u64 a, b, c, d, p; uint32_t n, k, m, batch, a_batch_stride, b_batch_stride,
-                 c_batch_stride, b_packed, gemv_kw, d_batch_stride, p_batch_stride, fmt; } XMatmulkernel8;
-static inline int XMatmulkernel8_Initialize(XMatmulkernel8 *p, const char *n)
-{ (void)n; memset(p, 0, sizeof *p); return 0; }
-#define MM8_SET64(f) static inline void XMatmulkernel8_Set_##f(XMatmulkernel8 *p, u64 v) { p->f = v; }
-#define MM8_SET(f) static inline void XMatmulkernel8_Set_##f(XMatmulkernel8 *p, u64 v) { p->f = (uint32_t)v; }
-MM8_SET64(a) MM8_SET64(b) MM8_SET64(c) MM8_SET64(d) MM8_SET64(p)
-MM8_SET(n) MM8_SET(k) MM8_SET(m) MM8_SET(batch) MM8_SET(a_batch_stride) MM8_SET(b_batch_stride)
-MM8_SET(c_batch_stride) MM8_SET(b_packed) MM8_SET(gemv_kw) MM8_SET(d_batch_stride) MM8_SET(p_batch_stride)
-MM8_SET(fmt)
-static inline int XMatmulkernel8_IsDone(XMatmulkernel8 *p) { (void)p; return 1; }
-static inline int XMatmulkernel8_Release(XMatmulkernel8 *p) { (void)p; return 0; }
-static inline size_t emu_mm8_b_index(const XMatmulkernel8 *t, unsigned kk, unsigned j)
-{
-    if (t->gemv_kw >= 1u) {
-        unsigned kw = (t->gemv_kw == 2u || t->gemv_kw == 4u || t->gemv_kw == 8u) ? t->gemv_kw : 1u;
-        size_t c;
-        if (kw == 1u) return (size_t)kk * t->m + j;
-        c = (size_t)(kk / (16u * kw)) * 16u + kk % 16u;
-        return (c * t->m + j) * kw + (kk / 16u) % kw;
-    }
-    if (t->b_packed) return ((size_t)(j / 64u) * t->k + kk) * 64u + j % 64u;
-    return (size_t)kk * t->m + j;
-}
-static inline int64_t emu_wrap40(int64_t v)
-{ const int64_t M = (int64_t)1 << 40; v &= M - 1; return v >= (M >> 1) ? v - M : v; }
-static inline int64_t emu_rne_shr(int64_t v, int s)
-{
-    int64_t fl, rem, half;
-    if (s == 0) return v;
-    fl = v >> s; rem = v - (fl << s); half = (int64_t)1 << (s - 1);
-    return (rem > half || (rem == half && (fl & 1))) ? fl + 1 : fl;
-}
-static inline void XMatmulkernel8_Start(XMatmulkernel8 *t)
-{
-    const int af = (t->fmt & 3u) == 3u ? 2 : (int)(t->fmt & 3u);
-    const int c16 = (int)((t->fmt >> 2) & 1u);
-    const unsigned ab = af == 2 ? 2u : 1u;
-    const unsigned k = t->k > 4096u ? 4096u : t->k;
-    unsigned bi, r, j, kk;
-    int64_t *xs = (int64_t *)malloc(sizeof(int64_t) * (k ? k : 1u));
-    for (bi = 0; bi < t->batch; bi++) {
-        const uint8_t *a0 = (const uint8_t *)(uintptr_t)t->a + (size_t)ab * bi * t->a_batch_stride;
-        const int8_t *b0 = (const int8_t *)(uintptr_t)t->b + (size_t)bi * t->b_batch_stride;
-        const uint8_t *d0 = (const uint8_t *)(uintptr_t)t->d + (size_t)bi * t->d_batch_stride;
-        const uint8_t *p0 = (const uint8_t *)(uintptr_t)t->p + 8u * (size_t)bi * t->p_batch_stride;
-        uint8_t *c0 = (uint8_t *)(uintptr_t)t->c + (size_t)(c16 ? 2u : 1u) * bi * t->c_batch_stride;
-        for (r = 0; r < t->n; r++) {
-            const uint8_t *arow = a0 + (size_t)ab * r * t->k;
-            for (kk = 0; kk < k; kk++) {
-                if (af == 2) {                    /* int16, read as int8_spec.w16_operand */
-                    int64_t v = (int16_t)(arow[2 * kk] | (arow[2 * kk + 1] << 8));
-                    v = v > 32639 ? 32639 : v < -32639 ? -32639 : v;
-                    xs[kk] = (v & 0xFF) == 0x80 ? v + 1 : v;
-                } else {
-                    int dl = af == 1 ? (d0[(size_t)r * (t->k / 32u) + kk / 32u] & 7) : 0;
-                    xs[kk] = (int64_t)(int8_t)arow[kk] * ((int64_t)1 << (7 - dl));
-                }
-            }
-            for (j = 0; j < t->m; j++) {
-                const uint8_t *pr = p0 + 8u * (size_t)j;
-                int64_t acc = (int32_t)((uint32_t)pr[0] | ((uint32_t)pr[1] << 8) | ((uint32_t)pr[2] << 16)
-                                        | ((uint32_t)pr[3] << 24));
-                int s = pr[4] & 63, q;
-                int64_t v, lo = c16 ? -32768 : -128, hi = c16 ? 32767 : 127;
-                if (s > 40) s = 40;
-                for (kk = 0; kk < k; kk++) acc += xs[kk] * (int64_t)b0[emu_mm8_b_index(t, kk, j)];
-                v = emu_rne_shr(emu_wrap40(acc), s);
-                v = v < lo ? lo : v > hi ? hi : v;
-                q = (int)v;
-                if (c16) { int16_t w = (int16_t)q; memcpy(c0 + 2u * ((size_t)r * t->m + j), &w, 2); }
-                else c0[(size_t)r * t->m + j] = (uint8_t)(int8_t)q;
-            }
-        }
-    }
-    free(xs);
 }
 """
 
@@ -1108,7 +1049,7 @@ def emu_files(dtype=None) -> list:
     project compiles against (build_and_run; demo/chat/scripts/llm_host_emu.py)."""
     return [("inference_buf_emu.c", buf_emu_source(dtype)), ("emu_common.h", _COMMON),
             ("xvectoropkernel.h", vop_source()), ("xmatmulkernel.h", _MM),
-            ("xmatmulkernel8.h", _MM8), ("xconvkernel8.h", _CV8), ("xvectoropkernel8.h", vop8_source()),
+            ("xconvkernel8.h", _CV8), ("xvectoropkernel8.h", vop8_source()),
             ("xrowopskernel8.h", _as_8bit(_ROWOPS, "XRowopskernel")), ("xpoolingkernel8.h", _PL8),
             ("xconvkernel.h", _CONV), ("xrowopskernel.h", _ROWOPS)]
 

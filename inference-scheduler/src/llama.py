@@ -196,15 +196,15 @@ class LlamaFrontend(GraphBuilder):
             raise ValueError(f"uprep: head_dim {cfg.HD} beyond the unit's ROPE segment (128)")
         if self.drope and not self.uprep:
             raise ValueError("drope needs the attention prep on the unit (uprep)")
-        # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's ...+i8a16+i8r1+i8p16,
-        # doc/plans/INT8_PLAN.md §11.4 step 3): int8 caches, q, the scores' int8 operands on
-        # ConvKernel8, P.V on MatmulKernel8 into o_proj's int8 input, the linears W8A16 on
-        # MatmulKernel8 (src/matmul8.py)
+        # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's ...+i8a16+i8r1+i8p16+i8o16,
+        # doc/plans/INT8_PLAN.md §11.4 step 3, §11.9): int8 caches, q, the scores' int8 operands
+        # on ConvKernel8, P.V on ConvKernel8 into o_proj's int16 input, every linear W8A16 on
+        # ConvKernel8 in P4's roles (src/matmul_conv8.py)
         self.i8 = bool(i8)
         if self.i8 and not (self.drope and decode_attn == "fpga" and prefill_attn == "fpga"):
             raise ValueError("i8 needs the attention on the FPGA, its prep on the unit in decode too (drope)")
         if self.i8:
-            pv_kw = 1                                  # MatmulKernel8 reads the V cache rows as they are
+            pv_kw = 1                                  # ConvKernel8's P.V reads the V cache rows as x as they are
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
         # LlmEmbed also reads image_state [image_rows][D] (float32 host state the
         # vision entry writes); ids V .. V + image_rows - 1 select its rows
@@ -409,10 +409,13 @@ class LlamaFrontend(GraphBuilder):
                    q_exp=[int(x) for x in (fm.q8(li) if self.i8 else fq)], **common, **prep_attrs)
         s = [self._t(f"{e}.l{li}.s{g}", [self.C, G * T], exp=0) for g in range(KV)]
         p = [self._t(f"{e}.l{li}.p{g}", [G * T, self.C], exp=0) for g in range(KV)]
-        o = [self._t(f"{e}.l{li}.o{g}", [G * T, HD], exp=0, **i8) for g in range(KV)]
+        # i8 (INT8_PLAN §11.9, the study's i8o16): P.V writes the o input int16 at the pv class's
+        # coarsest exponent, which o_proj reads W8A16 on ConvKernel8 (P4's roles)
+        fo16 = int(np.asarray(fm.pv(li)).min())
+        o = [self._t(f"{e}.l{li}.o{g}", [G * T, HD], exp=fo16 if self.i8 else 0) for g in range(KV)]
         if self.i8:
             # the study's attention (llm_study.Model.attn8_head): scores at f_s from q8 x k8, P at
-            # 2^-14 (P8_SRC), P.V into int8 at pv8
+            # 2^-14 (P8_SRC), P.V into int16 at fo16
             fp = np.full(H, 14, np.int64)
 
         def qk(g):
@@ -438,13 +441,13 @@ class LlamaFrontend(GraphBuilder):
                        p_exp=[int(x) for x in fp[hs]], **common, **vsmx)
 
         def pv_(g):
-            a8 = dict(i8=1, p_exp=14, v8_exp=int(fm.vc8(li)[g]), o_exp=fm.pv8(li)) if self.i8 else {}
+            a8 = dict(i8=1, p_exp=14, v8_exp=int(fm.vc8(li)[g]), o_exp=fo16) if self.i8 else {}
             self._node("LlmAttnPV", [p[g], vc, pos, n], [o[g]], f"{e}.l{li}.pv{g}",
                        domain=LLM_DOMAIN, group=g, **common, **a8)
         stage = {"qk": qk, "softmax": softmax, "pv": pv_}
         for st, g in group_order(KV, "ahead1"):
             stage[st](g)
-        pv = self._t(f"{e}.l{li}.pv", [T, H * HD], exp=fm.pv8(li) if self.i8 else fm.pv(li), **i8)
+        pv = self._t(f"{e}.l{li}.pv", [T, H * HD], exp=fo16 if self.i8 else fm.pv(li))
         self._node("LlmAttnMerge", o, [pv], f"{e}.l{li}.attn_merge", domain=LLM_DOMAIN,
                    num_heads=H, num_kv_heads=KV, head_dim=HD)
         return pv

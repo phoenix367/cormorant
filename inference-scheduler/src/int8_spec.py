@@ -449,6 +449,109 @@ def vop8_grid(op: int, fa: int, fb: int = 0, fo: int = 0) -> int:
 
 
 # ---------------------------------------------------------------------------
+# An activation from int16 into int8 by threshold tables (VectorOPKernel8,
+# doc/plans/INT8_PLAN.md §11.8: YOLO's SiLU under a16, the conv's int16 output in,
+# the next conv's static int8 operand out).  The study's function of the exact
+# operand rounded once — y(x) = sat(rne(fn(x 2^-fi) 2^fo)) — is, over the int16
+# grid, a step function non-increasing below a split point and non-decreasing from
+# it (SiLU, GELU: one minimum; ReLU-like and sigmoid-like: split = -32768).  Each
+# branch is a sorted table of 255 thresholds and a pad: the output's index (the
+# int8 code + 128, or the unsigned code u) is the count of thresholds <= x', with
+# x' = x on the upper branch and -x below the split; the stored byte is the index
+# - 128 (signed and offset outputs alike).  Exact by construction: act8_table
+# derives the tables from the function on all 65 536 inputs and checks them.
+ACT8_ENTRIES = 256                  # a branch's table: 255 thresholds + the pad
+ACT8_INF = 1 << 16                  # the pad (and "never"): above every x' (|x'| <= 32 768)
+ACT8_SILU, ACT8_GELU, ACT8_SIGMOID = "silu", "gelu", "sigmoid"
+
+
+def act8_fn(name: str):
+    """The study's float64 activations (onnx_i8: silu = x / (1 + exp(-x)))."""
+    if name == ACT8_SILU:
+        return lambda x: x / (1.0 + np.exp(-x))
+    if name == ACT8_SIGMOID:
+        return lambda x: 1.0 / (1.0 + np.exp(-x))
+    if name == ACT8_GELU:
+        from math import erf
+        verf = np.vectorize(erf)
+        return lambda x: 0.5 * x * (1.0 + verf(x / np.sqrt(2.0)))
+    raise ValueError(f"act8: unknown activation {name!r}")
+
+
+def act8_reference(fn, fi: int, fo: int, unsigned: bool = False) -> np.ndarray:
+    """The study's output index on every int16 input x = -32768 .. 32767 (int64 [65536]):
+    sat(rne(fn(x 2^-fi) 2^fo)) + 128 (signed: [-128, 127]), or u in [0, 255] (unsigned)."""
+    if callable(fn):
+        f = fn
+    else:
+        f = act8_fn(fn)
+    x = np.arange(-32768, 32768, dtype=np.int64)
+    y = rne_float(f(x.astype(np.float64) * 2.0 ** -fi) * 2.0 ** fo)
+    return np.clip(y, 0, 255) if unsigned else np.clip(y, I8_LO, I8_HI) + 128
+
+
+def act8_table(fn, fi: int, fo: int, unsigned: bool = False) -> Tuple[int, np.ndarray]:
+    """(split, T [2][256] int64): the tables of ``act8`` for the activation ``fn`` (a name or
+    a callable) from int16 at 2^-fi into int8 at 2^-fo (``unsigned``: stored u - 128).
+    T[0]: x >= split, thresholds of x; T[1]: x < split, thresholds of -x.  Raises
+    ValueError when the function is not non-increasing then non-decreasing on the grid."""
+    idx = act8_reference(fn, fi, fo, unsigned)
+    x = np.arange(-32768, 32768, dtype=np.int64)
+    split = int(x[int(np.argmin(idx))])
+    lo, hi = idx[:split + 32768], idx[split + 32768:]
+    if (np.diff(lo) > 0).any() or (np.diff(hi) < 0).any():
+        raise ValueError(f"act8: the activation is not non-increasing below {split} and "
+                         f"non-decreasing from it on the int16 grid (fi {fi}, fo {fo})")
+    T = np.full((2, ACT8_ENTRIES), ACT8_INF, dtype=np.int64)
+    j = np.arange(1, ACT8_ENTRIES)                        # index thresholds 1 .. 255
+    xu = x[split + 32768:]
+    k = np.searchsorted(hi, j, side="left")              # the first x >= split with index >= j
+    T[0, :255] = np.where(k < len(xu), xu[np.minimum(k, len(xu) - 1)], ACT8_INF)
+    if len(lo):
+        xl = -x[:split + 32768][::-1]                      # x' = -x, ascending
+        il = lo[::-1]                                      # non-decreasing in x'
+        k = np.searchsorted(il, j, side="left")
+        T[1, :255] = np.where(k < len(xl), xl[np.minimum(k, len(xl) - 1)], ACT8_INF)
+    got = act8(x, split, T)
+    if not np.array_equal(got + 128, idx):
+        raise ValueError(f"act8: the tables do not reproduce the activation (fi {fi}, fo {fo})")
+    return split, T
+
+
+def act8(x16, split: int, T) -> np.ndarray:
+    """VectorOPKernel8's table activation on int16 inputs: the stored int8 bytes (index - 128).
+    x' = x (x >= split, table 0) or -x (table 1); index = #{j < 255 : T[b][j] <= x'}, which
+    the kernel finds by an 8-step binary search over the 256 entries (T[b][255] = the pad)."""
+    x = np.asarray(x16, dtype=np.int64)
+    T = np.asarray(T, dtype=np.int64)
+    b = x < split
+    xp = np.where(b, -x, x)
+    idx = np.where(b, np.searchsorted(T[1, :255], xp, side="right"),
+                   np.searchsorted(T[0, :255], xp, side="right"))
+    return idx - 128
+
+
+def act8_search(x16, split: int, T) -> np.ndarray:
+    """``act8`` as the kernel's binary search: pos = 0; for s = 7 .. 0, pos += 2^s where
+    T[b][pos + 2^s - 1] <= x'.  Equal to act8 for sorted tables with the pad at 255."""
+    x = np.asarray(x16, dtype=np.int64)
+    T = np.asarray(T, dtype=np.int64)
+    b = (x < split).astype(np.int64)
+    xp = np.where(b == 1, -x, x)
+    pos = np.zeros_like(x)
+    for st in range(7, -1, -1):
+        step = 1 << st
+        pos = np.where(T[b, pos + step - 1] <= xp, pos + step, pos)
+    return pos - 128
+
+
+def act8_image(split: int, T) -> bytes:
+    """The table as the kernel reads it: 512 little-endian int32 (T[0] then T[1], 2 KiB)."""
+    del split                                              # (a register, not in the image)
+    return np.asarray(T, dtype="<i4").reshape(-1).tobytes()
+
+
+# ---------------------------------------------------------------------------
 # PoolingKernel8's int8 mode (doc/plans/INT8_PLAN.md §10.8): a static or offset
 # int8 tensor in, a static or offset int8 tensor out.
 POOL8_MAX, POOL8_AVG = 0, 1

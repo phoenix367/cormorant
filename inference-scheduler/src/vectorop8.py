@@ -26,8 +26,9 @@ import numpy as np
 
 from . import int8_spec as _s8
 from . import platform_config
-from .nodes import (ACT_NONE, ACT_RELU, ACT_RELU6, OP_ADD, OP_MUL, OP_RELU, OP_RELU6, OP_SUB,
-                    SchedulerError, ScheduledNode)
+from .nodes import (ACT_NONE, ACT_RELU, ACT_RELU6, OP_ADD, OP_GELU, OP_MUL, OP_RELU, OP_RELU6, OP_SILU,
+                    OP_SUB, SchedulerError, ScheduledNode)
+from .tensor import TensorInfo
 
 FMT_I8 = 1                      # fmt b0: the int8 mode (b1 / b2 / b3: a / b / c offset)
 _BINARY = {OP_ADD: _s8.VOP8_ADD, OP_SUB: _s8.VOP8_SUB, OP_MUL: _s8.VOP8_MUL}
@@ -52,14 +53,48 @@ def _exp(t, name: str) -> int:
     return int(np.asarray(t.exp))
 
 
-def finalize(nodes) -> int:
+FMT_ACT8 = 0x11                 # fmt b0 | b4: the table activation (int16 a, int8 c)
+_ACT8_FN = {OP_SILU: _s8.ACT8_SILU, OP_GELU: _s8.ACT8_GELU}
+
+
+def _act8(sn, tensors: dict, name: str) -> None:
+    """An activation from an int16 tensor (one exponent) into an int8 one: VectorOPKernel8's
+    table mode (int8_spec.act8_table: the study's function rounded once, exact; a 2 KiB
+    table per node in the weight pool, the split in a register)."""
+    x, y = sn.inputs[0], sn.output
+    if x.is_host or y.is_host or sn.outer_count != 1 or x.numel != y.numel or sn.act != ACT_NONE:
+        raise Vectorop8Error(f"node '{name}': the table activation is one contiguous run, int16 in, "
+                             f"int8 out, no fused act")
+    fi, fo = _exp(x, name), _exp(y, name)
+    try:
+        split, T = _s8.act8_table(_ACT8_FN[sn.op_code], fi, fo, bool(y.u8))
+    except ValueError as e:
+        raise Vectorop8Error(f"node '{name}': {e}") from None
+    from .matmul8 import bytes_as_data
+    t = TensorInfo(onnx_name=f"{y.onnx_name}__act8_t", shape=[_s8.ACT8_ENTRIES * 2 * 4 // 2],
+                   dtype="float32", data=bytes_as_data(_s8.act8_image(split, T)))
+    if tensors is not None:
+        tensors[t.onnx_name] = t
+    sn.inputs = [x, t]
+    sn.k8 = True
+    sn.act8 = True
+    sn.u8_ok = True
+    sn.vop8_fmt = FMT_ACT8
+    sn.act8_split, sn.act8_T, sn.act8_exps = split, T, (fi, fo)
+
+
+def finalize(nodes, tensors: dict = None) -> int:
     """Set every int8 element-wise node's int8-mode registers (k8, the fmt / shift /
-    clip values).  Returns the count."""
+    clip values; an int16 -> int8 activation: the table mode).  Returns the count."""
     n = 0
     for sn in nodes:
         if not is_int8(sn):
             continue
         name = sn.onnx_node.name or sn.output.onnx_name
+        if (sn.op_code in _ACT8_FN and sn.inputs[0].dma is None and sn.output.dma == "i8"):
+            _act8(sn, tensors, name)
+            n += 1
+            continue
         ts = list(sn.inputs[:sn.arity]) + [sn.output]
         if any(t.dma != "i8" or t.is_host for t in ts):
             raise Vectorop8Error(f"node '{name}': the int8 mode reads and writes int8 tensors only")
@@ -102,7 +137,13 @@ def finalize(nodes) -> int:
 
 def simulate(sn, a: np.ndarray, b) -> np.ndarray:
     """The int8 mode's output values for operand values a, b (on their grids; an unsigned
-    operand's value is u 2^-f, the loaded integer u)."""
+    operand's value is u 2^-f, the loaded integer u).  The table activation: int8_spec.act8
+    on the int16 a."""
+    if getattr(sn, "act8", False):
+        fi, fo = sn.act8_exps
+        x = np.rint(np.asarray(a, np.float64) * 2.0 ** fi).astype(np.int64)
+        q = _s8.act8(x, sn.act8_split, sn.act8_T) + (_s8.U8_OFFSET if sn.output.u8 else 0)
+        return q / 2.0 ** fo
     fa, fb, fo = sn.vop8_exps
     cu = getattr(sn, "vop8_u", (False, False, False))[2]
     A = np.rint(np.asarray(a, np.float64) * 2.0 ** fa).astype(np.int64)
@@ -113,7 +154,10 @@ def simulate(sn, a: np.ndarray, b) -> np.ndarray:
 
 
 def emit_call(sn) -> str:
-    """run_op8(): one contiguous int8 run."""
+    """run_op8(): one contiguous int8 run; run_act8(): the table activation."""
+    if getattr(sn, "act8", False):
+        return (f"    run_act8({sn.inputs[0].c_name}, {sn.inputs[1].c_name}, {sn.output.c_name},"
+                f" {sn.output.numel}u, {sn.act8_split});")
     b = sn.inputs[1].c_name if sn.arity == 2 else "NULL"
     return (f"    run_op8({sn.inputs[0].c_name}, {b}, {sn.output.c_name}, {sn.output.numel}u, {sn.vop8_op}u,"
             f" {sn.vop8_fmt}u, {sn.vop8_shift}u, {sn.vop8_lo}, {sn.vop8_hi});")
@@ -140,6 +184,30 @@ static void run_op8(inference_buf_t *a, inference_buf_t *b, inference_buf_t *c, 
     XVectoropkernel8_Set_shift(&@VOP@, shift);
     XVectoropkernel8_Set_clip_lo(&@VOP@, (uint32_t)clip_lo);
     XVectoropkernel8_Set_clip_hi(&@VOP@, (uint32_t)clip_hi);
+    XVectoropkernel8_Start(&@VOP@);
+}
+"""
+
+RUN_ACT8_C = r"""/*
+ * run_act8() — VectorOPKernel8's table activation (src/vectorop8.py, int8_spec.act8):
+ * one contiguous run of `size` int16 elements of a into int8 c, through the 2 KiB
+ * table t (fmt b0 | b4) and the split.  NON-BLOCKING, as run_op().
+ */
+static void run_act8(inference_buf_t *a, inference_buf_t *t, inference_buf_t *c, unsigned size,
+                     int32_t split)
+{
+    XVectoropkernel8_Set_a(&@VOP@, inference_buf_phys(a));
+    XVectoropkernel8_Set_b(&@VOP@, (u64)0);
+    XVectoropkernel8_Set_c(&@VOP@, inference_buf_phys(c));
+    XVectoropkernel8_Set_size(&@VOP@, size);
+    XVectoropkernel8_Set_op(&@VOP@, 0u);
+    XVectoropkernel8_Set_outer(&@VOP@, 1u);
+    XVectoropkernel8_Set_a_inc(&@VOP@, 0u);
+    XVectoropkernel8_Set_b_inc(&@VOP@, 0u);
+    XVectoropkernel8_Set_act(&@VOP@, 0u);
+    XVectoropkernel8_Set_fmt(&@VOP@, 0x11u);
+    XVectoropkernel8_Set_tab(&@VOP@, inference_buf_phys(t));
+    XVectoropkernel8_Set_split(&@VOP@, (uint32_t)split);
     XVectoropkernel8_Start(&@VOP@);
 }
 """

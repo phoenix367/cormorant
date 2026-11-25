@@ -15,10 +15,13 @@ the q image int8 raw at q8 per head (RowOpsKernel8's ROPE, AttnPrepRoNode ``i8``
            pixel) holds δ_h = sh_h - S, the records the shift S = min_h sh_h, and
            rne(sum q k 2^(7 - δ_h) / 2^S) = rne(sum q k 2^7 / 2^sh_h): the study's score,
            exactly.  y int16 raw at f_s[h].
-    P.V    MatmulKernel8 (LlmAttnPV8Node), W8A16: A = P [G*T][keys] int16 raw at 2^-p_exp
-           (the softmax's, row stride keys), B = the group's V cache rows [keys][HD], int8
-           row-major at the byte offset g C HD, C = o [G*T][HD] int8 raw at f_o (o_proj's
-           int8 input, pv8): sat8(rne(sum P v / 2^(p_exp + f_v8 - f_o))).
+    P.V    ConvKernel8 (LlmAttnPV8Node, INT8_PLAN §11.9: no MatmulKernel8), W8A16: the conv
+           weights = P [G*T][keys] int16 raw at 2^-p_exp (the softmax's, row stride keys; fmt
+           b5, int8_spec.w16_operand), x = the group's V cache rows [keys][HD] int8 at the
+           byte offset g C HD (in_ch = keys <= 1024: the library's context), y = o [G*T][HD]
+           int16 raw at f_o (o_proj's W8A16 input, one exponent: the study's i8o16), through
+           the y channel pattern straight into the merged tensor in prefill:
+           sat16(rne(sum P v 2^7 / 2^(p_exp + f_v8 + 7 - f_o))).
 
 Both key counts are runtime values (keys = llm_keys(pos, n, T, C, Q)), as
 LlmAttnConvNode's."""
@@ -26,19 +29,19 @@ LlmAttnConvNode's."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar, List, Tuple
 
 import numpy as np
 
 from . import int8_spec as _s8
 from . import platform_config
-from .llm_nodes import (KEY_QUANTUM, HostContext, LlmAttnConvNode, LlmKernelNode, _attr_ints, _heads_attrs,
+from .llm_nodes import (KEY_QUANTUM, HostContext, LlmAttnConvNode, _attr_ints, _heads_attrs,
                         _i32, _llm_inputs, _require, _resolve, attn_keys)
-from .matmul8 import FMT_A16, SHIFT_MAX, bytes_as_data, records
+from .matmul8 import bytes_as_data, records
 from .tensor import TensorInfo
 
 FMT_X_BLOCKED = 1             # ConvKernel8 fmt b1:0: x int8 blocked (the δ plane d)
 FMT_Y16 = 4                   # ConvKernel8 fmt b2: y int16
+FMT_W16 = 32                  # ConvKernel8 fmt b5: the conv weights int16
 CONV_SHIFT_MAX = 39
 
 
@@ -135,7 +138,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
             f" 0u, {dpl.c_name},",
             f"                     1u, {self.HD}u, {self.out_h}u, {self.out_w}u, _keys, {self.out_h}u,"
             f" {self.out_w}u,",
-            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u);",
+            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, 0u, 0u, 0u);",
             "    }",
         ])
 
@@ -152,51 +155,20 @@ class LlmAttnScores8Node(LlmAttnConvNode):
 
 
 @dataclass
-class LlmAttnPV8Node(LlmKernelNode):
-    """P.V of KV group ``group`` on MatmulKernel8, W8A16 (see the module docstring).
-    inputs = [P, V cache, pos, (n), records]."""
-    kernel_name: ClassVar[str] = "MatmulKernel"
-    is_llm_op:   ClassVar[bool] = True
-
-    onnx_node:   object
-    inputs:      List
-    output:      object
-    index:       int = 0
-    align_elems: int = 8
-    group:       int = 0
-    T:           int = 1
-    H:           int = 1
-    KV:          int = 1
-    HD:          int = 16
-    C:           int = 16
-    Q:           int = KEY_QUANTUM
-    F:           int = 8
-    has_n:       bool = True
-    static:      bool = False          # a runtime key count (codegen/timing.py prices it at keys_of)
-    fp:          int = 14              # P's exponent
-    fv8:         int = 0               # the V cache's (group)
-    fo:          int = 0               # the output's (int8)
-    shift:       int = 0
-    gemv_kw:     int = 1               # 1: the GEMV path (row-major B), 0: tiles
-    fmt8:        int = FMT_A16
-    k8:          bool = True
-    kind:        str = "pv"
-    est_cycles:  Tuple = ()
-
-    # Compatibility shims (read by the layout / header passes)
-    outer_count:        int  = field(default=1,    init=False)
-    chunk_size:         int  = field(default=0,    init=False)
-    aligned_chunk_size: int  = field(default=0,    init=False)
-    a_advances:         bool = field(default=True, init=False)
-    b_advances:         bool = field(default=True, init=False)
-
-    @property
-    def G(self) -> int:
-        return self.H // self.KV
+class LlmAttnPV8Node(LlmAttnConvNode):
+    """P.V of KV group ``group`` on ConvKernel8 (see the module docstring): the int16 P rows
+    as the conv weights (fmt b5, int8_spec.w16_operand: MatmulKernel8's A rule), the V cache
+    rows of the group as x, o int16.  inputs = [P, V cache, pos, (n), records]."""
+    fp:    int = 14                # P's exponent
+    fv8:   int = 0                 # the V cache's (group)
+    fo:    int = 0                 # the output's (int16, the o input's one exponent)
+    shift: int = 0
+    fmt8:  int = FMT_Y16 | FMT_W16
+    k8:    bool = True
 
     @classmethod
     def from_onnx_node(cls, node, tensors, index, align_elems, ctx: HostContext):
-        _require(platform_config.is_i8(), node, "i8 = 1: the 8-bit platform's MatmulKernel8 only")
+        _require(platform_config.is_i8(), node, "i8 = 1: the 8-bit platform's ConvKernel8 only")
         ins = _llm_inputs(node, tensors)
         _require(len(ins) == 4, node, "inputs: P, cache_v, pos, n (may be empty: n = T)")
         p, vc, pos, n = ins
@@ -208,59 +180,57 @@ class LlmAttnPV8Node(LlmKernelNode):
         C = int(vc.shape[0])
         T = p.numel // (G * C)
         Q = int(a.get("key_quantum", KEY_QUANTUM))
-        _require(C % Q == 0 and Q % KEY_QUANTUM == 0 and C <= 4096, node,
-                 f"cache rows {C} % key_quantum {Q}, at most 4096 (MatmulKernel8's k)")
+        from ._conv_hw_config import CONV_MAX_ACC_PERSIST_ENTRIES, CONV_MAX_IN_CH, CONV_MAX_OUT_CH
+        _require(C % Q == 0 and Q % 16 == 0 and C <= CONV_MAX_IN_CH, node,
+                 f"cache rows {C} % key_quantum {Q} (a multiple of 16: P's rows are the conv "
+                 f"weights' rows), at most {CONV_MAX_IN_CH} (ConvKernel8's in_ch)")
+        _require(G * T <= CONV_MAX_OUT_CH, node, f"P rows {G * T} beyond ConvKernel8's out_ch")
         _require(vc.is_state and vc.dma == "i8" and vc.group_layout == (KV, HD) and vc.group_kw == 1, node,
                  "cache_v: an int8 DMA state stored group-major, rows not interleaved")
         _require(p.dma is None and not p.is_host and list(p.shape) == [G * T, C], node,
                  f"P: an int16 DMA tensor [{G * T}][{C}]")
-        _require(y.dma == "i8" and not y.is_host and list(y.shape) == [G * T, HD], node,
-                 f"output: an int8 DMA tensor [{G * T}][{HD}]")
+        _require(y.dma is None and not y.is_host and list(y.shape) == [G * T, HD], node,
+                 f"output: an int16 DMA tensor [{G * T}][{HD}]")
         for t, w in ((pos, "pos"), (n, "n")):
             _require(t is None or t.host == "i32", node, f"{w} must be an i32 host tensor")
         fp, fv8, fo = int(a["p_exp"]), int(a["v8_exp"]), int(a["o_exp"])
         _require(_one_exp(vc, g * HD, (g + 1) * HD, node, "cache_v") == fv8, node,
                  f"cache_v's exponent for group {g} is not v8_exp {fv8}")
-        shift = fp + fv8 - fo
-        _require(0 <= shift <= SHIFT_MAX, node, f"the output shift p_exp + v8_exp - o_exp = {shift}: "
-                                                f"outside [0, {SHIFT_MAX}]")
-        rec = _const(tensors, f"{y.onnx_name}__att8_p", records(np.zeros(HD, np.int64), np.full(HD, shift)))
+        shift = fp + fv8 + 7 - fo                       # an int8 x enters the sums times 2^7
+        _require(0 <= shift <= CONV_SHIFT_MAX, node, f"the output shift p_exp + v8_exp + 7 - o_exp = {shift}: "
+                                                     f"outside [0, {CONV_SHIFT_MAX}]")
+        M = G * T
+        oh, ow, est = LlmAttnConvNode._plan("pv", T, G, HD, C, 1, HD, -(-M // 16) * 16,
+                                            CONV_MAX_ACC_PERSIST_ENTRIES, Q, False)
+        rec = _const(tensors, f"{y.onnx_name}__att8_p", records(np.zeros(M, np.int64), np.full(M, shift)))
         return cls(onnx_node=node, inputs=[p, vc, pos] + ([n] if n is not None else []) + [rec], output=y,
-                   index=index, align_elems=align_elems, group=g, T=T, H=H, KV=KV, HD=HD, C=C, Q=Q,
-                   F=ctx.frac_bits, has_n=n is not None, fp=fp, fv8=fv8, fo=fo, shift=shift,
-                   gemv_kw=1 if G * T <= 4 else 0)
-
-    def describe(self) -> str:
-        return (f"P.V group {self.group}: [{self.G * self.T}][keys]x[keys][{self.HD}] on MatmulKernel8 "
-                f"(W8A16: P int16, the V cache rows int8{', GEMV' if self.gemv_kw else ''}) -> int8, "
-                f"shift {self.shift}")
+                   index=index, align_elems=align_elems, kind="pv", group=g, T=T, H=H, KV=KV, HD=HD, C=C,
+                   kw=1, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est, static=False,
+                   has_n=n is not None, fp=fp, fv8=fv8, fo=fo, shift=shift)
 
     def emit_comment(self) -> str:
         return (f"    /* [{self.index}] {self.onnx_node.op_type}({self.inputs[0].onnx_name}, "
-                f"{self.inputs[1].onnx_name}) -> {self.output.onnx_name}  {self.describe()}; "
+                f"{self.inputs[1].onnx_name}) -> {self.output.onnx_name}  P.V group {self.group} on "
+                f"ConvKernel8: weight = P rows (int16), x = the V cache rows (int8), out_ch = "
+                f"{self.G * self.T}, out {self.out_h}x{self.out_w}, shift {self.shift}; "
                 f"keys = roundup(pos + n, {self.Q}) at run time */")
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         p, vc, pos = self.inputs[:3]
         rec = self.inputs[-1]
         n = f"(unsigned){self.inputs[3].c_name}[0]" if self.has_n else f"{self.T}u"
+        pat = ", ".join(f"{v}u" for v in (self.y_pat or (0, 0, 0)))
         return "\n".join([
             "    {",
             f"        const unsigned _keys = llm_keys((unsigned){pos.c_name}[0], {n}, {self.T}u, {self.C}u,"
             f" {self.Q}u);",
-            f"        run_matmul8_off({p.c_name}, 0u, {vc.c_name}, {self.group * self.C * self.HD}u,"
-            f" {self.output.c_name}, 0u, {rec.c_name},",
-            f"                        {self.G * self.T}u, _keys, {self.HD}u, 1u, 0u, 0u, 0u, 0u,"
-            f" {self.gemv_kw}u, {self.fmt8}u);",
+            f"        run_conv8_at({vc.c_name}, {self.group * self.C * self.HD}u, {p.c_name}, 0u, {rec.c_name},"
+            f" {self.output.c_name}, 0u, NULL,",
+            f"                     1u, _keys, {self.out_h}u, {self.out_w}u, {self.G * self.T}u, {self.out_h}u,"
+            f" {self.out_w}u,",
+            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, {pat});",
             "    }",
         ])
-
-    def kernel_calls(self, layouts: dict, keys: int = None) -> list:  # noqa: ARG002
-        """The MatmulKernel call emit_call() issues at ``keys`` keys (default C)."""
-        from .perf_calls import KernelCall
-        keys = self.C if keys is None else int(keys)
-        return [KernelCall.of("MatmulKernel", n=self.G * self.T, k=keys, m=self.HD, batch=1, b_packed=0,
-                              gemv_kw=self.gemv_kw)]
 
     def reference(self, ins, dtype):  # noqa: ARG002
         keys = attn_keys(_i32(ins[2]), _i32(ins[3]) if self.has_n else self.T, self.T, self.C, self.Q)[1]
@@ -268,7 +238,7 @@ class LlmAttnPV8Node(LlmKernelNode):
         P = np.rint(np.asarray(ins[0], np.float64)[:, :keys]).astype(np.int64)           # raw at 2^-fp
         V = np.rint(np.asarray(ins[1], np.float64)[:keys, g * HD:(g + 1) * HD] * 2.0 ** self.fv8)
         acc, gg = _s8.matmul_w8a16(P, self.fp, V.astype(np.int64), np.full(HD, self.fv8), clamp=True)
-        return _s8.requant(acc, gg[None, :], self.fo).astype(np.float64)
+        return _s8.requant(acc, gg[None, :], self.fo, -32768, 32767).astype(np.float64)
 
 
 def from_onnx_node(node, tensors, index, align_elems, ctx: HostContext):

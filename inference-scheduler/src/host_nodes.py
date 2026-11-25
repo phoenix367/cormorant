@@ -870,7 +870,7 @@ static void host_cast(const Data_t *x, Data_t *y, unsigned n, unsigned mode)
 # Helper kinds in emission order.  ``lut_map`` is pulled in by the GELU kinds
 # when the element type has lookup tables (``dtype.host_lut_bits``).
 HOST_C_HELPER_ORDER = ("lut_map", "softmax", "layernorm", "gelu_tanh", "gelu_erf",
-                       "copy_nd", "concat", "gather_rows", "onehot", "cast")
+                       "copy_nd", "concat", "copy_nd8", "concat8", "gather_rows", "onehot", "cast")
 
 
 def host_c_helper(kind: str, lut: bool) -> str:
@@ -884,7 +884,29 @@ def host_c_helper(kind: str, lut: bool) -> str:
     if kind == "gelu_erf":
         return _gelu_c("erf", lut)
     return {"layernorm": _LAYERNORM_C, "copy_nd": _COPY_ND_C, "gather_rows": _GATHER_C,
-            "onehot": _ONEHOT_C, "cast": _CAST_C, "concat": _CONCAT_C}[kind]
+            "onehot": _ONEHOT_C, "cast": _CAST_C, "concat": _CONCAT_C,
+            "copy_nd8": _as_int8(_COPY_ND_C, ("host_copy_nd",)),
+            "concat8": _as_int8(_CONCAT_C, ("host_concat",))}[kind]
+
+
+def _as_int8(src: str, names) -> str:
+    """A copy helper on int8 tensors (the 8-bit platform's ``dma: "i8"``, one byte an
+    element): the same C on ``int8_t`` elements, its functions and types suffixed 8."""
+    src = src.replace("Data_t", "int8_t")
+    for n in names:
+        src = src.replace(n, n + "8")
+    return src
+
+
+def _i8(sn) -> bool:
+    """A host copy on int8 tensors: every input and the output (raw bytes)."""
+    ts = list(sn.inputs) + [sn.output]
+    if not any(t.dma == "i8" for t in ts):
+        return False
+    if any(t.dma != "i8" or t.u8 != sn.output.u8 for t in ts):
+        raise SchedulerError(f"{sn.onnx_node.op_type} node '{_label(sn.onnx_node)}': an int8 copy reads "
+                             f"and writes int8 tensors of one format only")
+    return True
 
 
 # ------------------------------------------------------------------ #
@@ -1249,6 +1271,9 @@ class _CopyNode(HostNode):
     sstr:   List[int] = field(default_factory=list)     # source strides, 5 entries
     offset: int = 0                                      # source element offset
 
+    def c_helpers(self) -> Tuple[str, ...]:
+        return ("copy_nd8",) if _i8(self) else ("copy_nd",)
+
     def c_file_consts(self, dtype):
         d = ", ".join(f"{v}u" for v in self.dims)
         s = ", ".join(f"{v}u" for v in self.sstr)
@@ -1257,6 +1282,9 @@ class _CopyNode(HostNode):
                 f"static const unsigned {self.c_prefix}_s[5] = {{{s}}};"]
 
     def c_call(self, ins, out, scratch, direct, dtype):
+        if _i8(self):                   # int8 tensors: the same copy in bytes
+            src = f"(const int8_t *){ins[0]}" + (f" + {self.offset}u" if self.offset else "")
+            return [f"host_copy_nd8({src}, (int8_t *){out}, {self.c_prefix}_d, {self.c_prefix}_s);"]
         src = f"{ins[0]} + {self.offset}u" if self.offset else ins[0]
         return [f"host_copy_nd({src}, {out}, {self.c_prefix}_d, {self.c_prefix}_s);"]
 
@@ -1454,8 +1482,14 @@ class ConcatNode(HostNode):
         return [int(v) for v in np.cumsum([0] + self.rows[:-1])]
 
     def views(self) -> List[Tuple[int, int]]:
-        """(element offset, element count) of each input's view of the output."""
+        """(element offset, element count) of each input's view of the output (int8: in
+        Data_t words, the offsets 64-byte aligned)."""
+        if self.output.dma == "i8":
+            return [(off // 2, t.alloc_numel) for off, t in zip(self.view_offsets(), self.inputs, strict=True)]
         return list(zip(self.view_offsets(), self.rows, strict=True))
+
+    def c_helpers(self) -> Tuple[str, ...]:
+        return ("concat8",) if _i8(self) else ("concat",)
 
     @classmethod
     def from_onnx_node(cls, node, tensors, index, align_elems, ctx: HostContext):
@@ -1489,6 +1523,11 @@ class ConcatNode(HostNode):
 
     def c_call(self, ins, out, scratch, direct, dtype):
         n = len(ins)
+        if _i8(self):                   # int8 tensors: the same copies in bytes
+            return ["{",
+                    f"    const int8_t *const _in[{n}] = {{ {', '.join(f'(const int8_t *){i}' for i in ins)} }};",
+                    f"    host_concat8(_in, {self.c_prefix}_r, {n}u, {self.outer}u, (int8_t *){out});",
+                    "}"]
         return ["{",
                 f"    const Data_t *const _in[{n}] = {{ {', '.join(ins)} }};",
                 f"    host_concat(_in, {self.c_prefix}_r, {n}u, {self.outer}u, {out});",

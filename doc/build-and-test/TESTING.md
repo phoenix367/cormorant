@@ -6,7 +6,7 @@ machine without an FPGA.
 
 | Layer | Needs | What it validates |
 |-------|-------|-------------------|
-| 1. **Python unit tests** | nothing | Inference scheduler correctness — codegen, DAG, layout, simulation, host ops, Llama / ViT ops, planning (2008 tests); the chat app (335 tests) |
+| 1. **Python unit tests** | nothing | Inference scheduler correctness — codegen, DAG, layout, simulation, host ops, Llama / ViT ops, planning (2010 tests); the chat app (335 tests) |
 | 2. **HLS C-sim** | gcc/g++, CMake (Verilator for the RTL kernels) | Each kernel's C++ reference against per-test golden vectors, and the five SystemVerilog kernels in Verilator against the same fixtures (`ctest`) |
 | 3. **RTL behavioural sim** | Vitis, Vivado | Per-kernel test-stand testbenches and the block-design testbench in xsim (no board) |
 | 4. **On-device correctness** | KV260 over SSH, bitstream loaded | End-to-end model output checked against Python-simulated ground truth |
@@ -65,7 +65,7 @@ cd inference-scheduler
 # Generate all test models first (one-time step)
 .venv/bin/python test/gen_all_models.py
 
-# Run all 2008 tests in 107 modules (all pass; the first run downloads the
+# Run all 2010 tests in 106 modules (all pass; the first run downloads the
 # 435 MB bertsquad-12 model for test_bert_base.py; test_moonshine.py's
 # TestMoonshineTiny skips until demo/asr/scripts/asr_study.py fetch has fetched
 # the Moonshine checkpoints, none else — -rs prints the reason of every skip)
@@ -451,7 +451,7 @@ $EDITOR perf_config.json   # set ssh.host; the example's remote.uio_devices are 
 
 The copy (`perf_config*.json`, like the other per-user configs) is not
 tracked.  The 8-bit configuration's kernels have their own example,
-`perf_config_i8.json.example` (45 cases with each kernel's `fmt`, the 8-bit
+`perf_config_i8.json.example` (32 cases with each kernel's `fmt`, the 8-bit
 drivers, run on the 8-bit bitstream; [INT8_PLAN](../plans/INT8_PLAN.md) §11.5).
 
 **Config file:** `perf_config.json` — extends the same SSH schema as

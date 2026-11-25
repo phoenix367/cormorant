@@ -15,10 +15,12 @@ constant B, one ConvKernel8 call (``nodes.MatmulConvNode`` with ``k8``):
     records       per output channel (token): {0, S}, S = max_j sh_j
     y             C int16 row-major [N][M] at the output's exponents f_out[j]
 
-with sh_j = e + f_w[j] - f_out[j], MatmulKernel8's shift.  The kernel's
-rne(sum A' w 2^(7 - δ_j) / 2^S) is the W8A16 rne(sum A' w / 2^sh_j) exactly, so the
-node simulates as MatmulKernel8 does (matmul8.simulate); the features' shifts must
-lie within 7 of each other (else the MatMul stays on MatmulKernel8).
+with sh_j = e + f_w[j] - f_out[j].  The kernel's rne(sum A' w 2^(7 - δ_j) / 2^S) is the
+W8A16 rne(sum A' w / 2^sh_j) exactly (``simulate``: int8_spec.matmul_w8a16 with the operand
+rule); the features' shifts must lie within 7 of each other.  Every MatMul with constant
+weights and an int16 input takes this path on the 8-bit platform, which has no MatmulKernel8
+(INT8_PLAN §11.9: decode's one-row GEMVs and the LM head too); one it cannot take is refused
+(matmul8.refuse).
 
 Enabled where the platform's ConvKernel8 has the int16-weight mode
 (``kernels.conv.w16``: the 8-bit bitstreams from 9bba6431cc33 on; ``AXI_CONV_W16=0`` /
@@ -32,11 +34,12 @@ from typing import Dict, Optional
 
 import numpy as np
 
+from . import int8_spec as _s8
 from . import platform_config
 from .matmul8 import encode_b, records
 
 KWS = (4, 2, 1)                 # the kernel widths, preferred first (Verilator: 1 x 4 ~2x 1 x 1)
-MIN_ROWS = 16                   # fewer rows stay on MatmulKernel8 (its GEMV)
+MIN_ROWS = 1                    # every row count: no MatmulKernel8 on the 8-bit platform (INT8_PLAN §11.9)
 MAX_IN_CH, MAX_OUT_CH = 1024, 1280      # ConvKernel8's bounds (kernels.conv)
 SHIFT_MAX = 39
 FMT_X_BLOCKED = 1               # fmt b1:0: x int8 blocked (the δ plane)
@@ -84,8 +87,8 @@ def plan(sn, kw_hint: Optional[Dict[str, int]] = None):
     a, b, c = sn.inputs[0], sn.inputs[1], sn.output
     if (sn.n < MIN_ROWS or sn.batch != 1 or sn.outer_count != 1 or b.data is None
             or b.data.size != sn.k * sn.m or a.dma is not None or a.is_host or c.dma is not None
-            or c.is_host or sn.n > MAX_OUT_CH or getattr(sn, "mm8_bias", None) is not None):
-        return None                                      # (a folded bias: MatmulKernel8's records)
+            or c.is_host or sn.n > MAX_OUT_CH):
+        return None
     e = _one_exp(a)
     if e is None:
         return None
@@ -161,7 +164,6 @@ def finalize(nodes: list, tensors: dict) -> int:
         tensors[dpl.onnx_name] = dpl
         sn.inputs = [a, b, rec, dpl]
         sn.mm8_aexp = e
-        sn.mm8_a8 = False
         sn.p4_shift = S
         sn.p4_delta = delta
         sn.fmt8 = FMT_X_BLOCKED | FMT_Y16 | FMT_W16
@@ -175,7 +177,25 @@ def emit_call(sn) -> str:
     return (f"    run_conv8_at({b.c_name}, 0u, {a.c_name}, 0u, {rec.c_name}, {sn.output.c_name}, 0u,"
             f" {dpl.c_name},\n"
             f"                 1u, {sn.in_ch}u, {sn.in_h}u, {sn.in_w}u, {sn.conv_n}u, {sn.out_h}u, {sn.out_w}u,\n"
-            f"                 1u, {sn.kw}u, 1u, {sn.kw}u, 1u, 1u, 0u, 0u, 0u, {sn.fmt8}u, 0u);")
+            f"                 1u, {sn.kw}u, 1u, {sn.kw}u, 1u, 1u, 0u, 0u, 0u, {sn.fmt8}u, 0u, 0u, 0u, 0u);")
 
 
-__all__ = ("enabled", "kw_for", "plan", "lower", "finalize", "emit_call", "KWS", "MIN_ROWS", "FMT_W16")
+def simulate(sn, a: np.ndarray) -> np.ndarray:
+    """The node's C values for A values ``a`` (float64, on A's 2^-e grid): the W8A16 sums
+    of int8_spec.matmul_w8a16 (A read by the operand rule, w16_operand), rne + saturation
+    to int16 per column at C's exponents — what the swapped-role conv computes exactly."""
+    b = sn.inputs[1]
+    fw = np.asarray(b.wexp8, np.int64)
+    wq = np.rint(np.asarray(b.data, np.float64).reshape(sn.k, sn.m) * np.power(2.0, fw)[None, :])
+    e = int(sn.mm8_aexp)
+    x = np.asarray(a, np.float64) * 2.0 ** e
+    if not np.array_equal(x, np.rint(x)):
+        raise ValueError(f"MatMul '{sn.onnx_node.name}': A is not on its 2^-{e} grid")
+    acc, g = _s8.matmul_w8a16(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw, clamp=True)
+    fo = sn.output.exp_channels(8).astype(np.int64)
+    r = _s8.requant(acc, g[None, :], fo[None, :], -32768, 32767)
+    return (r / np.power(2.0, fo)[None, :]).reshape(x.shape[:-1] + (sn.m,))
+
+
+__all__ = ("enabled", "kw_for", "plan", "lower", "finalize", "emit_call", "simulate", "KWS", "MIN_ROWS",
+           "FMT_W16")

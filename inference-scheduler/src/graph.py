@@ -682,6 +682,8 @@ class OnnxGraph:
         self.numeric = numeric.parse(model)
         self.opset = fusion.default_opset(model)
         self.constant_nodes_folded = fusion.fold_constant_nodes(model)
+        # the 8-bit platform (no MatmulKernel8, INT8_PLAN §11.9): a CNN's one-row int8 Gemm -> a Conv
+        self.gemm_conv8_count = fuse8.gemm_convs(model, self.numeric) if platform_config.is_i8() else 0
 
         # Simplify: decompose Gemm → MatMul + Add.  The count is exposed via
         # ``self.gemm_decomposed_count`` so the report generator can list it
@@ -866,10 +868,10 @@ class OnnxGraph:
             self._nodes.append(sn)
 
         self._check_integer_inputs()
-        # the 8-bit platform: a Conv's Relu / Relu6 and a Gemm's bias row into the kernel node; an
+        # the 8-bit platform: a Conv's / VectorOP node's Relu / Relu6 into the kernel node; an
         # int8 SpaceToDepth's output in its input's format (the stem rewrite's own tensor)
         self.fuse8_counts = (fuse8.fuse(self._nodes, self._output_names) if platform_config.is_i8()
-                             else {"acts": 0, "biases": 0, "relu6_on_vop": 0})
+                             else {"acts": 0, "relu6_on_vop": 0})
         if platform_config.is_i8():
             fuse8.s2d_formats(self._nodes)
         numeric.check(self._nodes, _dtype)
@@ -891,7 +893,7 @@ class OnnxGraph:
             # the RTL kernel reads a pinned weight in its pinned layout too
             # (an image width, or 0: the tiled path's), whatever n is
             matmul_gemv_kw = matmul_conv_kw
-        # the 8-bit platform runs every MatMul on MatmulKernel8 (INT8_PLAN §10.9, P1)
+        # the 8-bit platform runs every MatMul on ConvKernel8 (P4 below, INT8_PLAN §11.9)
         self._nodes, self.matmul_conv_stats = matmul_lowering.lower_matmuls(
             self._nodes, mode="off" if matmul8.enabled() else matmul_on_conv,
             is_ap_fixed_16_8=(_dtype.name == AP_FIXED_16_8.name),
@@ -912,14 +914,14 @@ class OnnxGraph:
         self.dw_slice_stats = self._choose_dw_slices("off" if conv8.enabled() else dw_slice)
         self._pack_matmul_weights()
         if matmul8.enabled():
-            # MatmulKernel8: int8 weights in the chosen layouts, the column records
-            self.weights_saturated.update(matmul8.finalize(self._nodes, self._tensors))
+            # no MatmulKernel8 (INT8_PLAN §11.9): a MatMul P4 did not take is refused
+            matmul8.refuse(self._nodes)
         if conv8.enabled():
             # ConvKernel8: int8 weights in its layout, the channel records; P4's operands
             self.weights_saturated.update(conv8.finalize(self._nodes, self._tensors))
             matmul_conv8.finalize(self._nodes, self._tensors)
             # VectorOPKernel8's / PoolingKernel8's int8 modes for the nodes on int8 tensors
-            vectorop8.finalize(self._nodes)
+            vectorop8.finalize(self._nodes, self._tensors)
             pool8.finalize(self._nodes)
             fuse8.check_u8(self._nodes)
         self._choose_slice_views()
@@ -1014,8 +1016,8 @@ class OnnxGraph:
             if not isinstance(sn, SliceNode):
                 continue
             sn.is_view = False
-            if not sn.is_contiguous or (sn.offset * bpe) % 64:
-                continue
+            if not sn.is_contiguous or (sn.offset * bpe) % 64 or sn.output.dma == "i8":
+                continue                     # (an int8 piece: a host copy in bytes, host_copy_nd8)
             root = sn.inputs[0].onnx_name
             while root in reshape_src:
                 root = reshape_src[root]

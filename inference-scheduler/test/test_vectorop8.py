@@ -7,7 +7,7 @@ calls are the same under the 8-bit drivers' names (``kernels.rename_8bit``);
 VectorOPKernel8 has no DIV.  Its int8 mode (src/vectorop8.py) runs the element-wise
 nodes on int8 tensors: the exact result rounded once into the output's format.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it); the generated
 C on the software kernels (test/host_emu.py: the int16 models under the 8-bit
 names) equals the simulation."""

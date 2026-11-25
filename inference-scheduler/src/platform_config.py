@@ -8,8 +8,9 @@ top-level ``"config"`` key:
 
 - ``"i16"`` (the key absent): the int16 kernels — VectorOPKernel, MatmulKernel,
   ConvKernel, PoolingKernel, RowOpsKernel (every bitstream to date);
-- ``"i8"``: the 8-bit configuration's kernels (doc/plans/INT8_PLAN.md §10:
-  MatmulKernel8, ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8),
+- ``"i8"``: the 8-bit configuration's kernels (doc/plans/INT8_PLAN.md §10, §11.9:
+  ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8 — every MatMul on
+  ConvKernel8, no MatmulKernel8),
   ``platforms/kv260_i8.json``.  The kernel names the scheduler's nodes use are
   the same; the drivers, register maps and arithmetic are the 8-bit kernels'
   (``src/int8_spec.py``, ``src/rowops_spec.py``'s ``K_I8``).

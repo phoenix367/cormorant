@@ -44,7 +44,7 @@ POLICY = "pow2+sink+p12+xattn"      # the calibration (p12 formats) and host-att
 MIX_POLICY = "pow2+sink+p12+mix"    # the default frontend (FPGA prefill attention)
 # the 8-bit platform's LLM policy (doc/plans/INT8_PLAN.md §11.4 step 3): W8A16 linears, the
 # attention as the 8-bit kernels compute it, the row-ops unit and its decode prep
-I8_POLICY = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16"
+I8_POLICY = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16"
 FPGA_POLICY = "pow2+sink+p12"       # decode attention on the FPGA too (decode_attn="fpga")
 TINY = dict(model_type="llama", hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
             num_key_value_heads=2, head_dim=16, intermediate_size=128, vocab_size=256,

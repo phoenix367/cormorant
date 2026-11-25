@@ -339,7 +339,7 @@ def check(nodes, dtype) -> None:
     ops and the FPGA kernel calls) may touch tensors with exponents; only
     those host ops touch host tensors and states."""
     from .nodes import ConvNode, MatmulNode, ReshapeNode, SpaceToDepthNode
-    from .host_nodes import ConcatNode, SliceNode, TransposeNode
+    from .host_nodes import ConcatNode, ResizeNode, SliceNode, TransposeNode
     from .llm_nodes import LlmNode
     for sn in nodes:
         label = f"{sn.onnx_node.op_type} node '{sn.onnx_node.name or sn.onnx_node.op_type}'"
@@ -369,7 +369,7 @@ def check(nodes, dtype) -> None:
                                        f"exponent (per-channel exponents are along the last "
                                        f"axis, which is not a Conv's channel axis)")
             continue
-        if isinstance(sn, (ConcatNode, TransposeNode, SliceNode)) and any(t.exp is not None for t in ts):
+        if isinstance(sn, (ConcatNode, TransposeNode, SliceNode, ResizeNode)) and any(t.exp is not None for t in ts):
             # raw copies: right for any exponent the inputs and the output share
             es = {None if t.exp is None or np.ndim(t.exp) else int(np.asarray(t.exp)) for t in ts}
             if len(es) == 1 and None not in es and not isinstance(sn, SliceNode):
@@ -385,8 +385,9 @@ def check(nodes, dtype) -> None:
                     continue
             raise NumericError(f"{label}: a copy's inputs and output must carry one and the same "
                                f"per-tensor exponent (or, for rows, the same per-channel ones)")
-        if isinstance(sn, SpaceToDepthNode) and sn.inputs[0].dma == "i8":
-            continue                         # a byte reorder in its input's format (src/fuse8.py)
+        if isinstance(sn, SpaceToDepthNode) and platform_config.is_i8() and (
+                sn.inputs[0].dma == "i8" or sn.inputs[0].exp is not None):
+            continue                         # a reorder in its input's format (src/fuse8.py)
         if isinstance(sn, ReshapeNode):
             src, out = sn.inputs[0], sn.output
             if src.exp is not None or out.exp is not None:

@@ -267,10 +267,12 @@ class _CoreMixin:
             y = sn.output.onnx_name
             ok = (offs is not None and y in inter and flat(y) and not sn.output.is_host
                   and len({t.onnx_name for t in sn.inputs}) == len(sn.inputs))
+            eb = 1 if sn.output.dma == "i8" else bpe          # int8 (the 8-bit platform): bytes
             for t, off in zip(sn.inputs, offs or [], strict=False):
                 n = t.onnx_name
                 p = producer.get(n)
-                ok = ok and (n in inter and flat(n) and not t.is_host and (off * bpe) % 64 == 0
+                ok = ok and (n in inter and flat(n) and not t.is_host and (off * eb) % 64 == 0
+                             and t.dma == sn.output.dma
                              and p is not None and bool(getattr(type(p), "kernel_name", ""))
                              and not self._is_alias_node(p) and readers.get(n) == [sn])
             sn.in_place = bool(ok)
@@ -378,6 +380,8 @@ class _CoreMixin:
             if isinstance(sn, (MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode,
                                SpaceToDepthNode, HostNode, LlmKernelNode)):
                 continue
+            if getattr(sn, "act8", False):
+                continue        # VectorOPKernel8's table activation: int16 in, int8 out, its table
 
             input_layouts = [layouts[inp.onnx_name] for inp in sn.inputs]
             max_input_alloc = max(lay.alloc for lay in input_layouts)

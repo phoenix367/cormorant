@@ -7,7 +7,7 @@ bytes (A = C = K_I8); the shapes it cannot take are refused (the unit's COPY rea
 no int8, the host op knows no int8 storage).  The stream ops' and ROPE's int8
 outputs (sat8) are modelled in test/host_emu.py for the attention prep of step 3.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
 
 import json

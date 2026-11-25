@@ -44,17 +44,20 @@ class TestPlatformConfig(unittest.TestCase):
 
 class TestRegistry(unittest.TestCase):
     def test_same_names_lanes_bases(self):
+        """The 8-bit set is the int16 one without MatmulKernel (INT8_PLAN §11.9: every MatMul
+        on ConvKernel8), each kernel on the same lane, base and UIO name."""
         a, b = registry("i16"), registry("i8")
-        self.assertEqual(list(a), list(b))
-        for name in a:
+        self.assertEqual(list(b), [n for n in a if n != "MatmulKernel"])
+        for name in b:
             self.assertEqual((a[name].rpu_lane, a[name].axi_base, a[name].uio_default, a[name].c_var),
                              (b[name].rpu_lane, b[name].axi_base, b[name].uio_default, b[name].c_var))
 
     def test_8bit_drivers(self):
-        kd = registry("i8")["MatmulKernel"]
-        self.assertEqual((kd.driver_prefix, kd.c_type), ("xmatmulkernel8", "XMatmulkernel8"))
-        self.assertIn("xmatmulkernel8_linux.c", kd.driver_files)
-        self.assertIn("make driver_matmul_i8_rtl", kd.driver_readme)
+        kd = registry("i8")["ConvKernel"]
+        self.assertEqual((kd.driver_prefix, kd.c_type), ("xconvkernel8", "XConvkernel8"))
+        self.assertIn("xconvkernel8_linux.c", kd.driver_files)
+        self.assertIn("make driver_conv_i8_rtl", kd.driver_readme)
+        self.assertNotIn("MatmulKernel", registry("i8"))
         self.assertEqual(registry("i8")["PoolKernel"].c_type, "XPoolingkernel8")
 
     def test_registry_follows_the_platform(self):
@@ -62,7 +65,7 @@ class TestRegistry(unittest.TestCase):
         with mock.patch.dict(os.environ, I8_ENV):
             self.assertEqual(KERNEL_REGISTRY["ConvKernel"].driver_prefix, "xconvkernel8")
             self.assertEqual(KERNEL_REGISTRY.get("RowOpsKernel").c_type, "XRowopskernel8")
-            self.assertEqual(len(KERNEL_REGISTRY), 5)
+            self.assertEqual(len(KERNEL_REGISTRY), 4)                        # no MatmulKernel8 (§11.9)
 
 
 class TestResolvers(unittest.TestCase):

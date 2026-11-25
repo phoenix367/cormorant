@@ -77,7 +77,7 @@ no hardware.
 | `TestRowOpsRtl` | RowOpsKernel (RTL) | Verilator testbench of the SystemVerilog kernel; CTest runs it on the 43 checked-in RowOps fixtures, the descriptor-chain fixtures and random jobs and chains checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-rowopskernel-systemverilog)) |
 | `TestMatmulI8Rtl` | MatmulKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's MatmulKernel; CTest runs it on the 24 fixtures of `int8_spec` and 200 random cases checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-matmulkernel8-systemverilog-8-bit)) |
 | `TestConvI8Rtl` | ConvKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's ConvKernel; CTest runs it on the 38 fixtures of `int8_spec` and 200 random jobs checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-convkernel8-systemverilog-8-bit)) |
-| `TestVectorOpI8Rtl` | VectorOPKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's VectorOPKernel; CTest runs the Q8.8 fixtures and cases (but DIV, which VectorOPKernel8 leaves out) against the C++ model and the 21 int8 fixtures of `int8_spec` against its int8 oracle, with 300 random jobs — only if Verilator 5.x is found ([below](#rtl-vectoropkernel8-systemverilog-8-bit)) |
+| `TestVectorOpI8Rtl` | VectorOPKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's VectorOPKernel; CTest runs the Q8.8 fixtures and cases (but DIV, which VectorOPKernel8 leaves out) against the C++ model and the 30 int8 fixtures of `int8_spec` against its int8 oracle, with 300 random jobs — only if Verilator 5.x is found ([below](#rtl-vectoropkernel8-systemverilog-8-bit)) |
 
 | Aggregate | Description |
 |-----------|-------------|
@@ -303,7 +303,10 @@ The MatmulKernel of the 8-bit configuration ([INT8_PLAN](../plans/INT8_PLAN.md) 
 `kernels/matmul_i8_rtl/` ([MATMUL_I8_RTL_KERNEL](../kernels/MATMUL_I8_RTL_KERNEL.md)):
 int8 weights, int8 (static or blocked) or int16 activations, per-column bias and
 shift, int8 or int16 C, bit-exact with `inference-scheduler/src/int8_spec.py`.  It is
-not part of the int16 hardware build (`synthesize_<platform>`, `build_hw_<platform>`).
+not part of the int16 hardware build (`synthesize_<platform>`, `build_hw_<platform>`), nor
+since INT8_PLAN §11.9 of the 8-bit one: `kv260_i8.json` says `matmul.present: false`, so
+`synthesize_kv260_i8` packages the other four 8-bit IPs and the scheduler runs every MatMul
+on ConvKernel8.  The kernel and its tests stay in the tree.
 
 | Target | Description |
 |--------|-------------|
@@ -357,7 +360,7 @@ The VectorOPKernel of the 8-bit configuration ([INT8_PLAN](../plans/INT8_PLAN.md
 
 | Target | Description |
 |--------|-------------|
-| `TestVectorOpI8Rtl` | Verilator testbench `build/kernels/vectorop_i8_rtl/vl/Vtb` (in `all`); CTest runs the Q8.8 fixtures (`hw/test_data/vecop_test_data/`, but those with DIV) and the RTL VectorOPKernel's exhaustive activation / softmax cases against the C++ model, the 21 int8 fixtures (`hw/test_data/vecop_i8_test_data/`) against the oracle `tb/verilator/vo8_ref.h` (and the oracle against them), and 300 random jobs (`V8_RTL_RANDOM_CASES`, a third int8) under randomised AXI timing |
+| `TestVectorOpI8Rtl` | Verilator testbench `build/kernels/vectorop_i8_rtl/vl/Vtb` (in `all`); CTest runs the Q8.8 fixtures (`hw/test_data/vecop_test_data/`, but those with DIV) and the RTL VectorOPKernel's exhaustive activation / softmax cases against the C++ model, the 30 int8 fixtures (`hw/test_data/vecop_i8_test_data/`) against the oracle `tb/verilator/vo8_ref.h` (and the oracle against them), and 300 random jobs (`V8_RTL_RANDOM_CASES`, a third int8) under randomised AXI timing |
 | `lint_vectorop_i8_rtl` | `verilator --lint-only -Wall` with `scripts/lint_waivers.vlt` |
 | `perf_vectorop_i8_rtl` | Cycle counts of the benchmarks (ideal memory; `perf8_*` the int8 ones) |
 | `vectorop_i8_rtl_tb_fst` | The testbench with FST tracing (`vlt/Vtb`) |

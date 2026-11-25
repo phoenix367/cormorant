@@ -115,7 +115,13 @@ def leaky_alpha(alpha: float, name: str) -> int:
 
 
 def _eligible(node, tensors, dtype: DataType) -> Optional[str]:
-    """Why the node cannot run on the activation unit, or None."""
+    """Why the node cannot run on the activation unit, or None.  On the 8-bit platform an
+    activation from an int16 tensor into an int8 one runs in VectorOPKernel8's table mode
+    instead (src/vectorop8.py, which checks the formats)."""
+    from . import platform_config
+    if (node.op_type in ("Silu", "Gelu") and platform_config.is_i8()
+            and getattr(tensors.get(node.output[0]), "dma", None) == "i8"):
+        return None
     if not enabled():
         return ("the platform's VectorOPKernel has no activation unit "
                 "(platforms/<platform>.json kernels.vectorop.activations, "
@@ -150,6 +156,8 @@ def from_onnx(node, tensors, index: int, align_elems: int, ctx: HostContext,
     why = _eligible(node, tensors, dtype)
     if node.op_type == "Gelu":
         host = GeluNode.from_onnx_node(node, tensors, index, align_elems, ctx)
+        if why is None and getattr(tensors.get(node.output[0]), "dma", None) == "i8":
+            return _vectorop_node(node, tensors, index, align_elems, OP_GELU)   # (vectorop8: the table)
         act = None if why else gelu_act(host, dtype)
         if act is None:
             return host

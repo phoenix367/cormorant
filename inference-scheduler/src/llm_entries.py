@@ -20,11 +20,10 @@ multi.py then deduplicates each weight by name and image.  Without the GEMV
 path (or where a decode MatMul cannot use it) decode keeps MatmulKernel's
 packed tile-major copy and multi.py renames the prefill copy ``<name>@1``.
 
-On the 8-bit platform (doc/plans/INT8_PLAN.md §11.4, §11.5) every weight is read in
-one ConvKernel image of kernel width ``matmul_conv8.kw_for(K)``: by the decode GEMVs,
-by the prefill linears on ConvKernel8 (P4, src/matmul_conv8.py; its x is that image),
-and by those left on MatmulKernel8 (it streams B once per 4-row panel whatever the
-layout).
+On the 8-bit platform (doc/plans/INT8_PLAN.md §11.4, §11.5, §11.9) every weight is read
+in one ConvKernel image of kernel width ``matmul_conv8.kw_for(K)``: every linear, decode's
+one-row GEMVs and the LM head included, runs on ConvKernel8 in P4's roles
+(src/matmul_conv8.py), its x that image.
 
 With planning (``plan``, doc/plans/TACTICS_PLAN.md §4.1) step 1 becomes a
 joint choice: each shared weight takes the kernel width whose predicted

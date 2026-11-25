@@ -84,6 +84,7 @@ facts:
       matmul_tiled: {file: hw/test_data/matmul_test_data/manifest.txt, regex: '^(?:\d+ ){8}(0) ', all: true, transform: 'len(v)'}
       pool: {file: hw/test_data/pool_test_data/manifest.txt, regex: '^(\d+) ', all: true, transform: 'len(v)'}
       rowops: {file: hw/test_data/rowops_test_data/manifest.txt, regex: '^(\d+) ', all: true, transform: 'len(v)'}
+      vecop_i8: {file: hw/test_data/vecop_i8_test_data/manifest.txt, regex: '^(\d+) ', all: true, transform: 'len(v)'}
   fix: auto
   mentions:
     - {file: .claude/skills/kernel-verify/SKILL.md, regex: '`hw/test_data/conv_test_data/` \((?P<conv>\d+) cases\)'}
@@ -102,6 +103,9 @@ facts:
     - {file: doc/build-and-test/TESTING.md, regex: 'runs the (?P<rowops>\d+) checked-in RowOps fixtures'}
     - {file: doc/build-and-test/BUILD_TARGETS.md, regex: 'runs the (?P<rowops>\d+) checked-in RowOps fixtures'}
     - {file: doc/kernels/ROWOPS_RTL_KERNEL.md, regex: 'rowops_test_data/` \((?P<rowops>\d+) cases'}
+    - {file: doc/build-and-test/BUILD_TARGETS.md, regex: 'and the (?P<vecop_i8>\d+) int8 fixtures of `int8_spec`'}
+    - {file: doc/build-and-test/BUILD_TARGETS.md, regex: 'the (?P<vecop_i8>\d+) int8 fixtures \(`hw/test_data/vecop_i8_test_data/`\)'}
+    - {file: doc/kernels/VECTOROP_I8_RTL_KERNEL.md, regex: 'the (?P<vecop_i8>\d+) int8 fixtures \(\d+ element-wise'}
     # the per-kernel fixture counts that went stale in the 2.0 audit (63 / 119 / 201)
     - {file: CLAUDE.md, regex: '`TestVectorOpRtl`: the (?P<vecop>\d+) fixtures'}
     - {file: CLAUDE.md, regex: '`TestPoolRtl`: the (?P<pool>\d+) fixtures'}
@@ -217,6 +221,20 @@ facts:
     - {file: doc/build-and-test/TESTING.md, regex: &sim_hw_out '##        VectorOPKernel +(?P<vectorop>\d+) / +(?P<vectorop__d>\d+) .*\n##            ConvKernel +(?P<conv>\d+) / +(?P<conv__d>\d+) .*\n##          MatmulKernel +(?P<matmul>\d+) / +(?P<matmul__d>\d+) .*\n##         PoolingKernel +(?P<pool>\d+) / +(?P<pool__d>\d+) .*\n##          RowOpsKernel +(?P<rowops>\d+) / +(?P<rowops__d>\d+) .*\n.*\n##  TOTAL: (?P<total>\d+) / (?P<total__d>\d+) passed'}
     - {file: hw/cormorant_hw_128/CLAUDE.md, regex: *sim_hw_out}
     - {file: hw/cormorant_hw_128/README.md, regex: *sim_hw_out}
+
+- id: perf.case_count_i8
+  kind: value
+  title: the 8-bit kernels' benchmarks of perf_config_i8.json.example (run_remote_perf.py on the 8-bit bitstream)
+  source:
+    parts:
+      total: {file: inference-scheduler/perf_config_i8.json.example, json: benchmarks,
+              transform: "sum(len(x['cases']) for x in v.values() if isinstance(x, dict))"}
+  fix: auto
+  mentions:
+    - {file: inference-scheduler/run_remote_perf.py, regex: 'perf_config_i8\.json\.example, (?P<total>\d+) cases'}
+    - {file: doc/build-and-test/TESTING.md, regex: '`perf_config_i8\.json\.example` \((?P<total>\d+) cases'}
+    - {file: .claude/skills/perf-regression/SKILL.md, regex: 'perf_config_i8\.json\.example`, (?P<total>\d+) cases'}
+    - {file: inference-scheduler/doc/REMOTE_TESTING.md, regex: 'INT8_PLAN\]\([^)]*\) §11\.5\): (?P<total>\d+) cases over'}
 
 - id: perf.case_count
   kind: value

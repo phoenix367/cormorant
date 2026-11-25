@@ -2475,6 +2475,206 @@ measured both: LeNet 97.33 % either way, mnist-8 98.91 %, ResNet-18 73.20 % (agr
 4. The demos: the image-classification and MNIST apps quantise their inputs into the int8
    input.
 
+### 11.8 YOLOv5n: the int16 -> int8 activation (2026-11-25)
+
+**What YOLO needs.**  A census of the fine-tuned YOLOv5n's formats (`onnx_i8.calibrate`,
+8 COCO128 images) under its two candidate policies:
+
+| op | `i8ba+a16+in16` (§9.8's fine-tune) | `i8+a16+in16` |
+|---|---|---|
+| Conv | 26 static int8 x, 33 blocked x, 1 int16 x (the image); y int16 (a16) | 59 static int8 x, 1 int16 x; y int16 |
+| SiLU | 30 int16 → static int8, 27 int16 → blocked int8 | 57 int16 → static int8 |
+| Add, MaxPool, Concat, Resize | static int8 | static int8 |
+
+Without blocks, YOLO needs exactly one feature the kernels lack: an activation from an
+int16 tensor at any exponent into static int8.  With blocks (`i8ba`), VectorOPKernel8 would
+also need a channel-block writer (two passes over 32-channel groups).  No CNN needs a
+fused activation in ConvKernel8's drain: YOLO's SiLU runs on VectorOP (a16).
+
+**The maintainer's choice:**
+- the int8 SiLU now; the block writer only if YOLO fine-tuned for the block-free policy
+  `i8+a16+in16` misses int16's mAP;
+- the RTL by a background agent.
+
+**The arithmetic** (`int8_spec.act8*`; tests `test_int8_spec.py::TestAct8`):
+- The study's function of the exact operand rounded once, `sat(rne(fn(x 2^-fi) 2^fo))`, is
+  over the int16 grid a step function: non-increasing below a split point and
+  non-decreasing from it (SiLU, GELU; ReLU-like and sigmoid-like have split −32 768).
+- Each branch is a sorted table of 255 thresholds and a pad.  The output's index (the code
+  + 128, or the unsigned code) is the count of thresholds ≤ x', with x' = x on the upper
+  branch and −x below the split.
+- The kernel finds the count by an 8-step binary search.  The stored byte is the index −
+  128, for signed and offset outputs alike.
+- `act8_table` derives the tables from the function on all 65 536 inputs and checks them,
+  so the mode is exact by construction.  It is generic: GELU, sigmoid, any activation with
+  one extremum.
+- The kernel reads the table per job: 2 KiB (512 int32), with the split in a register.
+
+**The hardware** (VECTOROP_I8_RTL_KERNEL, `rtl/vo8_tab.sv`, by a background agent):
+- **Registers:** fmt b0 + b4 (`0x11`) selects the mode, `tab` at 0xA4 / 0xA8 (the table's
+  address, 16-byte aligned), `split` at 0xB0.
+- **The table** is read at every job's start on b's port (128 words), while a's first
+  reads queue.
+- **The search:** steps 7–2 in small LUT RAMs shared by the 8 lanes, steps 1–0 in one
+  RAMB18 per lane pair and step.  Entries are saturated to 17 bits as they load, which
+  never changes a comparison.
+- **The rate:** one int16 word (8 elements) a cycle with ideal memory.  65 536 elements
+  take 8 648 cycles (the int8 ADD 8 388); an 80 × 80 × 16 YOLO SiLU takes 13 244.
+- **Out of context:** +1 724 LUT (13.7 k), +4 BRAM tiles, WNS +0.116 ns at 300 MHz, no
+  `Synth 8-4767`.
+- **Tests:** 30 int8 fixtures (21 before, kept byte-identical; 9 for the table mode, one
+  over all 65 536 inputs), random jobs with random tables and splits (300 in ctest, 15 000
+  more by hand), lint, the driver (`XVectoropkernel8_Set_tab` / `_split`), xsim.
+- **The block design** with it: about 94.3 k LUT, beyond the 92.6 k that routed.
+
+**The scheduler:**
+- `vectorop8`: a SiLU / GELU from an int16 tensor into an int8 one is the table mode
+  (`run_act8`), its table a 2 KiB constant of the weight pool.  `vectorop_act` lets it
+  through on the 8-bit platform.
+- The int8 host copies: Concat, Resize and the strided copies in bytes (`copy_nd8`,
+  `concat8`).  An in-place Concat's views use byte offsets; int8 Slice pieces stay copies.
+- The int16 image's stem rewrite: SpaceToDepth carries its input's exponent.
+- `host_emu`'s VectorOPKernel8 model has the table mode.
+- `yolo_study.py sched`: the gate.
+
+**Gates so far:**
+- `test_cnn8.py::test_tiny_yolo`: a YOLO-shaped graph, with both stems, equals the study and
+  `host_emu`.
+- **YOLOv5n** (original weights, `i8+a16+in16`): 8 / 8 COCO128 images bit-exact with the
+  study on every head:
+  - nodes: 60 ConvKernel8 convs, 64 VectorOPKernel8 calls (57 table SiLUs, 7 int8 Adds),
+    3 int8 MaxPools, 13 Concats, 2 Resizes, the stem's SpaceToDepth;
+  - `host_emu` equals the simulation.
+
+### 11.9 Without MatmulKernel8: every MatMul on ConvKernel8 (2026-11-26)
+
+**The maintainer's decision:**
+- MatmulKernel8 leaves the 8-bit configuration (its block design, platform and scheduler);
+  every GEMM and GEMV runs on ConvKernel8.
+- Production int16 keeps its MatmulKernel.
+- ConvKernel8 stays as it is, and the slower GEMVs are accepted.
+
+**What it costs and frees** (testbench cycles, ideal memory; the board's MatmulKernel8 for
+comparison):
+
+| GEMV 1 × 576 × 1536 | MAC/cycle |
+|---|---:|
+| MatmulKernel8: its weights through both read ports | 31 (board 24) |
+| ConvKernel8, the weights as conv weights, an int8 row (kw 4) | 15: its one weight port |
+| the same with an int16 row (W8A16) | 7.7: two sweeps |
+| ConvKernel8, P4's roles, one row (the weight image as x) | 12.4: the x path |
+
+- **The GEMMs gain:** P4 already runs the prefill linears at ~240 MAC/cycle, 2–4× MatmulKernel8.
+- **The GEMVs lose:** the LLM decode linears and the LM head run at about half
+  MatmulKernel8's rate.  SmolLM2-135M's decode is estimated at 29 → ~45–50 ms/token,
+  int16's speed.
+- **The area:** dropping MatmulKernel8 frees about 20.5 k LUT and 146 DSP in the 8-bit design.
+
+**The dataflow:**
+1. **Linears with constant weights** (decode, prefill, LM head): P4's swapped roles for any
+   row count.  One weight copy, the kw image, which decode and prefill share as today.  A
+   shift spread beyond 7 is split into column groups.
+2. **o_proj:** P·V writes the o input as int16 at one exponent (the study's new modifier
+   `i8o16`, replacing the int8 `pv8`), so o_proj is a W8A16 linear like the others.
+3. **P·V:**
+   - P (int16, 2^-14, the same operand rule as MatmulKernel8's A) is ConvKernel8's int16
+     conv weights;
+   - the V cache rows of the group are x (in_ch = the runtime key count ≤ 1 024, the
+     library's context, so no interleaved cache);
+   - the head outputs are merged through the y channel pattern, as in the int16 design.
+4. **A CNN's Gemm** (int8 A, one row): a one-pixel 1 × kw conv.
+5. **The platform:** `kv260_i8` without MatmulKernel8; a MatMul that cannot go to ConvKernel8
+   is refused.
+
+**The gates** are the usual ones (simulation == study, `host_emu`, the board), then a block
+design without MatmulKernel8 and its bitstream.
+
+**Progress (2026-11-26):**
+- **The platform:**
+  - `kv260_i8.json` `matmul.present: false`;
+  - the 8-bit kernel registry has no MatmulKernel;
+  - `synthesize_kv260_i8` packages four IPs;
+  - VectorOPKernel8's control block is 41 argument words with the table activation's
+    registers, which the R5 recorder copies.
+- **The scheduler:**
+  - P4 takes every row count (`MIN_ROWS` 1) and simulates itself
+    (`matmul_conv8.simulate`, the W8A16 arithmetic MatmulKernel8 had);
+  - `attn8.LlmAttnPV8Node` is a ConvKernel8 call (fmt `0x24`: int16 weights, int16 y),
+    through the y channel pattern in prefill, so the merge is in place in decode and
+    prefill alike;
+  - `fuse8.gemm_convs` rewrites a one-row int8 Gemm as a 1 × kw Conv (kw 2 for K = 1 280);
+  - `matmul8.refuse` names any MatMul left over;
+  - MatmulKernel8's call path is gone: its helpers, `MatmulNode`'s 8-bit emission,
+    `host_emu`'s model, `test_matmul8.py`, the int8 prefill merge `AttnMerge8RoNode`, and
+    the MatmulKernel8 benchmarks (`perf_config_i8.json.example`: 32 cases).
+- **The study:** `i8o16`, P·V into int16 at the `pv` class's coarsest exponent.
+  `llm_project.I8_FLAGS` and the tiny Llama's policy carry it.
+- **Gates:**
+  - the tiny Llama's session equals the study and `host_emu` (decode and prefill);
+  - the CNN and YOLO tests' classifiers are convs;
+  - SmolLM2-135M: every MatMul lowers — 210 linears a prefill bucket, 211 in decode, the
+    49 152-column LM head — none left over.
+- **The overlay without MatmulKernel's node:** `cormorant.dts` minus `fabric_matmul`; the
+  other kernels keep their interrupts (MatmulKernel's concat input tied to 0).
+- **A study fix found on the way:** `onnx_i8` computed a conv with an int16 x (the image,
+  `in16`) on the int8 grid f + 7 + f_w, rounding the bias 2^7 finer than ConvKernel8's
+  int16-x mode can.  The study now does what the kernel does: the sums `matmul_w8a16` on
+  f + f_w, the bias there.  The original YOLO's float16 biases had hidden it; the
+  fine-tuned YOLO's first conv was off by 1 LSB.
+
+**The bitstream `ee5114712427`** (2026-11-26; scratch hw8, archived in
+`/mnt/data/bitstreams/kv260_250_i8_ee5114712427`):
+- the block design without MatmulKernel8: its interconnect slots compacted, the
+  SmartConnect at 4 outputs, its interrupt input tied to 0;
+- the IPs at core revision 101, VectorOPKernel8 with the table activation (§11.8);
+- the overlay without `fabric_matmul`.
+
+| | `ee5114712427` | `9bba6431cc33` (with MatmulKernel8) |
+|---|---:|---:|
+| LUT | **72.4 k** (61.9 %) | 92.6 k |
+| BRAM tiles | 100.5 | 118.5 |
+| DSP | 473 | 619 |
+| URAM | 59 | 59 |
+| WNS / WHS at 4 ns | +0.073 / +0.010 ns | +0.093 / +0.010 ns |
+
+No `Synth 8-4767`; the PS ports 128-bit; the board shows four kernel UIO devices.
+
+**On the board:**
+- **The CNNs** (`run_remote_tests.py`, `test_inference` bit for bit against the simulation): 6 / 6
+  — mnist-8, LeNet, ResNet-18, MobileNet v1 / v2 fine-tuned for `i8`, YOLOv5n fine-tuned for
+  `i8+a16+in16` (its 57 SiLUs in the table mode).
+- **Their latency** (`inference_run`, mean of 50):
+
+  | model | `ee5114712427` | with MatmulKernel8 | int16 production |
+  |---|---:|---:|---:|
+  | mnist-8 | 0.098 ms | 0.096 ms | 0.116 ms |
+  | LeNet | 1.148 ms | 1.149 ms | 1.238 ms |
+  | ResNet-18 | 21.76 ms | 20.97 ms | 19.97 ms |
+  | MobileNet v1 | 19.76 ms | 19.76 ms | 20.52 ms |
+  | MobileNet v2 | 14.03 ms | 12.8 ms | 17.58 ms |
+  | YOLOv5n | 45.48 ms | – | 44.77 ms |
+
+  ResNet-18 and MobileNet v2 pay for their classifier (a GEMV) on ConvKernel8: +0.8 and
+  +1.2 ms.
+- **SmolLM2-135M** (`llm_board.py`): the logits bit-exact with the simulation, every gate
+  prompt 33 / 33, a re-open identical; the DMA pool 178.4 MiB.
+
+  | SmolLM2-135M | `ee5114712427` | `9bba6431cc33` | int16 |
+  |---|---:|---:|---:|
+  | decode | **74.7 ms/token** | 29.1 ms/token | ≤ 48.5 ms/token |
+  | prefill 16 / 64 / 256 | 77 / 164 / 639 ms | 61 / 167 / 725 ms | ~83 / 100 / 400 ms |
+
+  Decode is 2.6× slower than with MatmulKernel8, past the estimate (45–50 ms):
+  - the one-row GEMVs on ConvKernel8's x path run below the testbench's ideal-memory
+    12.4 MAC/cycle on the board;
+  - the 256-token prefill gains from o_proj on ConvKernel8.
+
+**Accuracy of the fine-tunes for the policies the kernels run:**
+- MobileNet v1 (`i8`, 500 images): 80.40 % (float 81.00 %), agreement 97.2 %;
+- MobileNet v2: 78.60 % (77.40 %), 94.0 %;
+- YOLOv5n (`i8+a16+in16`, COCO128): mAP@0.5:0.95 **0.3421** (int16 0.3429, float 0.349).
+  No channel-block writer is needed.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

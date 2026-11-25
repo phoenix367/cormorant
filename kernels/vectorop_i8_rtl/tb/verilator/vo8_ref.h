@@ -18,6 +18,17 @@
 // an operand at word o * (inc / 16) (a stride-0 operand: the same run), of the
 // output at o * (c_inc / 16), c_inc = a_inc + b_inc; every output word written
 // whole, in run order, the bytes of a run's last word past `size` zero.
+//
+// The table activation mode (fmt b0 + b4: 0x11; int8_spec.act8_search, INT8_PLAN
+// §11.8): a holds int16 elements, 8 a word, run o at word o * (a_inc / 8); per
+// element, with T[2][256] the int32 image at `tab` (T[0] then T[1]):
+//   b = x < split;  x' = b ? -x : x;
+//   pos = 0; for s = 7 .. 0: pos += 2^s where T[b][pos + 2^s - 1] <= x'
+//   stored: pos - 128
+// (the binary search itself: equal to the count of T[b][0..254] <= x' for
+// sorted tables, and defined for any).  The output is int8 as above:
+// ceil(size / 16) words a run at o * (c_inc / 16); op, act, shift, the clamp
+// and the offset bits are ignored.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -29,9 +40,22 @@ struct Vo8Job {
   uint32_t fmt = 1, shift = 0;
   int32_t  clip_lo = INT32_MIN, clip_hi = INT32_MAX;
   uint64_t a = 0, b = 0, c = 0;             // byte addresses
+  uint64_t tab = 0;                         // the table mode: the image, and the split
+  int32_t  split = 0;
 };
 
 inline bool vo8_binary(uint32_t op) { return op <= 2; }
+inline bool vo8_table(uint32_t fmt) { return (fmt & 0x11) == 0x11; }
+
+// The table mode's search on one int16 element (T: the image as int32).
+inline uint8_t vo8_act_elem(const int32_t (&T)[2][256], int32_t split, int16_t x) {
+  const int b = (int32_t)x < split;
+  const int32_t xp = b ? -(int32_t)x : (int32_t)x;
+  int pos = 0;
+  for (int s = 7; s >= 0; s--)
+    if (T[b][pos + (1 << s) - 1] <= xp) pos += 1 << s;
+  return (uint8_t)(pos - 128);
+}
 
 inline int64_t vo8_rne_shr(int64_t v, int s) {
   if (s == 0) return v;
@@ -71,6 +95,20 @@ std::map<uint64_t, uint8_t> vo8_reference(Mem& mem, const Vo8Job& t) {
   if (t.size == 0 || t.outer == 0) return out;
   const uint64_t nw = ((uint64_t)t.size + 15) / 16;
   const uint32_t c_inc = t.a_inc + t.b_inc;
+  if (vo8_table(t.fmt)) {
+    int32_t T[2][256];
+    for (int i = 0; i < 512; i++) {
+      uint32_t v = 0;
+      for (int k = 0; k < 4; k++) v |= (uint32_t)mem.rd8(t.tab + 4 * i + k) << (8 * k);
+      T[i / 256][i % 256] = (int32_t)v;
+    }
+    for (uint64_t o = 0; o < t.outer; o++) {
+      const uint64_t ba = t.a + 16 * (o * (t.a_inc / 8)), bc = t.c + 16 * (o * (c_inc / 16));
+      for (uint64_t i = 0; i < 16 * nw; i++)
+        out[bc + i] = (i < t.size) ? vo8_act_elem(T, t.split, (int16_t)mem.rd16(ba + 2 * i)) : 0;
+    }
+    return out;
+  }
   for (uint64_t o = 0; o < t.outer; o++) {
     const uint64_t ba = t.a + 16 * (o * (t.a_inc / 16)), bb = t.b + 16 * (o * (t.b_inc / 16));
     const uint64_t bc = t.c + 16 * (o * (c_inc / 16));

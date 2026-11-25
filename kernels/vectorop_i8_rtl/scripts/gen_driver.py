@@ -14,8 +14,8 @@
 # the calibration runner build against either IP unchanged.  The generator is
 # the RTL MatmulKernel's (kernels/matmul_rtl/scripts/gen_driver.py) with this
 # kernel's name and register table; rtl/vo8_ctrl_s_axi.sv must agree with REGS
-# (--check): the RTL VectorOPKernel's (kernels/vectorop_rtl) and the int8
-# mode's four.
+# (--check): the RTL VectorOPKernel's (kernels/vectorop_rtl), the int8
+# mode's four and the table mode's two.
 #
 #   gen_driver.py --out DIR            write DIR/VectorOPKernel8_v1_0/{src,data}/
 #   gen_driver.py --check [--json]
@@ -55,6 +55,9 @@ g.REGS = [
     ("shift",    0x8C, 32, ("A_SHIFT",)),
     ("clip_lo",  0x94, 32, ("A_CLO",)),
     ("clip_hi",  0x9C, 32, ("A_CHI",)),
+    # the table activation mode (fmt 0x11; INT8_PLAN §11.8)
+    ("tab",      0xA4, 64, ("A_TAB0", "A_TAB1")),
+    ("split",    0xB0, 32, ("A_SPLIT",)),
 ]
 
 if __name__ == "__main__":

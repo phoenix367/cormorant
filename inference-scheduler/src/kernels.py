@@ -334,8 +334,7 @@ _I16_REGISTRY: Dict[str, KernelDesc] = {
 # ---------------------------------------------------------------------------
 
 _I8_DRIVER = {   # name -> (driver prefix, C type, argument words from 0x10, the kernel's directory)
-    "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 36, "vectorop_i8_rtl", "VectorOPKernel8"),
-    "MatmulKernel":   ("xmatmulkernel8", "XMatmulkernel8", 38, "matmul_i8_rtl", "MatmulKernel8"),
+    "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 41, "vectorop_i8_rtl", "VectorOPKernel8"),
     "ConvKernel":     ("xconvkernel8", "XConvkernel8", 60, "conv_i8_rtl", "ConvKernel8"),
     "PoolKernel":     ("xpoolingkernel8", "XPoolingkernel8", 43, "pool_i8_rtl", "PoolingKernel8"),
     "RowOpsKernel":   ("xrowopskernel8", "XRowopskernel8", 27, "rowops_i8_rtl", "RowOpsKernel8"),
@@ -360,13 +359,15 @@ _I8_REGISTRY: Dict[str, KernelDesc] = {
     name: replace(kd, driver_prefix=_I8_DRIVER[name][0], c_type=_I8_DRIVER[name][1],
                   rpu_reg_words=_I8_DRIVER[name][2], driver_files=_i8_files(_I8_DRIVER[name][0]),
                   driver_readme=_i8_readme(*_I8_DRIVER[name][:2], *_I8_DRIVER[name][3:]))
-    for name, kd in _I16_REGISTRY.items()
+    for name, kd in _I16_REGISTRY.items() if name in _I8_DRIVER
 }
 
 
 def registry(config: str = None) -> Dict[str, KernelDesc]:
     """The kernel set of a configuration (``"i16"`` / ``"i8"``; default: the
-    current platform's, ``platform_config.config()``)."""
+    current platform's, ``platform_config.config()``).  The 8-bit configuration has
+    no MatmulKernel8 (INT8_PLAN §11.9: every MatMul on ConvKernel8; the platform's
+    ``kernels.matmul.present`` is false)."""
     return _I8_REGISTRY if (config or platform_config.config()) == "i8" else _I16_REGISTRY
 
 
@@ -395,9 +396,10 @@ def rename_8bit(text: str) -> str:
     PoolingKernel8's int16 calls are the int16 kernels' (VectorOPKernel8 keeps every
     register and adds fmt / shift / clip_lo / clip_hi, PoolingKernel8 fmt / shift;
     RowOpsKernel8's map is the same), so their driver
-    names become the 8-bit drivers' (X<Kernel>8_*, X<KERNEL>8_*).  MatmulKernel8 and
-    ConvKernel8 have helpers of their own (src/matmul8.py, src/conv8.py): their int16
-    names stay, so a call the 8-bit platform cannot make does not compile."""
+    names become the 8-bit drivers' (X<Kernel>8_*, X<KERNEL>8_*).  ConvKernel8 has helpers
+    of its own (src/conv8.py): the int16 names of ConvKernel and MatmulKernel (which the
+    8-bit configuration lacks) stay, so a call the 8-bit platform cannot make does not
+    compile."""
     import re
     return re.sub(r"\b(XVectoropkernel|XRowopskernel|XPoolingkernel|XVECTOROPKERNEL|XROWOPSKERNEL|XPOOLINGKERNEL)_",
                   r"\g<1>8_", text)

@@ -15,7 +15,6 @@
     "_work_dir_note": "Temporary build directory on the remote machine. Created automatically. Cleaned up after the run unless --no-cleanup is set.",
     "uio_devices": {
       "VectorOPKernel8": "fabric_vecop",
-      "MatmulKernel8": "fabric_matmul",
       "ConvKernel8": "fabric_conv",
       "PoolingKernel8": "fabric_pool",
       "RowOpsKernel8": "fabric_rowops"
@@ -30,7 +29,6 @@
     "driver_dir": null,
     "driver_dirs": {
       "VectorOPKernel8": "../build/kernels/vectorop_i8_rtl/driver/VectorOPKernel8_v1_0/src",
-      "MatmulKernel8": "../build/kernels/matmul_i8_rtl/driver/MatmulKernel8_v1_0/src",
       "ConvKernel8": "../build/kernels/conv_i8_rtl/driver/ConvKernel8_v1_0/src",
       "PoolingKernel8": "../build/kernels/pool_i8_rtl/driver/PoolingKernel8_v1_0/src",
       "RowOpsKernel8": "../build/kernels/rowops_i8_rtl/driver/RowOpsKernel8_v1_0/src"
@@ -50,7 +48,7 @@
   "cleanup": true,
   "_cleanup_note": "Remove remote work_dir after all benchmarks finish. Set false (or use --no-cleanup) to keep the build for manual invocation.",
   "benchmarks": {
-    "_note": "The 8-bit kernels (bench_src/bench_<k>8.c).  fmt is the kernel's fmt register: MatmulKernel8 b1:0 A (0 int8, 1 int8 blocked, 2 int16), b2 C int16; ConvKernel8 b1:0 x, b2 y int16, b5 conv weights int16 (P4); VectorOPKernel8 / PoolingKernel8 b0 the int8 mode.  RowOpsKernel8 takes the row-ops op word (int8 kind 3).",
+    "_note": "The 8-bit kernels (bench_src/bench_<k>8.c).  fmt is the kernel's fmt register (no MatmulKernel8 in the 8-bit design: INT8_PLAN \u00a711.9): ConvKernel8 b1:0 x, b2 y int16, b5 conv weights int16 (P4); VectorOPKernel8 / PoolingKernel8 b0 the int8 mode.  RowOpsKernel8 takes the row-ops op word (int8 kind 3).",
     "VectorOPKernel8": {
       "enabled": true,
       "warmup": 10,
@@ -115,146 +113,6 @@
           "clip_lo": 0,
           "clip_hi": 0,
           "iters": 500
-        }
-      ]
-    },
-    "MatmulKernel8": {
-      "enabled": true,
-      "warmup": 10,
-      "cases": [
-        {
-          "label": "GEMV-1x576x1536-w8a16-kw4",
-          "n": 1,
-          "k": 576,
-          "m": 1536,
-          "b_packed": 0,
-          "gemv_kw": 4,
-          "fmt": 6,
-          "iters": 200,
-          "_note": "a SmolLM2-135M decode linear as the 8-bit library runs it (W8A16, the kw 4 image)"
-        },
-        {
-          "label": "GEMV-1x1536x576-w8a16-kw4",
-          "n": 1,
-          "k": 1536,
-          "m": 576,
-          "b_packed": 0,
-          "gemv_kw": 4,
-          "fmt": 6,
-          "iters": 200
-        },
-        {
-          "label": "GEMV-1x576x1536-w8a16-kw1",
-          "n": 1,
-          "k": 576,
-          "m": 1536,
-          "b_packed": 0,
-          "gemv_kw": 1,
-          "fmt": 6,
-          "iters": 200
-        },
-        {
-          "label": "GEMV-1x576x1536-i8b-kw4",
-          "n": 1,
-          "k": 576,
-          "m": 1536,
-          "b_packed": 0,
-          "gemv_kw": 4,
-          "fmt": 5,
-          "iters": 200
-        },
-        {
-          "label": "GEMV-4x576x1536-w8a16-kw4",
-          "n": 4,
-          "k": 576,
-          "m": 1536,
-          "b_packed": 0,
-          "gemv_kw": 4,
-          "fmt": 6,
-          "iters": 200
-        },
-        {
-          "label": "GEMV-1x960x4096-w8a16-kw1",
-          "n": 1,
-          "k": 960,
-          "m": 4096,
-          "b_packed": 0,
-          "gemv_kw": 1,
-          "fmt": 6,
-          "iters": 100,
-          "_note": "an LM head slice (W8A16)"
-        },
-        {
-          "label": "PV-3x256x64-w8a16",
-          "n": 3,
-          "k": 256,
-          "m": 64,
-          "b_packed": 0,
-          "gemv_kw": 1,
-          "fmt": 2,
-          "iters": 500,
-          "_note": "the decode P.V of one KV group: int16 P x the int8 V cache rows, int8 out"
-        },
-        {
-          "label": "FC-1x512x1000-i8-rm",
-          "n": 1,
-          "k": 512,
-          "m": 1000,
-          "b_packed": 0,
-          "gemv_kw": 0,
-          "fmt": 4,
-          "iters": 500
-        },
-        {
-          "label": "64x64x64-w8a16-packed",
-          "n": 64,
-          "k": 64,
-          "m": 64,
-          "b_packed": 1,
-          "gemv_kw": 0,
-          "fmt": 6,
-          "iters": 500
-        },
-        {
-          "label": "256x256x256-w8a16-packed",
-          "n": 256,
-          "k": 256,
-          "m": 256,
-          "b_packed": 1,
-          "gemv_kw": 0,
-          "fmt": 6,
-          "iters": 100
-        },
-        {
-          "label": "256x256x256-i8b-packed",
-          "n": 256,
-          "k": 256,
-          "m": 256,
-          "b_packed": 1,
-          "gemv_kw": 0,
-          "fmt": 1,
-          "iters": 100
-        },
-        {
-          "label": "GEMM-64x576x576-i8b-packed",
-          "n": 64,
-          "k": 576,
-          "m": 576,
-          "b_packed": 1,
-          "gemv_kw": 0,
-          "fmt": 1,
-          "iters": 100
-        },
-        {
-          "label": "GEMM-256x576x576-w8a16-kw4",
-          "n": 256,
-          "k": 576,
-          "m": 576,
-          "b_packed": 0,
-          "gemv_kw": 4,
-          "fmt": 6,
-          "iters": 50,
-          "_note": "a prefill linear on MatmulKernel8 (P1; o_proj's path with P4)"
         }
       ]
     },

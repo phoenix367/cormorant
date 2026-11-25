@@ -396,5 +396,45 @@ class TestPool8(unittest.TestCase):
                     np.testing.assert_array_equal(y[0, :, i, j], want)
 
 
+
+class TestAct8(unittest.TestCase):
+    """The int16 -> int8 activation by threshold tables (VectorOPKernel8, INT8_PLAN §11.8):
+    the tables reproduce the study's rounded function on every int16 input, the kernel's
+    binary search equals the count, the image is the kernel's 2 KiB."""
+
+    X = np.arange(-32768, 32768, dtype=np.int64)
+
+    def test_tables_reproduce_the_study(self):
+        for name in (s8.ACT8_SILU, s8.ACT8_GELU, s8.ACT8_SIGMOID):
+            for fi, fo, u in ((8, 4, False), (11, 4, False), (12, 5, False), (14, 7, False),
+                              (10, 3, True), (6, 0, False), (15, 2, False)):
+                if name == s8.ACT8_SILU and u:
+                    continue
+                with self.subTest(name=name, fi=fi, fo=fo, unsigned=u):
+                    sp, T = s8.act8_table(name, fi, fo, u)
+                    want = s8.act8_reference(name, fi, fo, u) - 128
+                    np.testing.assert_array_equal(s8.act8(self.X, sp, T), want)
+                    np.testing.assert_array_equal(s8.act8_search(self.X, sp, T), want)
+                    self.assertTrue((np.diff(T[0]) >= 0).all() and (np.diff(T[1]) >= 0).all())
+                    self.assertEqual(T[0, 255], s8.ACT8_INF)
+                    self.assertTrue((np.abs(T[T < s8.ACT8_INF]) <= 32768).all())
+
+    def test_the_study_function(self):
+        """SiLU is the CNN study's x / (1 + exp(-x)) rounded once into the int8 format."""
+        sp, T = s8.act8_table(s8.ACT8_SILU, 11, 4)
+        x = np.array([-32768, -4521, -4520, -1, 0, 1, 2047, 2048, 32767])
+        v = x / 2.0 ** 11
+        want = np.clip(s8.rne_float(v / (1.0 + np.exp(-v)) * 16), -128, 127)
+        np.testing.assert_array_equal(s8.act8(x, sp, T), want)
+
+    def test_refused_and_image(self):
+        with self.assertRaises(ValueError):
+            s8.act8_table(lambda v: np.sin(v), 12, 6)                 # many extrema
+        sp, T = s8.act8_table(s8.ACT8_SILU, 12, 5)
+        img = s8.act8_image(sp, T)
+        self.assertEqual(len(img), 2048)
+        np.testing.assert_array_equal(np.frombuffer(img, "<i4").reshape(2, 256), T)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,10 @@
 // exact ADD / SUB / MUL or a alone, a clamp, rne by the output's shift and
 // saturation (int8_spec.vop8; vo8_compute).  The int8 mode's words hold 16
 // elements: a run of `size` elements is ceil(size / 16) words, the strides
-// multiples of 16 elements.
+// multiples of 16 elements.  The table activation mode (fmt b0 + b4: 0x11;
+// int8_spec.act8, vo8_tab) reads int16 a words (ceil(size / 8) a run, at
+// a_inc / 8 words) and writes int8 c words (ceil(size / 16), at
+// (a_inc + b_inc) / 16); its 2 KiB table comes on b's port from `tab` first.
 //
 //   ap_start ─► config ─┬► rd_port a (gmem0) ─┬──────────────────────────────────┐
 //                       ├► rd_port b (gmem1) ─┴► compute (8 lanes; DIV 1 lane) ─┴► wr_port (gmem2)
@@ -251,6 +254,8 @@ module vo8_core #(
   logic [31:0] r_size, r_op, r_outer, r_ainc, r_binc, r_act, r_alpha;
   logic [31:0] r_scm, r_scfg, r_smask;
   logic [31:0] r_fmt, r_shift, r_clo, r_chi;
+  logic [63:0] r_tab;
+  logic [31:0] r_split;
 
   vo8_ctrl_s_axi u_ctrl (
     .clk, .rst (rst_c),
@@ -266,7 +271,8 @@ module vo8_core #(
     .a (r_a), .b (r_b), .c (r_c), .size (r_size), .op (r_op), .outer (r_outer),
     .a_inc (r_ainc), .b_inc (r_binc), .act (r_act), .alpha (r_alpha),
     .smx_cm (r_scm), .smx_cfg (r_scfg), .smx_mask (r_smask),
-    .fmt (r_fmt), .shift (r_shift), .clip_lo (r_clo), .clip_hi (r_chi)
+    .fmt (r_fmt), .shift (r_shift), .clip_lo (r_clo), .clip_hi (r_chi),
+    .tab (r_tab), .split (r_split)
   );
 
   // Job configuration ------------------------------------------------------------------
@@ -278,6 +284,9 @@ module vo8_core #(
   // (OP_SOFTMAX) walks DDR as any unary op, column mode (OP_SOFTMAX_T) reads
   // outer / 16 blocks of size key rows x 2 words (16 query columns each) and
   // writes outer & ~15 rows of n_words words.
+  // The table mode: a as the Q8.8 a (n_words = ceil(size / 8), inc / 8), c as
+  // the int8 c (nwc = ceil(size / 16) words a run, c_inc / 16; contiguous:
+  // outer * nwc = pm / 2), b the table (128 words from `tab`).
   typedef enum logic [3:0] {T_IDLE, T_LAT, T_CFG0, T_CFG1, T_CFG2, T_CFG3, T_CFG4, T_CFG5,
                             T_RUN, T_DONE} tst_t;
   tst_t        tstate;
@@ -285,22 +294,28 @@ module vo8_core #(
   logic [31:0] j_size, j_op, j_outer, j_ainc, j_binc, j_act, j_alpha;
   logic [31:0] j_scm, j_scfg, j_smask;
   logic [31:0] j_fmt, j_shift, j_clo, j_chi;
+  logic [63:0] j_tab;
+  logic [31:0] j_split;
   logic        i8;                          // the int8 mode (16 elements a word)
+  logic        tm;                          // the table mode (int8 with fmt b4)
   logic [4:0]  tb8;                         // int8 mode: the bytes of a run's last word (1..16)
   logic        is_smx, s_col, s_en;         // a softmax job, column mode, with work
   logic [31:0] s_units;                     // rows / blocks of 16 queries
   logic [31:0] nw, c_inc, pm;
+  logic [31:0] nwc;                         // table mode: c words a run
   logic [3:0]  tail;
   logic        go;
   geom_t       ga, gb, gc;
   logic        job_start, start_q, start_q2, job_done;
 
+  // wide: 16 elements a word (int8), else 8; n: words a run, p: outer * n
   function automatic geom_t mk_geom(input logic en, input logic [63:0] base,
-                                    input logic [31:0] inc, input logic can_replay);
+                                    input logic [31:0] inc, input logic can_replay,
+                                    input logic wide, input logic [31:0] n, input logic [31:0] p);
     geom_t g;
     logic  contig, rep;
-    contig = (j_outer == 32'd1) || (inc == j_size && (i8 ? j_size[3:0] == 4'd0 : j_size[2:0] == 3'd0));
-    rep    = can_replay && (j_outer > 32'd1) && (inc == '0) && (nw <= 32'(REP_D));
+    contig = (j_outer == 32'd1) || (inc == j_size && (wide ? j_size[3:0] == 4'd0 : j_size[2:0] == 3'd0));
+    rep    = can_replay && (j_outer > 32'd1) && (inc == '0) && (n <= 32'(REP_D));
     g.en       = en && go;
     g.base_w   = base[63:4];
     g.n_blk    = 32'd1;
@@ -309,8 +324,24 @@ module vo8_core #(
     g.replay   = rep;
     g.reps     = j_outer;
     g.n_runs   = (rep || contig) ? 32'd1 : j_outer;
-    g.run_words = rep ? nw : contig ? pm : nw;
-    g.stride_w = (rep || contig) ? '0 : i8 ? {4'b0, inc[31:4]} : {3'b0, inc[31:3]};
+    g.run_words = rep ? n : contig ? p : n;
+    g.stride_w = (rep || contig) ? '0 : wide ? {4'b0, inc[31:4]} : {3'b0, inc[31:3]};
+    return g;
+  endfunction
+
+  // The table mode's b: the 2 KiB table, one run of 128 words, no tail mask.
+  function automatic geom_t tab_geom();
+    geom_t g;
+    g.en        = go;
+    g.base_w    = j_tab[63:4];
+    g.n_blk     = 32'd1;
+    g.blk_w     = '0;
+    g.n_runs    = 32'd1;
+    g.run_words = 32'd128;
+    g.stride_w  = '0;
+    g.tail      = 4'd8;
+    g.replay    = 1'b0;
+    g.reps      = 32'd1;
     return g;
   endfunction
 
@@ -397,13 +428,16 @@ module vo8_core #(
       j_ainc <= r_ainc; j_binc <= r_binc; j_act <= r_act; j_alpha <= r_alpha;
       j_scm <= r_scm; j_scfg <= r_scfg; j_smask <= r_smask;
       j_fmt <= r_fmt; j_shift <= r_shift; j_clo <= r_clo; j_chi <= r_chi;
+      j_tab <= r_tab; j_split <= r_split;
       i8    <= r_fmt[0];
+      tm    <= r_fmt[0] && r_fmt[4];
     end
     if (tstate == T_CFG0) begin
       // int8 mode: 16 elements a word, no input tail mask (vo8_compute zeroes the
-      // output's tail bytes)
-      nw     <= i8 ? 32'((33'(j_size) + 33'd15) >> 4) : 32'((33'(j_size) + 33'd7) >> 3);
-      tail   <= i8 ? 4'd8 : (j_size[2:0] == 3'd0) ? 4'd8 : {1'b0, j_size[2:0]};
+      // output's tail bytes); the table mode's a: int16 words (Q8.8's)
+      nw     <= (i8 && !tm) ? 32'((33'(j_size) + 33'd15) >> 4) : 32'((33'(j_size) + 33'd7) >> 3);
+      nwc    <= 32'((33'(j_size) + 33'd15) >> 4);
+      tail   <= (i8 && !tm) ? 4'd8 : (j_size[2:0] == 3'd0) ? 4'd8 : {1'b0, j_size[2:0]};
       tb8    <= (j_size[3:0] == 4'd0) ? 5'd16 : {1'b0, j_size[3:0]};
       is_smx <= !i8 && ((j_op == OP_SOFTMAX) || (j_op == OP_SOFTMAX_T));
       s_col  <= !i8 && (j_op == OP_SOFTMAX_T);
@@ -412,9 +446,13 @@ module vo8_core #(
     end
     if (tstate == T_CFG1) s_units <= s_col ? {4'b0, j_outer[31:4]} : j_outer;
     if (tstate == T_CFG2) s_en <= is_smx && go && (s_units != '0);
-    if (ld_ga) ga <= s_col ? col_geom(1'b0) : mk_geom(1'b1, j_a, j_ainc, 1'b1);
-    if (ld_gb) gb <= mk_geom(i8 ? (j_op < OP_DIV) : (j_op < OP_RELU), j_b, j_binc, 1'b1);
-    if (ld_gc) gc <= s_col ? col_geom(1'b1) : mk_geom(1'b1, j_c, c_inc, 1'b0);
+    if (ld_ga) ga <= s_col ? col_geom(1'b0) : mk_geom(1'b1, j_a, j_ainc, 1'b1, i8 && !tm, nw, pm);
+    if (ld_gb) gb <= tm ? tab_geom()
+                        : mk_geom(i8 ? (j_op < OP_DIV) : (j_op < OP_RELU), j_b, j_binc, 1'b1, i8, nw, pm);
+    if (ld_gc) gc <= s_col ? col_geom(1'b1)
+                           : tm ? mk_geom(1'b1, j_c, c_inc, 1'b0, 1'b1, nwc,
+                                          (j_outer == 32'd1) ? nwc : {1'b0, pm[31:1]})
+                                : mk_geom(1'b1, j_c, c_inc, 1'b0, i8, nw, pm);
   end
 
   // Every unit starts a job from reset: the job reset is registered and
@@ -465,7 +503,8 @@ module vo8_core #(
 
   vo8_compute u_cp (
     .clk, .rst (urst_c), .op (j_op), .act (j_act), .alpha (j_alpha),
-    .i8, .fmt (j_fmt), .shift (j_shift), .clip_lo (j_clo), .clip_hi (j_chi), .nw, .tb8,
+    .i8, .fmt (j_fmt), .shift (j_shift), .clip_lo (j_clo), .clip_hi (j_chi), .split (j_split),
+    .nw, .tb8,
     .a_valid (a_valid && !is_smx), .a_ready (cp_a_ready), .a_data, .b_valid, .b_ready, .b_data,
     .c_valid, .c_ready, .c_data,
     .idle (cp_idle)

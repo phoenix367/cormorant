@@ -60,85 +60,6 @@ static void _state_scatter8(int8_t *dst, const int8_t *init, unsigned rows,
 
 
 
-def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool, off: bool = False) -> str:
-    """run_matmul8() / run_matmul8_at() / run_matmul8_off(): MatmulKernel8 (the 8-bit
-    platform, src/matmul8.py, doc/kernels/MATMUL_I8_RTL_KERNEL.md).  B is int8 (its
-    strides in bytes), A / C int16 (their strides in elements), P the column records
-    {int32 bias, u8 shift} broadcast across the batch, no δ plane.  run_matmul8_off():
-    run_matmul8_at() without the wait (the 8-bit attention's P.V, src/attn8.py)."""
-    def body(a: str, b: str, c: str) -> str:
-        return (f"    XMatmulkernel8_Set_a(&{mm_var}, {a});\n"
-                f"    XMatmulkernel8_Set_b(&{mm_var}, {b});\n"
-                f"    XMatmulkernel8_Set_c(&{mm_var}, {c});\n"
-                f"    XMatmulkernel8_Set_n(&{mm_var}, n);\n"
-                f"    XMatmulkernel8_Set_k(&{mm_var}, k);\n"
-                f"    XMatmulkernel8_Set_m(&{mm_var}, m);\n"
-                f"    XMatmulkernel8_Set_batch(&{mm_var}, batch);\n"
-                f"    XMatmulkernel8_Set_a_batch_stride(&{mm_var}, a_stride);\n"
-                f"    XMatmulkernel8_Set_b_batch_stride(&{mm_var}, b_stride);\n"
-                f"    XMatmulkernel8_Set_c_batch_stride(&{mm_var}, c_stride);\n"
-                f"    XMatmulkernel8_Set_b_packed(&{mm_var}, b_packed);\n"
-                f"    XMatmulkernel8_Set_gemv_kw(&{mm_var}, gemv_kw);\n"
-                f"    XMatmulkernel8_Set_d(&{mm_var}, (uint64_t)0);\n"
-                f"    XMatmulkernel8_Set_d_batch_stride(&{mm_var}, 0u);\n"
-                f"    XMatmulkernel8_Set_p(&{mm_var}, inference_buf_phys(p));\n"
-                f"    XMatmulkernel8_Set_p_batch_stride(&{mm_var}, 0u);\n"
-                f"    XMatmulkernel8_Set_fmt(&{mm_var}, fmt);\n"
-                f"    XMatmulkernel8_Start(&{mm_var});\n")
-    out = []
-    if plain:
-        out.append(
-            "/*\n"
-            " * run_matmul8() — program XMatmulkernel8 (MatmulKernel8, W8A16) and start.\n"
-            " * NON-BLOCKING, as run_matmul().  b: the int8 weights (strides in bytes);\n"
-            " * p: the column records {int32 bias, u8 shift}; fmt: the kernel's fmt\n"
-            " * register (b1:0 A: 2 int16; b2 C int16).\n"
-            " */\n"
-            "static void run_matmul8(\n"
-            "    inference_buf_t *a, inference_buf_t *b, inference_buf_t *c, inference_buf_t *p,\n"
-            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
-            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
-            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
-            "{\n"
-            + body("inference_buf_phys(a)", "inference_buf_phys(b)", "inference_buf_phys(c)")
-            + "}\n")
-    if at:
-        out.append(
-            "/*\n"
-            " * run_matmul8_at() — run_matmul8() at byte offsets into a / b / c for\n"
-            " * outer-loop broadcasting; BLOCKING as run_matmul_at().\n"
-            " */\n"
-            "static void run_matmul8_at(\n"
-            "    inference_buf_t *a, unsigned a_off, inference_buf_t *b, unsigned b_off,\n"
-            "    inference_buf_t *c, unsigned c_off, inference_buf_t *p,\n"
-            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
-            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
-            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
-            "{\n"
-            + body("inference_buf_phys(a) + (uint64_t)a_off",
-                   "inference_buf_phys(b) + (uint64_t)b_off",
-                   "inference_buf_phys(c) + (uint64_t)c_off")
-            + "    kernel_wait(KERNEL_MATMUL);\n"
-            + "}\n")
-    if off:
-        out.append(
-            "/*\n"
-            " * run_matmul8_off() — run_matmul8() at byte offsets into a / b / c; NON-BLOCKING.\n"
-            " */\n"
-            "static void run_matmul8_off(\n"
-            "    inference_buf_t *a, unsigned a_off, inference_buf_t *b, unsigned b_off,\n"
-            "    inference_buf_t *c, unsigned c_off, inference_buf_t *p,\n"
-            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
-            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
-            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
-            "{\n"
-            + body("inference_buf_phys(a) + (uint64_t)a_off",
-                   "inference_buf_phys(b) + (uint64_t)b_off",
-                   "inference_buf_phys(c) + (uint64_t)c_off")
-            + "}\n")
-    return "".join(out)
-
-
 def _run_conv8_at_helper(cv_var: str) -> str:
     """run_conv8_at(): run_conv8() at byte offsets into x / w / y, with the δ plane d
     of a blocked x (NULL: none) — the 8-bit attention's q.K^T (src/attn8.py).
@@ -148,12 +69,13 @@ def _run_conv8_at_helper(cv_var: str) -> str:
     regs += [(r, r) for r in ("batch", "in_ch", "in_h", "in_w", "out_ch", "out_h", "out_w", "kh", "kw",
                               "stride_h", "stride_w", "dilation_h", "dilation_w", "pad_top", "pad_left",
                               "is_depthwise", "fmt", "xpad")]
-    regs += [("has_bias", "1u"), ("y_cs", "0u"), ("y_cn", "0u"), ("y_gs", "0u"),
+    regs += [("has_bias", "1u"), ("y_cs", "y_cs"), ("y_cn", "y_cn"), ("y_gs", "y_gs"),
              ("d", "d ? inference_buf_phys(d) : (uint64_t)0"), ("dy", "(uint64_t)0")]
     body = "".join(f"    XConvkernel8_Set_{r}(&{cv_var}, {v});\n" for r, v in regs)
     return ("/*\n"
             " * run_conv8_at() — run_conv8() at byte offsets into x / w / y, d the δ plane of a\n"
-            " * blocked x (NULL: none); NON-BLOCKING.\n"
+            " * blocked x (NULL: none), y_cs / y_cn / y_gs the y channel pattern (0: y dense);\n"
+            " * NON-BLOCKING.\n"
             " */\n"
             "static void run_conv8_at(\n"
             "    inference_buf_t *x, unsigned x_off, inference_buf_t *w, unsigned w_off, inference_buf_t *p,\n"
@@ -162,7 +84,8 @@ def _run_conv8_at_helper(cv_var: str) -> str:
             "    uint32_t out_ch, uint32_t out_h, uint32_t out_w,\n"
             "    uint32_t kh, uint32_t kw, uint32_t stride_h, uint32_t stride_w,\n"
             "    uint32_t dilation_h, uint32_t dilation_w, uint32_t pad_top, uint32_t pad_left,\n"
-            "    uint32_t is_depthwise, uint32_t fmt, uint32_t xpad)\n"
+            "    uint32_t is_depthwise, uint32_t fmt, uint32_t xpad,\n"
+            "    uint32_t y_cs, uint32_t y_cn, uint32_t y_gs)\n"
             "{\n" + body + f"    XConvkernel8_Start(&{cv_var});\n}}\n")
 
 
@@ -1155,14 +1078,8 @@ class _SourceMixin:
             or (isinstance(sn, LlmKernelNode) and sn.uses_activation_unit) for sn in nodes
         )
         need_act_unit = self._uses_activation_unit
-        # MatmulKernel8 (the 8-bit platform, src/matmul8.py): run_matmul8 / run_matmul8_at
-        need_run_matmul8 = any(isinstance(sn, MatmulNode) and sn.k8 and sn.outer_count == 1
-                               for sn in nodes)
-        need_run_matmul8_at = any(isinstance(sn, MatmulNode) and sn.k8 and sn.outer_count > 1
-                                  for sn in nodes)
-        # the 8-bit attention (src/attn8.py): P.V on MatmulKernel8, q.K^T on ConvKernel8
-        need_run_matmul8_off = any(isinstance(sn, LlmAttnPV8Node) for sn in nodes)
-        need_run_conv8_at = any(isinstance(sn, LlmAttnScores8Node)
+        # the 8-bit attention (src/attn8.py): q.K^T and P.V on ConvKernel8
+        need_run_conv8_at = any(isinstance(sn, (LlmAttnScores8Node, LlmAttnPV8Node))
                                 or (isinstance(sn, MatmulConvNode) and sn.k8) for sn in nodes)
         need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.k8 for sn in nodes)
         need_run_matmul_at = any(
@@ -1181,15 +1098,17 @@ class _SourceMixin:
         need_run_conv8 = any(isinstance(sn, ConvNode) and sn.k8 for sn in nodes)
         # run_conv_dw_at: depthwise Convs issued as channel-slice calls
         need_run_conv_dw = any(isinstance(sn, ConvNode) and sn.sliced for sn in nodes)
+        # (the 8-bit attention's nodes call run_conv8_at)
         need_run_conv_at = any(
-            (isinstance(sn, MatmulConvNode) and sn.calls > 1)
-            or (isinstance(sn, LlmAttnConvNode) and sn.y_pat is None and not isinstance(sn, LlmAttnScores8Node))
+            (isinstance(sn, MatmulConvNode) and sn.calls > 1 and not sn.k8)
+            or (isinstance(sn, LlmAttnConvNode) and sn.y_pat is None
+                and not isinstance(sn, (LlmAttnScores8Node, LlmAttnPV8Node)))
             for sn in nodes
         )
         # run_conv_at_y: the P.V calls that write the merged tensor through the
         # y channel pattern (CodeGenerator._merge_in_place, RPU_PLAN §13.2)
         need_run_conv_at_y = any(isinstance(sn, LlmAttnConvNode) and sn.y_pat is not None
-                                 for sn in nodes)
+                                 and not isinstance(sn, LlmAttnPV8Node) for sn in nodes)
         # (a pool node in PoolingKernel8's int8 mode calls run_pool8)
         need_run_pool = any(isinstance(sn, PoolNode) and not sn.k8 for sn in nodes)
         need_run_pool8 = any(isinstance(sn, PoolNode) and sn.k8 for sn in nodes)
@@ -1206,12 +1125,6 @@ class _SourceMixin:
             titles.append("run_matmul_at() — MatmulKernel dispatch helper")
         elif need_run_matmul:
             titles.append("run_matmul() — MatmulKernel dispatch helper")
-        mm8_helpers = [n for n, need in (("run_matmul8()", need_run_matmul8),
-                                         ("run_matmul8_at()", need_run_matmul8_at),
-                                         ("run_matmul8_off()", need_run_matmul8_off)) if need]
-        if mm8_helpers:
-            titles.append(" / ".join(mm8_helpers) + " — MatmulKernel8 dispatch helper"
-                          + ("s" if len(mm8_helpers) > 1 else ""))
         conv_helpers = [n for n, need in (("run_conv()", need_run_conv), ("run_conv_at()", need_run_conv_at),
                                           ("run_conv_at_y()", need_run_conv_at_y),
                                           ("run_conv_dw_at()", need_run_conv_dw)) if need]
@@ -1256,8 +1169,11 @@ class _SourceMixin:
                           "    (void)alpha;\n"
                           "#endif\n")
         if need_run_op8:
-            from ..vectorop8 import RUN_OP8_C
-            parts.append(RUN_OP8_C.replace("@VOP@", vop_var))
+            from ..vectorop8 import RUN_ACT8_C, RUN_OP8_C
+            if any(isinstance(sn, ScheduledNode) and sn.k8 and not getattr(sn, "act8", False) for sn in nodes):
+                parts.append(RUN_OP8_C.replace("@VOP@", vop_var))
+            if any(getattr(sn, "act8", False) for sn in nodes):
+                parts.append(RUN_ACT8_C.replace("@VOP@", vop_var))
         if need_run_op:
             parts.append(
                 "/*\n"
@@ -1539,9 +1455,6 @@ class _SourceMixin:
                 "}\n"
             )
 
-        if need_run_matmul8 or need_run_matmul8_at or need_run_matmul8_off:
-            parts.append(_run_matmul8_helpers(mm_var, need_run_matmul8, need_run_matmul8_at,
-                                              need_run_matmul8_off))
 
         if need_run_matmul_at:
             parts.append(

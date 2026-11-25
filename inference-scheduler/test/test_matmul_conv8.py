@@ -6,13 +6,12 @@ doc/plans/INT8_PLAN.md §11.5) — the 8-bit platform's prefill linears in swapp
 with ``AXI_CONV_W16=1`` (also the platform's ``kernels.conv.w16`` since bitstream 9bba6431cc33).
 
 Gates: a lowered MatMul's simulation equals int8_spec's W8A16 (the operand rule
-``w16_operand``, rne per column at the output's exponents) — the arithmetic
-MatmulKernel8 computes, so the study is unchanged; a spread of shifts beyond 7 keeps
-the MatMul on MatmulKernel8; the generated C on the software kernels equals the
-simulation; the tiny Llama's session with P4 equals the study, its library keeps one
-copy of every weight (P4's x is the decode GEMV's image).
+``w16_operand``, rne per column at the output's exponents); a spread of shifts beyond 7
+is refused (no MatmulKernel8 on the 8-bit platform, INT8_PLAN §11.9); the generated C on
+the software kernels equals the simulation; the tiny Llama's session with every linear
+on P4 equals the study, its library keeps one copy of every weight.
 
-As test_matmul8.py: the 8-bit tests run in a process started with
+As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
 
 import json
@@ -90,11 +89,12 @@ class TestP4(unittest.TestCase):
         want = s8.requant(acc, gg[None, :], fo[None, :], -32768, 32767) / 2.0 ** fo[None, :]
         np.testing.assert_array_equal(np.asarray(got).reshape(self.N, self.M), want)
 
-    def test_spread_beyond_7_stays_on_matmulkernel8(self):
-        from src.nodes import MatmulConvNode, MatmulNode
-        g, _ = self._graph(8)
-        self.assertFalse(any(isinstance(s, MatmulConvNode) for s in g.nodes))
-        self.assertTrue(any(type(s) is MatmulNode for s in g.nodes))
+    def test_spread_beyond_7_is_refused(self):
+        """No MatmulKernel8 to fall back on (INT8_PLAN §11.9): a shift spread beyond the δ
+        plane's 7 is refused, naming the reason."""
+        from src.matmul8 import Matmul8Error
+        with self.assertRaisesRegex(Matmul8Error, "no MatmulKernel8.*shift spread"):
+            self._graph(8)
 
     @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
     def test_host_emulation(self):
@@ -126,7 +126,7 @@ class TestP4(unittest.TestCase):
         kinds.update({f"prefill_{b}": ("prefill", b, False) for b in buckets})
         gs = TL.graphs(fe, kinds)
         p4 = [s for s in gs["prefill_16"].nodes if isinstance(s, MatmulConvNode) and s.k8]
-        self.assertEqual(len(p4), 6 * G.TINY["num_hidden_layers"])          # q k v gate up down
+        self.assertEqual(len(p4), 7 * G.TINY["num_hidden_layers"])          # q k v o gate up down
         cgs = {n: CodeGenerator(g, model_path=n) for n, g in gs.items()}
         sm, sc = G.study_model(G.TINY, W, fm, policy=G.I8_POLICY)
         prompt = np.random.default_rng(20).integers(2, 256, 20)                # two chunks

@@ -59,8 +59,6 @@ add_bench_if(bench_rowops   bench_rowops.c
 # the 8-bit platform's kernels (doc/plans/INT8_PLAN.md; perf_config_i8.json.example)
 add_bench_if(bench_vectorop8 bench_vectorop8.c
              xvectoropkernel8.c xvectoropkernel8_linux.c)
-add_bench_if(bench_matmul8   bench_matmul8.c
-             xmatmulkernel8.c   xmatmulkernel8_linux.c)
 add_bench_if(bench_conv8     bench_conv8.c
              xconvkernel8.c     xconvkernel8_linux.c)
 add_bench_if(bench_pool8     bench_pool8.c

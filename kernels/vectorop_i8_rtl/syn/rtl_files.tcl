@@ -12,6 +12,7 @@ set rtl_files [list \
   $root/rtl/vo8_wr_port.sv \
   $root/rtl/vo8_act_rom.sv \
   $root/rtl/vo8_act.sv \
+  $root/rtl/vo8_tab.sv \
   $root/rtl/vo8_compute.sv \
   $root/rtl/vo8_smx_rom.sv \
   $root/rtl/vo8_smx.sv \

@@ -15,15 +15,16 @@ enable_testing()
 # VectorOPKernel8 — the 8-bit build's VectorOPKernel (doc/plans/INT8_PLAN.md
 # §10.4, doc/kernels/VECTOROP_I8_RTL_KERNEL.md): a copy of the RTL
 # VectorOPKernel (kernels/vectorop_rtl: its Q8.8 ops, activation and softmax
-# units) with an int8 mode — 16 int8 lanes, static or offset operands
+# units) with an int8 mode — 16 int8 elements a word, static or offset operands
 # pre-shifted onto a common grid, the exact ADD / SUB / MUL, a clamp, rne and
-# saturation (int8_spec.vop8).  Its Q8.8 modes keep the RTL VectorOPKernel's
-# oracle, the C++ model in kernels/vectorop_rtl/model; the int8 mode's is
-# tb/verilator/vo8_ref.h.
+# saturation (int8_spec.vop8) — and a table activation mode (fmt 0x11: int16 in,
+# int8 out by a binary search over a 2 KiB table, int8_spec.act8).  Its Q8.8
+# modes keep the RTL VectorOPKernel's oracle, the C++ model in
+# kernels/vectorop_rtl/model; the int8 and table modes' is tb/verilator/vo8_ref.h.
 #
 # Targets (each one only when its tool is found):
 #   TestVectorOpI8Rtl        Verilator testbench (vl/Vtb); ctest runs the Q8.8
-#                            fixtures, the int8 fixtures and random cases
+#                            fixtures, the int8 and table-mode fixtures and random cases
 #   lint_vectorop_i8_rtl     verilator --lint-only -Wall
 #   perf_vectorop_i8_rtl     cycle counts of typical jobs (ideal memory)
 #   vectorop_i8_rtl_tb_fst   testbench with FST tracing (vlt/Vtb --trace F.fst)
@@ -38,7 +39,7 @@ set(V8_RTL_MODEL "${V8_RTL_REPO}/kernels/vectorop_rtl/model")
 set(V8_RTL_SOURCES
     rtl/vo8_pkg.sv rtl/vo8_fifo.sv rtl/vo8_rs.sv rtl/vo8_ctrl_s_axi.sv rtl/vo8_burstgen.sv
     rtl/vo8_rd_port.sv rtl/vo8_wr_port.sv rtl/vo8_act_rom.sv rtl/vo8_act.sv
-    rtl/vo8_compute.sv rtl/vo8_smx_rom.sv rtl/vo8_smx.sv rtl/vo8_core.sv rtl/VectorOPKernel8.v)
+    rtl/vo8_tab.sv rtl/vo8_compute.sv rtl/vo8_smx_rom.sv rtl/vo8_smx.sv rtl/vo8_core.sv rtl/VectorOPKernel8.v)
 list(TRANSFORM V8_RTL_SOURCES PREPEND "${V8_RTL_DIR}/")
 set(V8_RTL_TB_SOURCES
     "${V8_RTL_DIR}/tb/verilator/tb_main.cpp"

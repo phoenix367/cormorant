@@ -243,15 +243,19 @@ foreach(_PF IN LISTS AXI_PLATFORM_FILES)
     file(READ "${_PF}" _pjson)
     string(JSON _pcfg ERROR_VARIABLE _pcfg_err GET "${_pjson}" config)
     if(_pcfg STREQUAL "i8")
-        set(_pkgs package_vectorop_i8_rtl package_conv_i8_rtl package_matmul_i8_rtl
-                  package_pool_i8_rtl package_rowops_i8_rtl)
+        # kernels.matmul.present false: no MatmulKernel8 in the design (INT8_PLAN §11.9)
+        string(JSON _mm_present ERROR_VARIABLE _mm_err GET "${_pjson}" kernels matmul present)
+        set(_pkgs package_vectorop_i8_rtl package_conv_i8_rtl package_pool_i8_rtl package_rowops_i8_rtl)
+        if(NOT _mm_present STREQUAL "OFF")
+            list(APPEND _pkgs package_matmul_i8_rtl)
+        endif()
     else()
         set(_pkgs package_vectorop_rtl package_conv_rtl package_matmul_rtl
                   package_pool_rtl package_rowops_rtl)
     endif()
     add_custom_target("synthesize_${_pname}"
         DEPENDS ${_pkgs}
-        COMMENT "IP export: the five kernels' IPs for platform '${_pname}' (SystemVerilog, Vivado)"
+        COMMENT "IP export: the kernels' IPs for platform '${_pname}' (SystemVerilog, Vivado)"
     )
     message(STATUS "axi_kernels: aggregate target 'synthesize_${_pname}'")
 

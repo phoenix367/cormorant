@@ -62,7 +62,7 @@ ls .claude/skills/perf-regression/baselines/                               # kv2
 The board's id is what gets measured; always pass it (`--bitstream-id
 $BID`).  **The 8-bit bitstream** (`9bba6431cc33`, INT8_PLAN §11.5) has its own
 suite and baseline: `run_remote_perf.py --config perf_config_i8.json` (a local
-copy of `perf_config_i8.json.example`, 45 cases over the 8-bit drivers) and
+copy of `perf_config_i8.json.example`, 32 cases over the 8-bit drivers) and
 `$CMP ... --platform kv260_i8` (`baselines/kv260_i8-9bba6431cc33.json`); its
 int16 drivers are absent, so the 72-case suite does not run there.  A local id that differs means the board runs another bitstream
 than `bitstream_config_kv260.json` names — say so.  No
