@@ -20,6 +20,10 @@ multi.py then deduplicates each weight by name and image.  Without the GEMV
 path (or where a decode MatMul cannot use it) decode keeps MatmulKernel's
 packed tile-major copy and multi.py renames the prefill copy ``<name>@1``.
 
+On the 8-bit platform (doc/plans/INT8_PLAN.md §11.4) every linear runs on
+MatmulKernel8, which streams B once per 4-row panel whatever its layout: the
+prefill GEMMs read every weight in the decode GEMVs' row-major image (kw = 1).
+
 With planning (``plan``, doc/plans/TACTICS_PLAN.md §4.1) step 1 becomes a
 joint choice: each shared weight takes the kernel width whose predicted
 time, summed over the prefill buckets and decode / head weighted by
@@ -239,11 +243,17 @@ def entry_graphs(models: Dict[str, onnx.ModelProto], *, prefill_engine: str = "c
             raise SchedulerError(str(e)) from None
         kw = plan_shared_kw(models, prefills, kws or GEMV_KWS, pm,
                             lambda n: entry_weight(plan, n), log) or None
+    from . import platform_config
+    i8 = platform_config.is_i8()
     for name in prefills:
         t0 = time.time()
-        g = OnnxGraph(models.pop(name), fuse_act=True, s2d_stem=True,
+        mp = models.pop(name)
+        # the 8-bit platform: every MatMul weight in the GEMV's row-major image
+        gkw = {nd.input[1]: 1 for nd in mp.graph.node if nd.op_type == "MatMul"} if i8 else None
+        g = OnnxGraph(mp, fuse_act=True, s2d_stem=True,
                       matmul_on_conv=mode, matmul_conv_kw=kw, matmul_conv_kws=kws, plan=plan,
-                      array_pool=pool)
+                      array_pool=pool, matmul_gemv_kw=gkw)
+        del mp
         _release_memory()
         if kw is None or name == prefills[0]:
             # the first bucket's layouts pin the others (on the RTL kernel the

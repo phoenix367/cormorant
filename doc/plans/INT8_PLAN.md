@@ -2113,8 +2113,30 @@ The decode step on the 8-bit platform, node by node:
   - **SmolLM2-135M:** sessions of the `factual` and `code` prompts (37 / 42 tokens: three
     chunks over buckets 16 / 64, then 8 greedy decode steps) equal the study bit for bit;
     the 64-row prefill entry's C equals the simulation.
-- **Next:** the library (`generate_llm_project.py` on the 8-bit platform: one layout per
-  weight across the decode GEMVs and the prefill GEMMs) and its gates, then the board.
+
+**Step 3, the library (2026-11-25).**
+- **One copy of every weight.**  On the 8-bit platform `llm_entries.entry_graphs` has the
+  prefill GEMMs read every weight in the decode GEMVs' row-major image (kw = 1).
+  MatmulKernel8 streams B once per 4-row panel whatever its layout.
+- **The chat scripts follow the platform** (`AXI_PLATFORM=kv260_i8`):
+  - `llm_project.policy()` adds `+i8a16+i8r1+i8p16`;
+  - `frontend()` passes `i8`;
+  - the default formats are the whole policy's (I8Cal calibrates under it);
+  - `llm_host_emu.py` compiles against the 8-bit kernels' models
+    (`host_emu.emu_files`).
+- **SmolLM2-135M's library** (the fine-tuned checkpoint, buckets 16 / 64 / 256):
+
+  | | 8-bit | int16 (`chat.pool_mib`) |
+  |---|---:|---:|
+  | DMA pool | 168.7 MiB | 299 MiB |
+  | of which weights | 147.4 MiB | |
+  | of which KV caches | 11.6 MiB | |
+
+  - no weight in a second layout;
+  - `llm_host_emu.py`: the generated library on the software kernels equals the
+    simulation for every logits vector of the gate prompts (`factual` with its second
+    turn, `summarise`, `multi-turn`; 16 decode steps each), and a re-open reproduces them.
+- **Next:** the board (the 8-bit bitstream, `llm_board.py`), and the 360M library.
 
 ## Sources
 

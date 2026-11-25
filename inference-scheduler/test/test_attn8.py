@@ -109,6 +109,26 @@ class TestLlama8(_Tiny, unittest.TestCase):
             for i, (x, y) in enumerate(zip(a, b, strict=True)):
                 np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
 
+    def test_library_keeps_one_copy_per_weight(self):
+        """llm_entries.entry_graphs: the prefill GEMMs read the decode GEMVs' row-major
+        image (MatmulKernel8 streams B per 4-row panel in any layout) — no weight in two
+        layouts (multi.py would rename a second copy '<name>@1')."""
+        from src.codegen.multi import MultiEntryGenerator
+        from src.llm_entries import entry_graphs
+        from src.nodes import MatmulNode
+        fe = self._fe()
+        models = {"decode": fe.entry("decode", 1), "head": fe.entry("head", 1)}
+        models.update({f"prefill_{b}": fe.entry("prefill", b) for b in BUCKETS})
+        gs = entry_graphs(models)
+        for name, g in gs:
+            for sn in g.nodes:
+                if isinstance(sn, MatmulNode) and sn.m >= 64:        # the GEMV image's plane
+                    self.assertEqual((sn.gemv_kw, bool(sn.b_packed)), (1, False), f"{name} {sn.onnx_node.name}")
+        mg = MultiEntryGenerator(gs, "llama_tiny_i8")
+        names = [n for n, t in mg.cg._graph._tensors.items() if getattr(t, "is_weight", False)]
+        self.assertTrue(names)
+        self.assertEqual([n for n in names if "@" in n], [])
+
     @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
     def test_host_emulated_runs_match_simulation(self):
         import onnx
@@ -157,7 +177,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("3 passed", r.stdout)
+        self.assertIn("4 passed", r.stdout)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,15 @@ def drope_default(rowops: Optional[bool] = None, cfg=None) -> bool:
 
 
 FORMATS_POLICY = "pow2+sink+p12"        # their exponents (both use the p12 formats)
+# the 8-bit platform's (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §11.4): every
+# linear W8A16, the attention as the 8-bit kernels compute it, its own formats (I8Cal)
+I8_FLAGS = "+i8a16+i8r1+i8p16"
+
+
+def i8_default() -> bool:
+    """The project targets the 8-bit platform (AXI_PLATFORM=kv260_i8)."""
+    from src import platform_config
+    return platform_config.is_i8()
 MANIFEST = os.path.join(HERE, "llm_models.json")
 
 
@@ -109,6 +118,11 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     if (prefill_attn, decode_attn) not in ATTN_POLICIES:
         raise ValueError(f"no policy for prefill attention {prefill_attn!r} with decode "
                          f"attention {decode_attn!r} (decode on the FPGA needs FPGA prefill)")
+    i8 = i8_default()
+    if i8:          # an 8-bit formats JSON records the whole policy (I8Cal calibrates under it)
+        flags = ("+vsmx", "+rowops", "+drope", "+hprep") + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        while any(formats.endswith(f) for f in flags):
+            formats = formats[:formats.rindex("+")]
     base = ATTN_POLICIES[(prefill_attn, decode_attn)]
     if formats != FORMATS_POLICY:
         if (prefill_attn, decode_attn) != ("fpga", "fpga"):
@@ -125,8 +139,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     hprep = bool(rowops) and not unit_prep(cfg)
     if drope and hprep:
         raise ValueError(f"drope: head_dim {cfg.HD} beyond the unit's ROPE segment (128)")
+    if i8 and not (vsmx and rowops and drope):
+        raise ValueError("the 8-bit platform's policy is studied with vsmx, rowops and drope")
     return (base + ("+vsmx" if vsmx else "") + ("+rowops" if rowops else "") + ("+drope" if drope else "")
-            + ("+hprep" if hprep else ""))
+            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else ""))
 
 
 POLICY = policy()
@@ -177,8 +193,11 @@ def default_assets() -> str:
 
 
 def default_formats(assets: Optional[str] = None) -> str:
+    """The formats JSON llm_study.py formats writes: of the calibration policy, or on
+    the 8-bit platform of the whole policy (its I8Cal classes)."""
     assets = assets or default_assets()
-    return os.path.join(study.study_dir(assets), f"formats_{formats_policy(assets)}.json")
+    pol = policy(formats=formats_policy(assets)) if i8_default() else formats_policy(assets)
+    return os.path.join(study.study_dir(assets), f"formats_{pol}.json")
 
 
 def load_model(assets: Optional[str] = None, formats: Optional[str] = None,
@@ -205,7 +224,7 @@ def frontend(cfg, W, fmt, ctx: int = CONTEXT, name: str = "smollm2",
     policy(prefill_attn, decode_attn, vsmx, rowops, drope, cfg)  # a studied combination
     return LlamaFrontend(cfg, W, fmt, ctx=ctx, name=name, prefill_attn=prefill_attn,
                          decode_attn=decode_attn, vsmx=vsmx, rowops=rowops, drope=drope,
-                         uprep=bool(rowops) and unit_prep(cfg))
+                         uprep=bool(rowops) and unit_prep(cfg), i8=i8_default())
 
 
 def entry_models(fe: LlamaFrontend, buckets: Sequence[int] = BUCKETS) -> EntryModels:

@@ -49,14 +49,12 @@ def build(project: str, work: str, incoherent: bool = False) -> str:
     from src._matmul_hw_config import MATMUL_TILE_M
     emu = os.path.join(work, "emu")
     os.makedirs(emu, exist_ok=True)
-    for name, text in (("inference_buf_emu.c", host_emu.buf_emu_source()), ("emu_common.h", host_emu._COMMON),
-                       ("xvectoropkernel.h", host_emu.vop_source()), ("xmatmulkernel.h", host_emu._MM),
-                       ("xconvkernel.h", host_emu._CONV), ("xrowopskernel.h", host_emu._ROWOPS)):
+    for name, text in host_emu.emu_files():            # the int16 and the 8-bit platform's kernels
         with open(os.path.join(emu, name), "w") as f:
             f.write(text)
     exe = os.path.join(work, "llm_bench_host")
     cmd = [host_emu.which_cc(), "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
-           "-Wno-unused-function", "-pthread", f"-DEMU_TILE_M={MATMUL_TILE_M}",
+           "-Wno-unused-function", "-Wno-error=parentheses", "-pthread", f"-DEMU_TILE_M={MATMUL_TILE_M}",
            *(["-DEMU_INCOHERENT"] if incoherent else []),
            f"-DEMU_CONV_TILE_IC={CONV_TILE_IC}", f'-DINFERENCE_WEIGHTS_DIR="{project}"',
            f'-DLLM_API_WEIGHTS_DIR="{project}"', "-I", os.path.join(project, "include"),

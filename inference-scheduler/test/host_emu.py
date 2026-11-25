@@ -1089,6 +1089,17 @@ def which_cc():
     return shutil.which("cc") or shutil.which("gcc")
 
 
+def emu_files(dtype=None) -> list:
+    """[(file name, text)] of the emulation's buffers and software kernels — the
+    int16 kernels' and the 8-bit platform's (``x<kernel>8.h``) — that a generated
+    project compiles against (build_and_run; demo/chat/scripts/llm_host_emu.py)."""
+    return [("inference_buf_emu.c", buf_emu_source(dtype)), ("emu_common.h", _COMMON),
+            ("xvectoropkernel.h", vop_source()), ("xmatmulkernel.h", _MM),
+            ("xmatmulkernel8.h", _MM8), ("xconvkernel8.h", _CV8), ("xvectoropkernel8.h", vop8_source()),
+            ("xrowopskernel8.h", _as_8bit(_ROWOPS, "XRowopskernel")), ("xpoolingkernel8.h", _PL8),
+            ("xconvkernel.h", _CONV), ("xrowopskernel.h", _ROWOPS)]
+
+
 def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems=None,
                   incoherent=False):
     """Write the project of CodeGenerator ``cg`` into ``workdir``, compile it
@@ -1122,17 +1133,8 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     w(os.path.join(inc, "inference.h"), cg.generate_header())
     w(os.path.join(src, "inference.c"), cg.generate_source())
     w(os.path.join(tst, "test_inference.c"), cg.generate_test())
-    w(os.path.join(emu, "inference_buf_emu.c"), buf_emu_source(cg._dtype))
-    w(os.path.join(emu, "emu_common.h"), _COMMON)
-    w(os.path.join(emu, "xvectoropkernel.h"), vop_source())
-    w(os.path.join(emu, "xmatmulkernel.h"), _MM)
-    w(os.path.join(emu, "xmatmulkernel8.h"), _MM8)
-    w(os.path.join(emu, "xconvkernel8.h"), _CV8)
-    w(os.path.join(emu, "xvectoropkernel8.h"), vop8_source())
-    w(os.path.join(emu, "xrowopskernel8.h"), _as_8bit(_ROWOPS, "XRowopskernel"))
-    w(os.path.join(emu, "xpoolingkernel8.h"), _PL8)
-    w(os.path.join(emu, "xconvkernel.h"), _CONV)
-    w(os.path.join(emu, "xrowopskernel.h"), _ROWOPS)
+    for name, text in emu_files(cg._dtype):
+        w(os.path.join(emu, name), text)
     shutil.copy(os.path.join(_ROOT, "runtime", "inference_prof.h"), inc)
     # the Cortex-R5 recorder (inference_rpu.h): linked, never attached here
     shutil.copy(os.path.join(_ROOT, "runtime", "inference_rpu.h"), inc)
