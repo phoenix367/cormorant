@@ -1600,14 +1600,16 @@ class ConvNode:
         x      = self.inputs[0].c_name
         weight = self.inputs[1].c_name
         if self.k8:
-            # ConvKernel8 (src/conv8.py): the records P in place of the bias, fmt, xpad 0
+            # ConvKernel8 (src/conv8.py): the records P in place of the bias, fmt, xpad (an
+            # unsigned x's -128 * 2^7)
+            xpad = int(getattr(self, "cv8_xpad", 0))
             return (
                 f"    run_conv8({x}, {weight}, {self.inputs[2].c_name}, {self.output.c_name},\n"
                 f"              {self.batch}u, {self.in_ch}u, {self.in_h}u, {self.in_w}u,\n"
                 f"              {self.out_ch}u, {self.out_h}u, {self.out_w}u,\n"
                 f"              {self.kh}u, {self.kw}u, {self.stride_h}u, {self.stride_w}u,\n"
                 f"              {self.dilation_h}u, {self.dilation_w}u, {self.pad_top}u, {self.pad_left}u,"
-                f" {int(self.is_depthwise)}u, {self.fmt8}u, 0u);"
+                f" {int(self.is_depthwise)}u, {self.fmt8}u, (uint32_t)({xpad}));"
             )
         bias   = self.inputs[2].c_name if self.has_bias else "NULL"
         y      = self.output.c_name
@@ -2501,6 +2503,11 @@ class SpaceToDepthNode:
         )
         n_el  = self.numel
         stage = self.stage_c_name
+        # an int8 tensor (the 8-bit platform, INT8_PLAN §11.7): the same reorder in bytes
+        i8 = self.inputs[0].dma == "i8"
+        et = "int8_t" if i8 else "Data_t"
+        nb = f"{n_el}u" if i8 else f"{n_el}u * INFERENCE_BYTES_PER_ELEM"
+        cast = "(int8_t *)" if i8 else ""
         return (
             "    {\n"
             f"        /* y[n][(ph*{bs}+pw)*C + c][r][cc] = x[n][c][{bs}*r+ph][{bs}*cc+pw]"
@@ -2510,32 +2517,50 @@ class SpaceToDepthNode:
             "         * one (INFERENCE_BUF_CACHEABLE=0) is staged through cached host\n"
             "         * memory so that only two wide sequential memcpys touch it. */\n"
             f"{sync_src}"
-            "        const Data_t *src;\n"
-            "        Data_t       *dst0, *dst;\n"
+            f"        const {et} *src;\n"
+            f"        {et}       *dst0, *dst;\n"
             "        unsigned n, ph, pw, c, r, cc;\n"
             f"        if (inference_buf_is_cached({x})) {{\n"
-            f"            src = inference_buf_ptr({x});\n"
+            f"            src = {cast}inference_buf_ptr({x});\n"
             "        } else {\n"
-            f"            memcpy({stage}, inference_buf_ptr({x}),"
-            f" {n_el}u * INFERENCE_BYTES_PER_ELEM);\n"
-            f"            src = {stage};\n"
+            f"            memcpy({stage}, inference_buf_ptr({x}), {nb});\n"
+            f"            src = {cast}{stage};\n"
             "        }\n"
-            f"        dst0 = inference_buf_is_cached({y}) ? inference_buf_ptr({y})"
-            f" : {stage} + {n_el}u;\n"
+            f"        dst0 = inference_buf_is_cached({y}) ? {cast}inference_buf_ptr({y})"
+            f" : {cast}{stage} + {n_el}u;\n"
             "        dst  = dst0;\n"
             f"        for (n = 0u; n < {self.batch}u; n++)\n"
             f"        for (ph = 0u; ph < {bs}u; ph++)\n"
             f"        for (pw = 0u; pw < {bs}u; pw++)\n"
             f"        for (c = 0u; c < {self.in_ch}u; c++)\n"
             f"        for (r = 0u; r < {oh}u; r++) {{\n"
-            f"            const Data_t *s = src + ((n * {self.in_ch}u + c) * {self.in_h}u"
+            f"            const {et} *s = src + ((n * {self.in_ch}u + c) * {self.in_h}u"
             f" + r * {bs}u + ph) * {self.in_w}u + pw;\n"
-            f"            for (cc = 0u; cc < {ow}u; cc++)\n"
-            f"                *dst++ = s[cc * {bs}u];\n"
-            "        }\n"
-            f"        if (dst0 != inference_buf_ptr({y}))\n"
-            f"            memcpy(inference_buf_ptr({y}), dst0,"
-            f" {n_el}u * INFERENCE_BYTES_PER_ELEM);\n"
+            + (  # int8, blocksize 2: the even bytes of 8 source bytes per 64-bit load (the
+                 # board's gcc -O2 leaves the byte loop scalar: sign-extending byte loads), the
+                 # last group scalar so no load reads past the row
+               "            {\n"
+               "                const int8_t *sr = s;\n"
+               "                int8_t *dr = dst;\n"
+               f"                for (cc = 0u; cc + 4u < {ow}u; cc += 4u) {{\n"
+               "                    uint64_t w;\n"
+               "                    uint32_t v;\n"
+               "                    memcpy(&w, sr + 2u * cc, 8u);\n"
+               "                    v = (uint32_t)(w & 0xFFu) | (uint32_t)((w >> 8) & 0xFF00u)\n"
+               "                      | (uint32_t)((w >> 16) & 0xFF0000u) | (uint32_t)((w >> 24) & 0xFF000000u);\n"
+               "                    memcpy(dr + cc, &v, 4u);\n"
+               "                }\n"
+               f"                for (; cc < {ow}u; cc++)\n"
+               "                    dr[cc] = sr[2u * cc];\n"
+               f"                dst += {ow}u;\n"
+               "            }\n" if i8 and bs == 2 else
+               f"            for (cc = 0u; cc < {ow}u; cc++)\n"
+               f"                *dst++ = s[cc * {bs}u];\n" if i8 else
+               f"            for (cc = 0u; cc < {ow}u; cc++)\n"
+               f"                *dst++ = s[cc * {bs}u];\n")
+            + "        }\n"
+            f"        if (dst0 != {cast}inference_buf_ptr({y}))\n"
+            f"            memcpy(inference_buf_ptr({y}), dst0, {nb});\n"
             f"        inference_buf_sync_to_device({y});\n"
             "    }"
         )

@@ -77,7 +77,9 @@ def finalize(nodes) -> int:
                 raise Pool8Error(f"pool '{name}': the output's exponent minus the input's, {sh}, "
                                  f"is outside +-{_s8.POOL8_SH_MAX}")
         sn.k8 = True
-        sn.pool8_fmt = FMT_I8
+        sn.u8_ok = True                  # unsigned x / y: the fmt offset bits
+        sn.pool8_u = (x.u8, y.u8)
+        sn.pool8_fmt = FMT_I8 | (2 if x.u8 else 0) | (4 if y.u8 else 0)
         sn.pool8_shift = sh
         n += 1
     return n
@@ -86,11 +88,13 @@ def finalize(nodes) -> int:
 def simulate(sn, x: np.ndarray) -> np.ndarray:
     """The int8 mode's output values for input values x (on its grid)."""
     fi = int(np.asarray(sn.inputs[0].exp))
-    q = np.rint(np.asarray(x, np.float64) * 2.0 ** fi).astype(np.int64)
+    xu, yu = getattr(sn, "pool8_u", (False, False))
+    q = np.rint(np.asarray(x, np.float64) * 2.0 ** fi).astype(np.int64) - (_s8.U8_OFFSET if xu else 0)
     y = _s8.pool8(q, sn.pool_h, sn.pool_w, sn.stride_h, sn.stride_w, sn.pad_top, sn.pad_left,
-                  sn.out_h, sn.out_w, sn.dil_h, sn.dil_w, sn.pool_type, False, False, sn.pool8_shift,
+                  sn.out_h, sn.out_w, sn.dil_h, sn.dil_w, sn.pool_type, xu, yu, sn.pool8_shift,
                   bool(sn.count_include_pad))
-    return np.asarray(y, np.float64) / 2.0 ** (fi + sn.pool8_shift)
+    y = np.asarray(y, np.int64) + (_s8.U8_OFFSET if yu else 0)       # the unsigned value
+    return y.astype(np.float64) / 2.0 ** (fi + sn.pool8_shift)
 
 
 def emit_call(sn) -> str:

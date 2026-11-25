@@ -14,11 +14,13 @@ a JSON object
      "layout":    {tensor: [G, D]},
      "test_fill": {tensor: int},
      "dma":       {tensor: "i32" | "f32" | "i8"},
+     "u8":        [tensor, ...],
      "engine":    {MatMul output: "conv" | "matmul"}}
 
 (``dma``: a DMA tensor stored wider than Data_t, int32 or float32, or narrower,
 int8, one byte an element; ``i8`` only on the 8-bit platform,
-doc/plans/INT8_PLAN.md §11.2.)
+doc/plans/INT8_PLAN.md §11.2.  ``u8``: ``i8`` tensors of unsigned values u in
+[0, 255] at their exponent, stored as u - 128 — the CNNs' post-ReLU tensors, §11.7.)
 
 * ``exp`` — power-of-two exponents: a fixed-point tensor stores raw int16
   with value ``raw * 2^-f`` (f = 8 is ap_fixed<16,8> itself).  The kernels
@@ -89,7 +91,7 @@ DMA_KINDS = ("i32", "f32", "i8")
 
 def empty() -> dict:
     return {"exp": {}, "chexp": {}, "host": {}, "state": [], "test_fill": {}, "layout": {}, "dma": {},
-            "engine": {}}
+            "u8": [], "engine": {}}
 
 
 def parse(model) -> dict:
@@ -142,6 +144,11 @@ def apply(tensors: dict, meta: dict, dtype) -> None:
         if t.host is not None:
             raise NumericError(f"tensor '{name}': both a host and a dma kind")
         t.dma = kind
+    for name in meta.get("u8", []):
+        t = _get(tensors, name, "u8")
+        if t.dma != "i8":
+            raise NumericError(f"u8 tensor '{name}': an unsigned int8 tensor needs dma kind 'i8'")
+        t.u8 = True
     for name, e in meta["exp"].items():
         t = _get(tensors, name, "exp")
         if t.host in ("f32", "i32"):
@@ -331,7 +338,7 @@ def check(nodes, dtype) -> None:
     exponents — row pieces, src/vit.py) and the LLM / TTS / stereo ops (host
     ops and the FPGA kernel calls) may touch tensors with exponents; only
     those host ops touch host tensors and states."""
-    from .nodes import ConvNode, MatmulNode, ReshapeNode
+    from .nodes import ConvNode, MatmulNode, ReshapeNode, SpaceToDepthNode
     from .host_nodes import ConcatNode, SliceNode, TransposeNode
     from .llm_nodes import LlmNode
     for sn in nodes:
@@ -378,6 +385,8 @@ def check(nodes, dtype) -> None:
                     continue
             raise NumericError(f"{label}: a copy's inputs and output must carry one and the same "
                                f"per-tensor exponent (or, for rows, the same per-channel ones)")
+        if isinstance(sn, SpaceToDepthNode) and sn.inputs[0].dma == "i8":
+            continue                         # a byte reorder in its input's format (src/fuse8.py)
         if isinstance(sn, ReshapeNode):
             src, out = sn.inputs[0], sn.output
             if src.exp is not None or out.exp is not None:

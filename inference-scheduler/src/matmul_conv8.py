@@ -84,8 +84,8 @@ def plan(sn, kw_hint: Optional[Dict[str, int]] = None):
     a, b, c = sn.inputs[0], sn.inputs[1], sn.output
     if (sn.n < MIN_ROWS or sn.batch != 1 or sn.outer_count != 1 or b.data is None
             or b.data.size != sn.k * sn.m or a.dma is not None or a.is_host or c.dma is not None
-            or c.is_host or sn.n > MAX_OUT_CH):
-        return None
+            or c.is_host or sn.n > MAX_OUT_CH or getattr(sn, "mm8_bias", None) is not None):
+        return None                                      # (a folded bias: MatmulKernel8's records)
     e = _one_exp(a)
     if e is None:
         return None

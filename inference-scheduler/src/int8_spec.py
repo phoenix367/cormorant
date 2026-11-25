@@ -108,7 +108,7 @@ def wrap(v, bits: int = ACC_BITS) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ weights
-def encode_weights(w, axis: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+def encode_weights(w, axis: int = 0, f_max=None) -> Tuple[np.ndarray, np.ndarray]:
     """float weights -> (q int8 in [-127, 127], f_w per output channel).
 
     ``axis`` is the output-channel axis (0 for a Conv [O, I, kh, kw] or a
@@ -116,22 +116,30 @@ def encode_weights(w, axis: int = 0) -> Tuple[np.ndarray, np.ndarray]:
     candidates are f0, the finest exponent at which max |w| rounds into
     [-127, 127], and f0 + 1, f0 + 2 (finer grids that clip the largest
     weights); the one with the least squared error wins, ties to the coarser.
-    An all-zero channel gets f = 0."""
+    An all-zero channel gets f = 0.  ``f_max`` (an int, or one per channel)
+    bounds f_w: the candidates finer than it are dropped, and a channel whose
+    f0 is finer takes f_max (``u8_weight_cap``)."""
     w = np.asarray(w, dtype=np.float64)
     wm = np.moveaxis(w, axis, 0).reshape(w.shape[axis], -1)
     amax = np.abs(wm).max(axis=1)
     f_w = np.zeros(len(amax), dtype=np.int64)
     q = np.zeros(wm.shape, dtype=np.int64)
+    fmx = None if f_max is None else np.broadcast_to(np.asarray(f_max, dtype=np.int64), amax.shape)
     for n, a in enumerate(amax):
         if a == 0.0:
+            if fmx is not None:
+                f_w[n] = min(0, int(fmx[n]))
             continue
         f0 = int(np.floor(np.log2(W8_HI / a)))
         while abs(round(a * 2.0 ** f0)) > W8_HI:       # rne(a * 2^f0) must fit
             f0 -= 1
         while abs(round(a * 2.0 ** (f0 + 1))) <= W8_HI:
             f0 += 1
+        cands = range(f0, f0 + WEIGHT_CANDIDATES)
+        if fmx is not None:
+            cands = [f for f in cands if f <= fmx[n]] or [int(fmx[n])]
         best = None
-        for f in range(f0, f0 + WEIGHT_CANDIDATES):
+        for f in cands:
             qn = np.clip(rne_float(wm[n] * 2.0 ** f), W8_LO, W8_HI)
             err = float(np.sum((qn * 2.0 ** -f - wm[n]) ** 2))
             if best is None or err < best[0]:
@@ -139,6 +147,19 @@ def encode_weights(w, axis: int = 0) -> Tuple[np.ndarray, np.ndarray]:
         f_w[n], q[n] = best[1], best[2]
     qm = q.reshape((w.shape[axis],) + tuple(np.delete(w.shape, axis)))
     return np.moveaxis(qm, 0, axis), f_w
+
+
+U8_SHIFT_MAX = 23            # an unsigned output's shift: 128 * 2^s within the int32 record bias
+
+
+def u8_weight_cap(g0, f_out):
+    """The finest weight exponent per output channel at which an unsigned (offset)
+    output's shift s = g0 + f_w - f_out stays <= U8_SHIFT_MAX, so the kernel's record
+    bias holds its -128 * 2^s (ConvKernel8 / MatmulKernel8 write an unsigned output as
+    the int8 saturation of rne(acc / 2^s) - 128).  g0: the input's grid without the
+    weights (e + 7 for an int8 x, e for an int16 one); f_out: the output's exponent(s).
+    Only near-dead channels reach it (weights below ~2^-16 at the usual grids)."""
+    return U8_SHIFT_MAX + np.asarray(f_out, dtype=np.int64) - np.asarray(g0, dtype=np.int64)
 
 
 # ------------------------------------------------------------------ the block rule

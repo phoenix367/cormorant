@@ -439,6 +439,8 @@ class _SimulateMixin:
                     raise ValueError(f"int8 input '{t.onnx_name}' needs an exponent (exp)")
                 words = (np.arange(t.alloc_numel, dtype=np.int64) & 0xFFFF).astype("<u2")
                 q = words.view(np.int8)[:t.numel].astype(np.float64)
+                if t.u8:                                   # unsigned: u = q + 128
+                    q = q + 128.0
                 ramp_inputs[t.onnx_name] = (q / np.power(
                     2.0, t.exp_full(dtype.frac_bits).reshape(-1).astype(np.float64))).reshape(t.shape)
                 continue
@@ -919,7 +921,8 @@ class _SimulateMixin:
                 e = np.broadcast_to(np.asarray(t.chexp, np.int64)[None, :, None, None], tuple(t.shape))
             else:
                 e = t.exp_full(dtype.frac_bits)
-            raw = np.clip(np.rint(flat * np.power(2.0, e.reshape(-1).astype(np.float64))), -128, 127)
+            raw = np.rint(flat * np.power(2.0, e.reshape(-1).astype(np.float64)))
+            raw = np.clip(raw, 0, 255) - 128 if t.u8 else np.clip(raw, -128, 127)   # u8: stored u - 128
             b = raw.astype(np.int8).tobytes()
             b += b"\0" * (len(b) % 2)
             w = np.frombuffer(b, "<u2").astype(np.uint16).view(dtype.np_storage)

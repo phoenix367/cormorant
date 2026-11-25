@@ -87,9 +87,12 @@ def finalize(nodes) -> int:
             if grid < -1:
                 raise Vectorop8Error(f"node '{name}': Relu6's bound 6 * 2^{grid} is not an integer")
             hi = int(6 * 2 ** grid) if grid >= 0 else 3
+        au, bu, cu = sn.inputs[0].u8, sn.arity == 2 and sn.inputs[1].u8, sn.output.u8
         sn.k8 = True
+        sn.u8_ok = True                  # unsigned operands / output: the fmt offset bits
+        sn.vop8_u = (au, bu, cu)
         sn.vop8_op = op8
-        sn.vop8_fmt = FMT_I8
+        sn.vop8_fmt = FMT_I8 | (2 if au else 0) | (4 if bu else 0) | (8 if cu else 0)
         sn.vop8_shift = sa | (sb << 8) | (so << 16)
         sn.vop8_lo, sn.vop8_hi = lo, hi
         sn.vop8_exps = (fa, fb, fo)
@@ -98,13 +101,15 @@ def finalize(nodes) -> int:
 
 
 def simulate(sn, a: np.ndarray, b) -> np.ndarray:
-    """The int8 mode's output values for operand values a, b (on their grids)."""
+    """The int8 mode's output values for operand values a, b (on their grids; an unsigned
+    operand's value is u 2^-f, the loaded integer u)."""
     fa, fb, fo = sn.vop8_exps
+    cu = getattr(sn, "vop8_u", (False, False, False))[2]
     A = np.rint(np.asarray(a, np.float64) * 2.0 ** fa).astype(np.int64)
     B = np.rint(np.asarray(b, np.float64) * 2.0 ** fb).astype(np.int64) if b is not None else None
     sh = sn.vop8_shift
     r = _s8.vop8(sn.vop8_op, A, B, sh & 15, (sh >> 8) & 15, (sh >> 16) & 31, sn.vop8_lo, sn.vop8_hi)
-    return _s8.vop8_store(r) / 2.0 ** fo
+    return (_s8.vop8_store(r, cu) + (_s8.U8_OFFSET if cu else 0)) / 2.0 ** fo
 
 
 def emit_call(sn) -> str:

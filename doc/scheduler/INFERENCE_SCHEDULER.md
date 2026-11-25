@@ -292,7 +292,7 @@ python3 -m venv .venv
 .venv/bin/python inference_scheduler.py --entry decode=test/models/llama_tiny_decode.onnx \
     --entry head=test/models/llama_tiny_head.onnx --out-dir /tmp/multi
 
-# Run the full test suite (2007 tests; test_bert_base.py downloads bertsquad-12 on its first run)
+# Run the full test suite (2008 tests; test_bert_base.py downloads bertsquad-12 on its first run)
 .venv/bin/python -m pytest test/ -v
 ```
 
@@ -1003,8 +1003,14 @@ outputs exactly (printed with `%d`).
  "state":     ["kv.k.l0", "h_last", ...],
  "layout":    {"kv.k.l0": [3, 64]},
  "test_fill": {"pos": 3},
+ "dma":       {"tensor": "i32" | "f32" | "i8"},
+ "u8":        ["relu_out", ...],
  "engine":    {"vision.l0.q0.p4": "matmul"}}
 ```
+
+(`dma: "i8"` and `u8` only on the 8-bit platform, doc/plans/INT8_PLAN.md §11.2 /
+§11.7: int8 tensors one byte an element, `u8` those holding unsigned values stored as
+u − 128 — the CNNs' formats from `onnx_i8.annotate`.)
 
 Models without it are unaffected (every existing generated project is
 byte-identical).

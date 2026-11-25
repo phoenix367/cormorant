@@ -107,6 +107,7 @@ class Graph:
         self.nodes = nodes
         self._fuse()
         self.wq = {}                              # Conv / Gemm weights: (int8 [K, O] or depthwise, f_w)
+        self.wq_caps = None                       # the u8_caps they were encoded with
 
     # ---- graph rewrites
     def _consumers(self):
@@ -264,29 +265,51 @@ class Graph:
                 if n.op == "Conv" and self.cons[n.outputs[0]]
                 and all(c.op in ("SiLU", "Relu", "Clip") for c in self.cons[n.outputs[0]])}
 
-    def encode(self):
-        """The int8 weights of every Conv / Gemm, per output channel."""
+    def u8_caps(self, fmts):
+        """{Conv / Gemm output: the weight-exponent cap} for the nodes whose output is
+        unsigned static int8: the kernels write it as the int8 saturation of
+        rne(acc / 2^s) - 128, the -128 * 2^s in their int32 record bias (s8.u8_weight_cap)."""
+        caps = {}
+        for n in self.nodes if fmts else ():
+            fo = fmts.get(n.outputs[0])
+            if n.op not in ("Conv", "Gemm") or fo is None or fo.kind not in ("s", "c") or not fo.unsigned:
+                continue
+            fx = fmts[n.inputs[0]]
+            g0 = np.asarray(fx.f, np.int64) + (0 if fx.kind == "o16" else s8.DELTA_MAX)
+            caps[n.outputs[0]] = s8.u8_weight_cap(g0, fo.f)
+        return caps
+
+    def encode(self, fmts=None):
+        """The int8 weights of every Conv / Gemm, per output channel (an unsigned output's
+        exponents capped: u8_caps)."""
+        caps = self.u8_caps(fmts)
         for n in self.nodes:
+            cap = caps.get(n.outputs[0])
             if n.op == "Conv":
                 W = self.init[n.inputs[1]]
                 O, Cg, kh, kw = W.shape
                 if is_depthwise(n, W):
-                    q, f = s8.encode_weights(W.reshape(O, kh * kw), axis=0)
+                    q, f = s8.encode_weights(W.reshape(O, kh * kw), axis=0, f_max=cap)
                     self.wq[n.outputs[0]] = (q.reshape(O, kh, kw), f)
                 else:
                     assert n.attrs.get("group", 1) == 1, f"grouped conv {n.name}"
-                    q, f = s8.encode_weights(W.transpose(2, 3, 1, 0).reshape(kh * kw * Cg, O), axis=1)
+                    q, f = s8.encode_weights(W.transpose(2, 3, 1, 0).reshape(kh * kw * Cg, O), axis=1,
+                                             f_max=cap)
                     self.wq[n.outputs[0]] = (q.reshape(kh, kw, Cg, O), f)
             elif n.op == "Gemm":
                 B = self.init[n.inputs[1]]
                 B = B.T if n.attrs.get("transB") else B
-                self.wq[n.outputs[0]] = s8.encode_weights(B * n.attrs.get("alpha", 1.0), axis=1)
+                self.wq[n.outputs[0]] = s8.encode_weights(B * n.attrs.get("alpha", 1.0), axis=1, f_max=cap)
+        self.wq_caps = caps
 
     # ---- the 8-bit run
     def run_i8(self, feeds, fmts, trace=None):
         """The 8-bit run: the outputs' values; ``trace`` (a dict) receives every tensor's T."""
-        if not self.wq:
-            self.encode()
+        caps = self.u8_caps(fmts)
+        if not self.wq or self.wq_caps is None or caps.keys() != self.wq_caps.keys() or any(
+                not np.array_equal(np.broadcast_to(caps[k], np.shape(self.wq_caps[k])), self.wq_caps[k])
+                for k in caps):
+            self.encode(fmts)
         env = {k: T(v) for k, v in self.init.items()}
         for k, v in feeds.items():
             env[k] = self.write_float(np.asarray(v, np.float64), fmts[k])
@@ -473,6 +496,45 @@ def calibrate(g, samples, blocks=None, act16=False, in16=False, dwc=False):
             c.errors(k, np.asarray(v, np.float64))
         g.run_float(s, c.errors)
     return c.formats()
+
+
+# ------------------------------------------------------------------ the scheduler's annotations
+def numeric_meta(fmts):
+    """The formats of calibrate() as the scheduler's ``axi.numeric`` metadata
+    (inference-scheduler/src/numeric.py; INT8_PLAN §11.7): a static int8 tensor is
+    ``dma: "i8"`` at its exponent, an unsigned one also in ``u8`` (stored u - 128); a
+    graph output (``o16``) int16 at its exponent.  The blocked and per-channel formats
+    are not in the scheduler yet."""
+    meta = {"exp": {}, "dma": {}, "u8": []}
+    for t, fm in sorted(fmts.items()):
+        if fm.kind == "o16":
+            meta["exp"][t] = int(fm.f)
+        elif fm.kind == "s":
+            meta["exp"][t] = int(fm.f)
+            meta["dma"][t] = "i8"
+            if fm.unsigned:
+                meta["u8"].append(t)
+        else:
+            raise NotImplementedError(f"tensor {t}: format {fm!r} (blocked / per channel) has no "
+                                      f"scheduler annotation yet")
+    return meta
+
+
+def annotate(src, fmts, dst=None):
+    """The ONNX model ``src`` (a path or a ModelProto) with ``numeric_meta(fmts)`` in its
+    metadata (replacing any): written to ``dst`` when given; returns the ModelProto."""
+    import json
+    import onnx
+    m = onnx.load(src) if isinstance(src, (str, os.PathLike)) else src
+    keep = [(p.key, p.value) for p in m.metadata_props if p.key != "axi.numeric"]
+    del m.metadata_props[:]
+    for k, v in keep:
+        m.metadata_props.add(key=k, value=v)
+    meta = {k: v for k, v in numeric_meta(fmts).items() if v}
+    m.metadata_props.add(key="axi.numeric", value=json.dumps({"version": 1, **meta}, separators=(",", ":")))
+    if dst is not None:
+        onnx.save(m, dst)
+    return m
 
 
 # ------------------------------------------------------------------ ops

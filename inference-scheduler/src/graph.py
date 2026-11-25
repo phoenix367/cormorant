@@ -62,6 +62,8 @@ from . import matmul_conv8
 from . import conv8
 from . import vectorop8
 from . import pool8
+from . import fuse8
+from . import platform_config
 from . import fc_conv as fc_conv_mod
 
 _ALL_SUPPORTED_OP_TYPES: frozenset = (
@@ -691,7 +693,9 @@ class OnnxGraph:
 
         # Fully-connected Convs (one output pixel) -> MatMul where the cost
         # model says MatmulKernel is faster, see src/fc_conv.py.
-        model, self.fc_conv_stats = fc_conv_mod.lower_fc_convs(model, fc_conv)
+        # (not on the 8-bit platform: ConvKernel8 runs them as the study computes them)
+        model, self.fc_conv_stats = fc_conv_mod.lower_fc_convs(
+            model, "off" if platform_config.is_i8() else fc_conv)
 
         # Space-to-depth stems (opt-in): stride-2 Conv on <= kTileIC/4
         # channels -> SpaceToDepth + stride-1 Conv, see _space_to_depth_stems.
@@ -862,6 +866,12 @@ class OnnxGraph:
             self._nodes.append(sn)
 
         self._check_integer_inputs()
+        # the 8-bit platform: a Conv's Relu / Relu6 and a Gemm's bias row into the kernel node; an
+        # int8 SpaceToDepth's output in its input's format (the stem rewrite's own tensor)
+        self.fuse8_counts = (fuse8.fuse(self._nodes, self._output_names) if platform_config.is_i8()
+                             else {"acts": 0, "biases": 0, "relu6_on_vop": 0})
+        if platform_config.is_i8():
+            fuse8.s2d_formats(self._nodes)
         numeric.check(self._nodes, _dtype)
         self.weights_saturated = {**numeric.encode_matmul_weights(self._nodes, _dtype),
                                   **numeric.encode_conv_weights(self._nodes, _dtype)} \
@@ -911,6 +921,7 @@ class OnnxGraph:
             # VectorOPKernel8's / PoolingKernel8's int8 modes for the nodes on int8 tensors
             vectorop8.finalize(self._nodes)
             pool8.finalize(self._nodes)
+            fuse8.check_u8(self._nodes)
         self._choose_slice_views()
         self.order_log = None
         if self.plan.enabled:

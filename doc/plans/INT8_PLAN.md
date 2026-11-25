@@ -1838,7 +1838,7 @@ again.
      ConvKernel8's x16 mode takes P as int16 (no RTL, a study check), or the block
      writer is built first.
 4. **The CNNs:** `onnx_i8`'s formats (static, blocked, offset, `o16`) into `axi.numeric`;
-   LeNet, ResNet-18, MobileNets, YOLOv5n.
+   LeNet, ResNet-18, MobileNets, YOLOv5n.  The static policy `i8` done (§11.7).
 5. **The other models:** SmolVLM, BERT, Moonshine, Piper, LightStereo-S, V-JEPA 2,
    SmolVLA.
 6. **The cost models:** the 8-bit kernels' cycles from their testbenches until the board's
@@ -2378,6 +2378,102 @@ production run of the int16 kernels the same day (× = int16 latency / 8-bit lat
     0.91 GB/s.
 - The int16 modes of VectorOPKernel8, PoolingKernel8 and RowOpsKernel8 time as the int16
   kernels do.
+
+### 11.7 Step 4: the CNNs at `i8` (2026-11-25)
+
+**The policy is `i8`:** every tensor static int8 per tensor (unsigned after a ReLU), the
+graph outputs int16.  It needs no kernel change, and it is as good as `i8b` where §9.7
+measured both: LeNet 97.33 % either way, mnist-8 98.91 %, ResNet-18 73.20 % (agreement
+96.6 %, better than `i8b`'s 95.6 %).
+
+**The bridge:**
+- `onnx_i8.annotate` writes the study's formats into the model's `axi.numeric`:
+  - a static int8 tensor is `dma: "i8"` at its exponent;
+  - an unsigned one is also listed under the new key `u8` (u stored as u − 128,
+    `TensorInfo.u8`);
+  - a graph output is int16 at its exponent.
+- `cnn_i8_study.py sched` calibrates as the study does, writes `<model>_i8.onnx`, and checks
+  the scheduler's simulation (the CLI's graph options) against `onnx_i8.run_i8`, bit for
+  bit, on evaluation images.
+
+**The scheduler** (`src/fuse8.py`, `src/conv8.py`, `src/matmul8.py`, `src/vectorop8.py`,
+`src/pool8.py`):
+- **A Conv's ReLU folds into ConvKernel8**, which has no activation.  An unsigned output's
+  record bias subtracts 128 · 2^s, so the int8 saturation is the unsigned range [0, 255]:
+  its lower end is the ReLU, exactly the study's clamp of the accumulator.
+- **A ReLU6 folds the same way where 6 · 2^f ≥ 255** (the saturation reaches 6 first).  At a
+  finer exponent the conv writes its unsigned input, and VectorOPKernel8's int8 mode clamps
+  at 6 · 2^f.  The clamp of the rounded value equals the study's rounding of the clamped
+  accumulator, so this too is exact.  It costs an element-wise pass, as at int16.
+- **A Gemm's bias** (the scheduler's MatMul + Add) folds into MatmulKernel8's column records.
+- **The unsigned operands:**
+  - ConvKernel8: the record bias adds 128 · Σw · 2^7, and xpad is −128 · 2^7 (u = 0 in the
+    padding);
+  - MatmulKernel8: the same bias term;
+  - VectorOPKernel8 and PoolingKernel8: their fmt offset bits;
+  - `check_u8` refuses any other node that touches an unsigned tensor.
+- **The weight-exponent cap** (`int8_spec.u8_weight_cap`, also in the study's encoder):
+  - An unsigned output needs −128 · 2^s in the int32 record bias, so s ≤ 23.
+  - ResNet-18's first conv has a near-dead channel (weights ≈ 1.5e-5, f_w = 23, s up to
+    34), so its exponent is capped.
+  - Re-measured with the cap (500 images): ResNet-18 and MobileNet v2 unchanged,
+    MobileNet v1 80.20 → 79.20 %.
+- **The stem rewrite** (`s2d_stem`, the CLI's default) is exact on int8 as well:
+  - SpaceToDepth reorders bytes, its output in its input's format;
+  - the 7 × 7 stem otherwise uses 3 of ConvKernel8's 16 input lanes (4.95 against 1.63 ms
+    by the cost model);
+  - the byte loop picks the even bytes of 64-bit loads, because the board's gcc 11 at -O2
+    keeps a byte loop scalar: 0.37 ms against int16's 0.51 ms.
+- `fc_conv` is off on the 8-bit platform.
+
+**The gates.**  For each model:
+- the simulation equals the study (images);
+- the generated C on `host_emu`'s 8-bit kernels equals the simulation;
+- on the board (bitstream `9bba6431cc33`), `test_inference` passes bit for bit;
+- the latency is `inference_run`'s mean of 50 runs, against the int16 build of the same
+  ONNX on production `b4e63457057a`.
+
+| model | top-1 at `i8` (float) | sim == study | host_emu | board | 8-bit | int16 |
+|---|---|---:|---|---|---:|---:|
+| mnist-8 | 98.91 % (98.89), 9 800 images | 200 / 200 | ✓ | ✓ | **0.096 ms** | 0.116 ms |
+| LeNet | 97.33 % (97.38) | 200 / 200 | ✓ | ✓ | **1.149 ms** | 1.238 ms |
+| ResNet-18 | 73.20 % (73.40), agreement 96.6 %, 500 images | 20 / 20 | ✓ | ✓ | 20.97 ms | **19.97 ms** |
+| MobileNet v2 | 78.40 % (77.40), agreement 91.4 % | 20 / 20 | ✓ | ✓ | **12.8 ms** | 17.6 ms |
+| MobileNet v1 | 79.20 % (81.00), agreement 89.8 % | 20 / 20 | ✓ | ✓ | **19.8 ms** | 20.5 ms |
+
+**Where ResNet-18's time goes** (per-layer profiles, both bitstreams):
+
+| layer | 8-bit | int16 |
+|---|---:|---:|
+| stem SpaceToDepth | 0.37 ms | 0.51 ms |
+| MaxPool 3 × 3 s2, 112² × 64 | 1.61 ms | 0.71 + 0.41 (its ReLU) ms |
+| stage 4: 3 × 3, 512 → 512, 7² (three convs) | 1.82 ms each | 1.23 ms each |
+| stage 4: 3 × 3 s2, 256 → 512 | 0.61 ms | 1.11 ms |
+| the 16 other ReLUs | folded | ≈ 0.9 ms |
+
+- **PoolingKernel8's int8 mode** is 2.3× the int16 pool on ResNet-18's 112 × 112 planes
+  (14–17 % slower on 56 × 56 in the kernel benchmark, §11.6).  It is not in the kernel's
+  cycles: with ideal memory this pool takes 123 570 cycles (0.49 ms) in both modes
+  (POOL_I8_RTL_KERNEL §Performance).  So it is on the memory side; one candidate, not yet
+  checked, is the int8 writer's byte-strobed words (output rows of 56 bytes, not whole DDR
+  words).
+- **ConvKernel8 on a weight-bound conv with a small output** (stage 4) is 1.5× slower,
+  where the int8 weights should halve the bytes.
+- MobileNet v1's 27 ReLU6s on VectorOPKernel8 take 1.6 ms, as its int16 passes do.
+
+**Open:**
+1. MobileNet v1 is 1.8 points under float at `i8`, MobileNet v2 within the gate but
+   fragile (agreement 91.4 %).  Fine-tuning for a policy the kernels run is the next
+   step: §9.8's weights target `i8bv+dwc+in16`, whose VectorOP blocks no kernel has yet.
+2. Kernel speed: PoolingKernel8's int8 mode on large planes; ConvKernel8 on weight-bound
+   convs with a small output; a clamp in ConvKernel8's drain (the ReLU6 pass).
+3. The blocked policies:
+   - `i8b`'s blocked conv outputs carry a fused ReLU, which the block rule must see:
+     ConvKernel8's drain has none;
+   - `i8bv` / `i8ba` need VectorOPKernel8 reading and writing blocks;
+   - YOLOv5n needs SiLU on int8 (§10.4).
+4. The demos: the image-classification and MNIST apps quantise their inputs into the int8
+   input.
 
 ## Sources
 

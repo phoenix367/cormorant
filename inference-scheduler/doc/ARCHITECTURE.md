@@ -311,7 +311,8 @@ it as JSON under the model's `metadata_props` key `axi.numeric`;
 | `exp` | power-of-two exponent per tensor or per last-axis channel: value = raw · 2^-f | `exp` |
 | `chexp` | one exponent per channel (axis 1) of a 4-D Conv tensor | `chexp` |
 | `host` | the tensor lives in host memory: `f32`, `i32` or `i16` | `host` |
-| `dma` | a DMA tensor of another element width: `i32` (an int32 residual) or `f32` (the row-ops unit's DEQUANT output) | `dma` |
+| `dma` | a DMA tensor of another element width: `i32` (an int32 residual), `f32` (the row-ops unit's DEQUANT output) or, on the 8-bit platform, `i8` (one byte an element) | `dma` |
+| `u8` | `i8` tensors of unsigned values u in [0, 255], stored as u − 128 (the CNNs' post-ReLU tensors, INT8_PLAN §11.7) | `u8` |
 | `state` | persistent across runs and shared by the entries of a project (KV caches, `h_last`) | `is_state`, `init_data` |
 | `layout` | a state stored group-major `[G][R][D]` (optionally row-interleaved as a 1 × K conv image) | `group_layout`, `group_kw` |
 | `test_fill` | the constant the test harness writes into an integer host input | — |

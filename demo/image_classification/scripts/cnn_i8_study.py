@@ -26,6 +26,11 @@ channels; i8ba — any writer's; +a16 / +in16 modifiers.
           fine-tune an ImageNet classifier for the policy (onnx_qat: distillation of the
           logits on Imagenette's training images outside the calibration ones, random
           flips; a python with torch and onnx)
+  sched   --models M --policies P [--per-class N] [--out DIR] [--onnx FILE]: the scheduler on
+          the 8-bit platform (INT8_PLAN §11.7): the calibrated formats in the model's axi.numeric
+          (onnx_i8.annotate) -> DIR/<model>_<policy>[_ft].onnx, then the scheduler's simulation
+          (AXI_PLATFORM=kv260_i8) against onnx_i8's 8-bit run, bit for bit, on the
+          evaluation images; top-1 of the simulation
 
 The ONNX models come from the demos' download_assets.py (assets/models/).
 
@@ -237,9 +242,60 @@ def cmd_qat(args):
     print(f"-> {args.qat_out}")
 
 
+def sched_model(name, pol, per_class, calib, out, log, onnx=None):
+    """The annotated model (``onnx``: a fine-tuned graph of it) and its gate: the scheduler's
+    simulation == onnx_i8.run_i8."""
+    os.environ.setdefault("AXI_PLATFORM", "kv260_i8")
+    from src import platform_config
+    from src.codegen import CodeGenerator
+    from src.graph import OnnxGraph
+    if not platform_config.is_i8():
+        raise SystemExit(f"sched: AXI_PLATFORM={platform_config.name()} is not an 8-bit platform")
+    spec = MODELS[name]
+    src = onnx or spec["path"]
+    t0 = time.time()
+    g = oi.Graph(src)
+    xv, yv, xc = data(spec, per_class, calib)
+    inp = g.inputs[0]
+    fm = oi.calibrate(g, [{inp: xc[i:i + BATCH]} for i in range(0, len(xc), BATCH)], **oi.policy_options(pol))
+    dst = os.path.join(out, f"{name}_{pol}{'_ft' if onnx else ''}.onnx")
+    oi.annotate(src, fm, dst)
+    og = OnnxGraph(dst, fuse_act=True, s2d_stem=True)          # the CLI's graph options
+    cg = CodeGenerator(og, model_path=dst)
+    kinds = {}
+    for sn in og.nodes:
+        k = type(sn).__name__ + ("8" if getattr(sn, "k8", False) else "")
+        kinds[k] = kinds.get(k, 0) + 1
+    log(f"[{name}] {pol}: {dst}; nodes {kinds}, folded {og.fuse8_counts}  ({time.time() - t0:.0f}s)")
+    bad = top = 0
+    for i in range(len(xv)):
+        tr = {}
+        want = g.run_i8({inp: xv[i:i + 1]}, fm, trace=tr)[0]
+        got = np.asarray(cg.simulate({inp: tr[inp].v})[g.outputs[0]]).reshape(want.shape)
+        bad += int(not np.array_equal(got, want))
+        top += int(got.argmax() == yv[i])
+        if bad == 1 and not np.array_equal(got, want):
+            log(f"[{name}] image {i}: the simulation differs from the study "
+                f"(max |d| {np.abs(got - want).max():.6g})")
+    log(f"[{name}] {pol}: {len(xv) - bad} / {len(xv)} images bit-exact with the study, "
+        f"simulation top-1 {top / len(xv) * 100:.2f} %  ({time.time() - t0:.0f}s)")
+    return dict(model=name, policy=pol, onnx=dst, n=len(xv), exact=len(xv) - bad, top1=top / len(xv))
+
+
+def cmd_sched(args):
+    out = args.out or os.path.join(ASSETS, "study")
+    os.makedirs(out, exist_ok=True)
+    res = [sched_model(m, p, args.per_class, args.calib, out, lambda msg: print(msg, flush=True), args.onnx)
+           for m in args.models.split(",") for p in args.policies.split(",")]
+    with open(os.path.join(out, "cnn_i8_sched.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    if any(r["exact"] != r["n"] for r in res):
+        raise SystemExit("sched: the simulation differs from the study")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["fetch", "study", "qat"])
+    ap.add_argument("cmd", choices=["fetch", "study", "qat", "sched"])
     ap.add_argument("--models", default="mobilenet_v1,mobilenet_v2,resnet18,lenet,mnist8")
     ap.add_argument("--policies", default="i8,i8b")
     ap.add_argument("--per-class", type=int, default=50,
@@ -247,13 +303,13 @@ def main(argv=None):
     ap.add_argument("--calib", type=int, default=10,
                     help="calibration images per class (Imagenette) / last test images (MNIST: x 20)")
     ap.add_argument("--out", default=None)
-    ap.add_argument("--onnx", default=None, help="study: a fine-tuned graph of the one model")
+    ap.add_argument("--onnx", default=None, help="study / sched: a fine-tuned graph of the one model")
     ap.add_argument("--qat-out", default=None, help="qat: the fine-tuned graph to write")
     ap.add_argument("--steps", type=int, default=2000, help="qat")
     ap.add_argument("--batch", type=int, default=16, help="qat")
     ap.add_argument("--lr", type=float, default=1e-5, help="qat")
     args = ap.parse_args(argv)
-    {"fetch": cmd_fetch, "study": cmd_study, "qat": cmd_qat}[args.cmd](args)
+    {"fetch": cmd_fetch, "study": cmd_study, "qat": cmd_qat, "sched": cmd_sched}[args.cmd](args)
 
 
 if __name__ == "__main__":

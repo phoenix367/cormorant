@@ -94,6 +94,11 @@ class TensorInfo:
     #      ceil(n / 2) Data_t; doc/plans/INT8_PLAN.md §11.2).  None = Data_t
     #      elements.
     dma:       Optional[str] = None
+    # u8: an "i8" tensor of unsigned values u in [0, 255] at `exp`, stored as
+    #      u - 128 (int8_spec.to_offset; the CNNs' post-ReLU tensors,
+    #      doc/plans/INT8_PLAN.md §11.7).  Only the 8-bit kernels' nodes that
+    #      handle the offset read or write it (src/fuse8.py check_u8).
+    u8:        bool = False
     # is_state: persistent across inference_run() calls (and shared by the
     #      entries of a multi-entry project); init_data = its initial VALUE
     #      (None = zeros).  Excluded from buffer reuse.
