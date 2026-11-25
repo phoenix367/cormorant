@@ -1936,6 +1936,10 @@ class PoolNode:
     a_advances:         bool = field(default=True, init=False)
     b_advances:         bool = field(default=True, init=False)
     arity:              int  = field(default=1,    init=False)
+    # PoolingKernel8's int8 mode (the 8-bit platform, src/pool8.py)
+    k8:                 bool = field(default=False, init=False)
+    pool8_fmt:          int  = field(default=0, init=False)
+    pool8_shift:        int  = field(default=0, init=False)
 
     # ------------------------------------------------------------------ #
     # Factory                                                              #
@@ -2192,6 +2196,9 @@ class PoolNode:
         )
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
+        if self.k8:
+            from .pool8 import emit_call as _emit8
+            return _emit8(self)
         x = self.inputs[0].c_name
         y = self.output.c_name
         return (

@@ -611,6 +611,86 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
 }
 """
 
+# PoolingKernel8 (the 8-bit platform, src/pool8.py): its Q8.8 MAX / AVG are the RTL
+# PoolingKernel's (the simulator's _pool2d_ref: AVG = floor(sum * round(2^23 / d) / 2^23),
+# saturated; a window without a tap in bounds gives MAX -32768), its int8 mode the
+# testbench oracle kernels/pool_i8_rtl/tb/verilator/pl8_ref.h (int8_spec.pool8).
+_PL8 = r"""
+#include "emu_common.h"
+#include <stdlib.h>
+typedef struct { u64 Ctrl_BaseAddress; u64 x, y; uint32_t batch, channels, in_h, in_w, out_h, out_w, pool_h, pool_w,
+                 stride_h, stride_w, pad_top, pad_left, dil_h, dil_w, pool_type, lp_order, count_include_pad,
+                 fmt, shift; } XPoolingkernel8;
+static inline int XPoolingkernel8_Initialize(XPoolingkernel8 *p, const char *n)
+{ (void)n; memset(p, 0, sizeof *p); return 0; }
+#define XPOOLINGKERNEL8_CTRL_ADDR_FMT_DATA 0xb0
+#define PL8_SET64(f) static inline void XPoolingkernel8_Set_##f(XPoolingkernel8 *p, u64 v) { p->f = v; }
+#define PL8_SET(f) static inline void XPoolingkernel8_Set_##f(XPoolingkernel8 *p, u64 v) { p->f = (uint32_t)v; }
+PL8_SET64(x) PL8_SET64(y)
+PL8_SET(batch) PL8_SET(channels) PL8_SET(in_h) PL8_SET(in_w) PL8_SET(out_h) PL8_SET(out_w) PL8_SET(pool_h)
+PL8_SET(pool_w) PL8_SET(stride_h) PL8_SET(stride_w) PL8_SET(pad_top) PL8_SET(pad_left) PL8_SET(dil_h) PL8_SET(dil_w)
+PL8_SET(pool_type) PL8_SET(lp_order) PL8_SET(count_include_pad) PL8_SET(fmt) PL8_SET(shift)
+static inline int XPoolingkernel8_IsDone(XPoolingkernel8 *p) { (void)p; return 1; }
+static inline int XPoolingkernel8_Release(XPoolingkernel8 *p) { (void)p; return 0; }
+static inline int64_t emu_pl8_div_rne(int64_t S, int64_t d, int sh)      /* rne(S 2^sh / d), exactly */
+{
+    const int64_t num = sh >= 0 ? S * ((int64_t)1 << sh) : S;
+    const int64_t den = sh >= 0 ? d : d * ((int64_t)1 << -sh);
+    int64_t q = num / den, r = num % den;
+    int up;
+    if (r < 0) { q -= 1; r += den; }
+    up = (2 * r > den) || (2 * r == den && (q & 1));
+    return q + (up ? 1 : 0);
+}
+static inline void XPoolingkernel8_Start(XPoolingkernel8 *t)
+{
+    const int i8 = t->fmt & 1u, xoff = (t->fmt >> 1) & 1u, yoff = (t->fmt >> 2) & 1u;
+    const int ash = (int)(int32_t)t->shift;
+    uint32_t ni, ci, i, k, a, b;
+    if (t->pool_type > 1u) abort();                           /* Lp: not in PoolingKernel8 */
+    for (ni = 0; ni < t->batch; ni++)
+        for (ci = 0; ci < t->channels; ci++) {
+            const size_t xb = ((size_t)ni * t->channels + ci) * t->in_h * t->in_w;
+            const size_t yb = ((size_t)ni * t->channels + ci) * t->out_h * t->out_w;
+            for (i = 0; i < t->out_h; i++)
+                for (k = 0; k < t->out_w; k++) {
+                    int64_t mx = INT64_MIN, sum = 0, cnt = 0, r, d;
+                    for (a = 0; a < t->pool_h; a++)
+                        for (b = 0; b < t->pool_w; b++) {
+                            const int64_t ih = (int64_t)i * t->stride_h - t->pad_top + (int64_t)a * t->dil_h;
+                            const int64_t iw = (int64_t)k * t->stride_w - t->pad_left + (int64_t)b * t->dil_w;
+                            int64_t v;
+                            if (ih < 0 || iw < 0 || ih >= t->in_h || iw >= t->in_w) continue;
+                            if (i8) {
+                                const uint8_t byte = ((const uint8_t *)(uintptr_t)t->x)[xb + (size_t)ih * t->in_w + iw];
+                                v = xoff ? (int64_t)(byte ^ 0x80u) : (int64_t)(int8_t)byte;
+                            } else {
+                                v = ((const int16_t *)(uintptr_t)t->x)[xb + (size_t)ih * t->in_w + iw];
+                            }
+                            if (v > mx) mx = v;
+                            sum += v;
+                            cnt++;
+                        }
+                    d = t->count_include_pad ? (int64_t)t->pool_h * t->pool_w : cnt;
+                    if (i8) {
+                        if (t->pool_type == 0u) r = cnt ? mx : INT64_MIN / 2;
+                        else r = d ? emu_pl8_div_rne(sum, d, ash) : 0;
+                        if (yoff) { r = r < 0 ? 0 : r > 255 ? 255 : r; r -= 128; }
+                        else r = r < -128 ? -128 : r > 127 ? 127 : r;
+                        ((int8_t *)(uintptr_t)t->y)[yb + (size_t)i * t->out_w + k] = (int8_t)r;
+                    } else {
+                        if (t->pool_type == 0u) r = cnt ? mx : -32768;
+                        else {
+                            const int64_t dd = d > 0 ? d : 1, inv = (((int64_t)1 << 23) + dd / 2) / dd;
+                            r = emu_floor_shift(sum * inv, 23);
+                        }
+                        ((int16_t *)(uintptr_t)t->y)[yb + (size_t)i * t->out_w + k] = emu_sat(r);
+                    }
+                }
+        }
+}
+"""
+
 _CONV = r"""
 #include "emu_common.h"
 #include <stdlib.h>
@@ -1021,10 +1101,11 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     from src._conv_hw_config import CONV_TILE_IC
     from src._matmul_hw_config import MATMUL_TILE_M
     for kd in cg._active_kernels:
-        if kd.name not in ("VectorOPKernel", "MatmulKernel", "ConvKernel", "RowOpsKernel"):
+        if kd.name not in ("VectorOPKernel", "MatmulKernel", "ConvKernel", "RowOpsKernel") and not (
+                kd.name == "PoolKernel" and kd.driver_prefix.endswith("8")):   # PoolingKernel8 only
             raise RuntimeError(f"host emulation has no model of {kd.name}")
         if kd.driver_prefix.endswith("8") and kd.name not in ("MatmulKernel", "ConvKernel", "VectorOPKernel",
-                                                               "RowOpsKernel"):
+                                                               "RowOpsKernel", "PoolKernel"):
             raise RuntimeError(f"host emulation has no model of the 8-bit {kd.name} yet")
     inc, src, tst, emu = (os.path.join(workdir, d) for d in ("include", "src", "test", "emu"))
     for d in (inc, src, tst, emu):
@@ -1045,6 +1126,7 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     w(os.path.join(emu, "xconvkernel8.h"), _CV8)
     w(os.path.join(emu, "xvectoropkernel8.h"), vop8_source())
     w(os.path.join(emu, "xrowopskernel8.h"), _as_8bit(_ROWOPS, "XRowopskernel"))
+    w(os.path.join(emu, "xpoolingkernel8.h"), _PL8)
     w(os.path.join(emu, "xconvkernel.h"), _CONV)
     w(os.path.join(emu, "xrowopskernel.h"), _ROWOPS)
     shutil.copy(os.path.join(_ROOT, "runtime", "inference_prof.h"), inc)

@@ -1956,6 +1956,23 @@ whole flow:
   - the refusals.
 - **Not yet:** offset tensors, broadcasting, the activation and softmax units on int8.
 
+**Step 2.4, PoolingKernel8 (2026-11-25).**  `src/pool8.py`:
+- **The Q8.8 MAX / AVG** are the int16 kernel's calls under the 8-bit driver's names
+  (`rename_8bit` covers `XPoolingkernel` too), with fmt and shift reset to 0.
+- **Lp is refused** (`kernels.pool.lp: false`).
+- **The int8 mode:** a pool node on int8 tensors at one exponent each runs it
+  (`int8_spec.pool8`) through `run_pool8`.  An int8 MaxPool keeps the input's exponent;
+  an average's shift `f_out − f_in` is within ±8.
+- **`host_emu`'s first pool model** (PoolingKernel8 only).  Its Q8.8 modes are the
+  simulator's `_pool2d_ref`; its int8 mode is `pl8_ref.h`'s.
+- **Tests:** `test_pool8.py`:
+  - the int8 mode's simulation equals the float computation (the largest tap; the
+    mean rounded half to even into the output's format);
+  - `host_emu` on 4 Q8.8 pools (MaxPool, averages with padding counted or not, a
+    global average) and 3 int8 pools (MaxPool, an average with shift 2, a global
+    average with shift −1);
+  - Lp and an int8 MaxPool changing the exponent refused.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

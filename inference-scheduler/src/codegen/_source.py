@@ -10,7 +10,7 @@ from typing import List
 import numpy as np
 
 from ..nodes    import (ACT_NAMES, OP_NAMES, OP_SOFTMAX, ConvNode, MatmulConvNode, MatmulNode,
-                        ScheduledNode, SchedulerError, SpaceToDepthNode)
+                        PoolNode, ScheduledNode, SchedulerError, SpaceToDepthNode)
 from ..host_nodes import (HOST_C_COMMON, HOST_C_HELPER_ORDER, HOST_C_POOL, ConcatNode, HostNode,
                           SliceNode, host_c_helper)
 from ..llm_nodes import (LLM_C_DMA, RUNTIME_GROUPS, LlmAttnConvNode, LlmKernelNode, LlmNode,
@@ -1120,7 +1120,9 @@ class _SourceMixin:
         # y channel pattern (CodeGenerator._merge_in_place, RPU_PLAN §13.2)
         need_run_conv_at_y = any(isinstance(sn, LlmAttnConvNode) and sn.y_pat is not None
                                  for sn in nodes)
-        need_run_pool = self._has_pool_nodes
+        # (a pool node in PoolingKernel8's int8 mode calls run_pool8)
+        need_run_pool = any(isinstance(sn, PoolNode) and not sn.k8 for sn in nodes)
+        need_run_pool8 = any(isinstance(sn, PoolNode) and sn.k8 for sn in nodes)
         need_run_rowops = self._has_rowops_nodes
 
         titles = []
@@ -1654,6 +1656,9 @@ class _SourceMixin:
                 "}\n"
             )
 
+        if need_run_pool8:
+            from ..pool8 import RUN_POOL8_C
+            parts.append(RUN_POOL8_C.replace("@POOL@", pool_var))
         if need_run_pool:
             parts.append(
                 "/*\n"
@@ -1709,6 +1714,10 @@ class _SourceMixin:
                 f"    XPoolingkernel_Set_pool_type         (&{pool_var}, pool_type);\n"
                 f"    XPoolingkernel_Set_lp_order          (&{pool_var}, lp_order);\n"
                 f"    XPoolingkernel_Set_count_include_pad (&{pool_var}, count_include_pad);\n"
+                "#ifdef XPOOLINGKERNEL8_CTRL_ADDR_FMT_DATA   /* PoolingKernel8: the Q8.8 mode */\n"
+                f"    XPoolingkernel8_Set_fmt(&{pool_var}, 0u);\n"
+                f"    XPoolingkernel8_Set_shift(&{pool_var}, 0u);\n"
+                "#endif\n"
                 f"    XPoolingkernel_Start(&{pool_var});\n"
                 "}\n"
             )

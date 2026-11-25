@@ -391,14 +391,16 @@ KERNEL_REGISTRY: Mapping = _PlatformRegistry()
 
 
 def rename_8bit(text: str) -> str:
-    """Generated C on the 8-bit platform: VectorOPKernel8's and RowOpsKernel8's int16
-    calls are the int16 kernels' (VectorOPKernel8 keeps every register and adds fmt /
-    shift / clip_lo / clip_hi; RowOpsKernel8's map is the same), so their driver
+    """Generated C on the 8-bit platform: VectorOPKernel8's, RowOpsKernel8's and
+    PoolingKernel8's int16 calls are the int16 kernels' (VectorOPKernel8 keeps every
+    register and adds fmt / shift / clip_lo / clip_hi, PoolingKernel8 fmt / shift;
+    RowOpsKernel8's map is the same), so their driver
     names become the 8-bit drivers' (X<Kernel>8_*, X<KERNEL>8_*).  MatmulKernel8 and
     ConvKernel8 have helpers of their own (src/matmul8.py, src/conv8.py): their int16
     names stay, so a call the 8-bit platform cannot make does not compile."""
     import re
-    return re.sub(r"\b(XVectoropkernel|XRowopskernel|XVECTOROPKERNEL|XROWOPSKERNEL)_", r"\g<1>8_", text)
+    return re.sub(r"\b(XVectoropkernel|XRowopskernel|XPoolingkernel|XVECTOROPKERNEL|XROWOPSKERNEL|XPOOLINGKERNEL)_",
+                  r"\g<1>8_", text)
 
 
 def all_driver_files() -> List[str]:

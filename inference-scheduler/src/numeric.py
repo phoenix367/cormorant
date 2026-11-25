@@ -391,8 +391,9 @@ def check(nodes, dtype) -> None:
                                        f"must carry the same exponents")
             continue
         if platform_config.is_i8():
+            from .pool8 import is_int8 as _pool_int8
             from .vectorop8 import is_int8
-            if is_int8(sn):                 # VectorOPKernel8's int8 mode (src/vectorop8.py checks)
+            if is_int8(sn) or _pool_int8(sn):   # the int8 modes (src/vectorop8.py, src/pool8.py check)
                 continue
         if any(t.exp is not None for t in ts):
             raise NumericError(f"{label}: tensors with power-of-two exponents are only "

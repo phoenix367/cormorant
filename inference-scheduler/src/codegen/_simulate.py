@@ -731,6 +731,12 @@ class _SimulateMixin:
                     src.transpose(0, 3, 5, 1, 2, 4)).reshape(sn.output.shape)
                 continue
 
+            if isinstance(sn, PoolNode) and sn.k8:
+                # PoolingKernel8's int8 mode (the 8-bit platform): int8_spec.pool8
+                from ..pool8 import simulate as _pool8
+                arrays[sn.output.onnx_name] = _pool8(sn, arrays[sn.inputs[0].onnx_name]).reshape(
+                    sn.output.shape)
+                continue
             if isinstance(sn, PoolNode):
                 full = _pool2d_ref(
                     x=arrays[sn.inputs[0].onnx_name],
