@@ -199,10 +199,10 @@ class LlamaFrontend(GraphBuilder):
         # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's ...+i8a16+i8r1+i8p16,
         # doc/plans/INT8_PLAN.md §11.4 step 3): int8 caches, q, the scores' int8 operands on
         # ConvKernel8, P.V on MatmulKernel8 into o_proj's int8 input, the linears W8A16 on
-        # MatmulKernel8 (src/matmul8.py); the decode step only for now
+        # MatmulKernel8 (src/matmul8.py)
         self.i8 = bool(i8)
-        if self.i8 and not (self.drope and decode_attn == "fpga"):
-            raise ValueError("i8 needs the decode attention on the FPGA with its prep on the unit (drope)")
+        if self.i8 and not (self.drope and decode_attn == "fpga" and prefill_attn == "fpga"):
+            raise ValueError("i8 needs the attention on the FPGA, its prep on the unit in decode too (drope)")
         if self.i8:
             pv_kw = 1                                  # MatmulKernel8 reads the V cache rows as they are
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
@@ -381,8 +381,6 @@ class LlamaFrontend(GraphBuilder):
         kw = 1 if self.uprep else self.choose_qk_kw(T)
         common = dict(num_heads=H, num_kv_heads=KV, head_dim=HD, key_quantum=16 * self.pv_kw)
         i8 = {"dma": "i8"} if self.i8 else {}
-        if self.i8 and n:
-            raise ValueError("i8: the prefill entries are not supported yet (the decode step only)")
         qx = self._t(f"{e}.l{li}.qx", [KV, HD, G * T], exp=0, **i8)
         prep_in = [q0, k0, v, pos, n, kc, vc] + list(rope_in)
         prep_attrs = {}

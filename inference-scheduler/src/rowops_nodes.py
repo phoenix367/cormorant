@@ -954,12 +954,13 @@ class AttnPrepRoNode(RowOpsNode):
     every group — R = G (the group's heads as the tile's rows), the groups as
     blocks, contiguous granules x_g[d][h'] — and no zeroing.
 
-    ``i8`` (the 8-bit platform, doc/plans/INT8_PLAN.md §11.4 step 3; a decode step):
-    int8 caches, staging rows and q image, RowOpsKernel8's K_I8 — ROPE of q0 / k0
-    at the int8 exponents (q8 per head, k8 per KV head) and the COPY of v at the
-    V cache's (vc8), each sat8; the q image a byte TRANSPOSE; the staging rows
-    into the caches as byte TRANSPOSEs of one-row tiles (the unit's COPY reads no
-    int8).  The study's i8r1: llm_study.Model.rope."""
+    ``i8`` (the 8-bit platform, doc/plans/INT8_PLAN.md §11.4 step 3): int8 caches,
+    staging rows and q image, RowOpsKernel8's K_I8 — ROPE of q0 / k0 at the int8
+    exponents (q8 per head, k8 per KV head) and the COPY of v at the V cache's
+    (vc8), each sat8; the q image byte TRANSPOSEs (8-row tiles, or R = G in a decode
+    step); the staging rows into the caches as byte TRANSPOSEs of one-row tiles (the
+    unit's COPY reads no int8); the q staging zeroed as int16 pairs.  The study's
+    i8r1: llm_study.Model.rope."""
     T:   int = 1
     H:   int = 1
     KV:  int = 1
@@ -1090,14 +1091,25 @@ class AttnPrepRoNode(RowOpsNode):
         return jobs, vsrc, svs
 
     def _jobs8(self, sq, sk, sv, pos, n, bo):
-        """The 8-bit decode prep's jobs (see the class docstring): bytes throughout."""
-        KV, HD, C, G = self.KV, self.HD, self.C, self.G
+        """The 8-bit prep's jobs (see the class docstring): bytes throughout."""
+        T, KV, HD, C, G = self.T, self.KV, self.HD, self.C, self.G
         nq, nk, NW = self.nq, self.nk, NO_WINDOW
         co = f"{pos} * {HD}u" if isinstance(pos, str) else pos * HD
         op_copy8 = rs.opword(rs.OP_COPY, rs.K_I16, rs.K_I16, rs.K_I8, p_bcast=self.pv_bc)
         x8 = self.op_xpose
-        return [
-            ("RoPE(q0) at q8[h] -> qs (int8; B = cos / sin of pos)", self.q0, 0, self.raw, bo, self.qs, 0,
+        zero = [("the q staging zeroed (its int8 rows as int16 pairs): rows past n stay 0", self.qs, 0, None,
+                 0, self.qs, 0, self.pz, self.op_zero, nq // 2, T, 1, nq, 0, 0, 0, nq, 0, 0, 0, 0, False)] \
+            if self.first else []
+        if T == 1:
+            qimg = [("the q.K^T x image of every group: qs -> qx (bytes; the group's heads as the tile's rows)",
+                     self.qs, 0, None, 0, self.output, 0, None, x8, HD, 1, KV, 0, G * HD, HD, G, 0, HD * G, G, 0,
+                     NW, False)]
+        else:
+            qimg = [(f"the q.K^T x image of group {g}: qs -> qx (8-row byte tiles)", self.qs, g * G * HD, None,
+                     0, self.output, g * HD * G * T, None, x8, HD, T // QIMAGE_R, G, QIMAGE_R * nq, HD, nq,
+                     G * T, QIMAGE_R, T, QIMAGE_R, 0, NW, False) for g in range(KV)]
+        return zero + [
+            ("RoPE(q0) at q8[h] -> qs (int8; B = cos / sin of pos + t)", self.q0, 0, self.raw, bo, self.qs, 0,
              self.pq, self.op_rope | (rs.F_P_BCAST if self.pq_bc else 0), nq, n, 1, sq, 0, 8 * HD, 0, nq, 0,
              HD, 0, NW, False),
             ("RoPE(k0) at k8[g] -> ks (int8)", self.k0, 0, self.raw, bo, self.ks, 0, self.pk,
@@ -1105,9 +1117,7 @@ class AttnPrepRoNode(RowOpsNode):
              NW, False),
             ("v at the V cache's exponents -> vs (int8)", self.v, 0, None, 0, self.vs, 0, self.pvb, op_copy8,
              nk, n, 1, sv, 0, 0, 0, nk, 0, 0, 0, NW, False),
-            ("the q.K^T x image of every group: qs -> qx (bytes; the group's heads as the tile's rows)",
-             self.qs, 0, None, 0, self.output, 0, None, x8, HD, 1, KV, 0, G * HD, HD, G, 0, HD * G, G, 0, NW,
-             False),
+            *qimg,
             ("ks -> the K cache rows [pos, pos + n), group-major (one-row byte tiles)", self.ks, 0, None, 0,
              self.ck, co, None, x8, HD, n, KV, nk, HD, HD, 1, HD, C * HD, 1, 0, NW, False),
             ("vs -> the V cache rows [pos, pos + n), group-major (one-row byte tiles)", self.vs, 0, None, 0,
@@ -1243,13 +1253,12 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
     _require(C % Q == 0 and Q % (16 * K) == 0, node, "cache rows % key_quantum, key_quantum % 16 x the V interleave")
     _require(q0.numel == T * H * HD and k0.numel == T * KV * HD and v.numel == k0.numel, node, "q / k / v shapes")
     _require(list(y.shape) == [KV, HD, G * T], node, f"qx must be [{KV}][{HD}][{G * T}]")
-    # int8 caches (the 8-bit platform): the prep's int8 outputs, a decode step for now
+    # int8 caches (the 8-bit platform): the prep's int8 outputs
     i8 = ck.dma == "i8"
     if i8:
         from . import platform_config
         _require(platform_config.kernel_flag("rowops", "i8", False), node,
                  "int8 caches need the 8-bit row-ops unit (kernels.rowops.i8)")
-        _require(T == 1 and n is None, node, "int8 caches: the decode step only (the prefill: not yet)")
         _require(cv.dma == "i8" and y.dma == "i8" and K == 1, node,
                  "int8 caches: the V cache and qx int8 too, the V rows not interleaved")
     for t, w in ((q0, "q0"), (k0, "k0"), (v, "v")) + (() if i8 else ((y, "qx"),)):
@@ -1307,6 +1316,85 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
                           v_direct=v_direct, pq_bc=pq_bc, pk_bc=pk_bc, pv_bc=pv_bc, fq=fq, cos=cos, sin=sin,
                           q0=q0, k0=k0, v=v, pos=pos, n_t=n, ck=ck, cv=cv, qs=qs, ks=ks, vs=vs, raw=raw,
                           pq=pq, pk=pk, pvb=pvb, pz=pz, i8=i8)
+
+
+@dataclass
+class AttnMerge8RoNode(RowOpsNode):
+    """LlmAttnMerge of an 8-bit prefill (T > 1; doc/plans/INT8_PLAN.md §11.4 step 3):
+    the P.V outputs o_g [G*T][HD] int8 (MatmulKernel8, rows h'*T + t) into pv
+    [T][H*HD] — per KV group one byte TRANSPOSE of one-row tiles (tile (h', t): the
+    row o_g[h'*T + t] -> pv[t][(g*G + h')*HD ..], contiguous granules), every T rows
+    (the rows past n carry what P.V computed from P's, as the int16 design's
+    patterned merge does).  A decode step's merge is in place (src/attn8.py)."""
+    T:  int = 1
+    H:  int = 1
+    KV: int = 1
+    HD: int = 16
+
+    @property
+    def G(self) -> int:
+        return self.H // self.KV
+
+    @property
+    def opword(self) -> int:
+        return rs.opword(rs.OP_XPOSE, rs.K_I8, rs.K_I16, rs.K_I8)
+
+    def _job(self):
+        """(n, rows, blocks, a_s1, a_s2, b_s1, b_s2, c_s1, c_s2, aux) of every group's job (bytes)."""
+        T, HD = self.T, self.HD
+        return (HD, T, self.G, HD, T * HD, HD, 1, self.H * HD, HD, 1)
+
+    def chain_jobs(self, layouts: dict) -> int:  # noqa: ARG002
+        return self.KV
+
+    def kernel_calls(self, layouts: dict) -> list:  # noqa: ARG002
+        from .perf_calls import KernelCall, merge
+        n, rows, blocks, a1, a2, b1, b2, c1, c2, aux = self._job()
+        return merge([KernelCall.of("RowOpsKernel", op=self.opword, n=n, rows=rows, blocks=blocks, a_s1=a1,
+                                    a_s2=a2, b_s1=b1, b_s2=b2, c_s1=c1, c_s2=c2, aux=aux, win_lo=0,
+                                    win_hi=NO_WINDOW) for _ in range(self.KV)])
+
+    def describe(self) -> str:
+        return (f"{self.KV} groups x {self.G} heads x {self.T} rows -> [{self.T}][{self.H * self.HD}] on "
+                f"RowOpsKernel (int8: a byte TRANSPOSE of one-row tiles per group)")
+
+    def emit_comment(self) -> str:
+        return (f"    /* [{self.index}] LlmAttnMerge({', '.join(t.onnx_name for t in self.inputs[:self.KV])}) -> "
+                f"{self.output.onnx_name}  {self.describe()} */")
+
+    def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
+        n, rows, blocks, a1, a2, b1, b2, c1, c2, aux = self._job()
+        lines = []
+        for g in range(self.KV):
+            if g:
+                lines.append("    kernel_wait(KERNEL_ROWOPS);")
+            lines.append(self.call(self.inputs[g].c_name, 0, "NULL", 0, self.output.c_name, g * self.G * self.HD,
+                                   "NULL", self.opword, n, rows, blocks, a1, a2, b1, b2, c1, c2, 0, aux, 0, 0,
+                                   NO_WINDOW))
+        return "\n".join(lines)
+
+    def reference(self, ins, dtype):  # noqa: ARG002
+        T, H, KV, HD, G = self.T, self.H, self.KV, self.HD, self.G
+        raw = np.zeros((T, H, HD))
+        for g in range(KV):
+            o = np.asarray(ins[g], np.float64).reshape(G, T, HD)
+            for hh in range(G):
+                raw[:, g * G + hh] = o[hh]
+        f = self.output.exp_channels(self.F).astype(np.float64)
+        return raw.reshape(T, H * HD) / np.power(2.0, f)[None, :]
+
+
+def from_llm_attn_merge8(host, tensors) -> AttnMerge8RoNode:
+    """The 8-bit prefill's merge (``host``: the LlmAttnMergeNode it replaces)."""
+    from . import platform_config
+    node = host.onnx_node
+    _require(platform_config.kernel_flag("rowops", "i8", False) and enabled(), node,
+             "an int8 merge needs the 8-bit row-ops unit (kernels.rowops.i8)")
+    _require(host.R == 1 and host.HD % 16 == 0 and host.HD <= 1024, node,
+             "an int8 merge: no row splits, head_dim a multiple of 16 (16-byte granules), at most 1024")
+    tb = tables_tensor(tensors)
+    return AttnMerge8RoNode(onnx_node=node, inputs=list(host.inputs) + [tb], output=host.output, index=host.index,
+                            align_elems=host.align_elems, F=host.F, T=host.T, H=host.H, KV=host.KV, HD=host.HD)
 
 
 # ------------------------------------------------------------------ #

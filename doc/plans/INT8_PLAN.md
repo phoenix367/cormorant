@@ -2011,8 +2011,9 @@ models, Δ against the original float:
 |---|---:|---:|---:|---:|---:|
 | 135M `…+i8a16` | 18.267 | +0.61 % | 0.945 | 0.010 | 4/12 |
 | **135M `…+i8a16+i8r1+i8p16`** | **18.256** | **+0.58 %** | **0.941** | **0.010** | **4/12** |
+| **360M `…+i8a16+i8r1+i8p16`** | **13.859** | **+0.44 %** | **0.940** | **0.014** | **4/12** |
 
-The attention as the kernels compute it costs nothing.  `…+i8a16+i8r1+i8p16` is the
+The attention as the kernels compute it costs nothing (360M `…+i8a16`: 13.856, +0.42 %).  `…+i8a16+i8r1+i8p16` is the
 8-bit LLM's policy.
 
 **Step 3, the plan: the decode entry first** (the maintainer's choice), then the prefill.
@@ -2090,8 +2091,30 @@ The decode step on the 8-bit platform, node by node:
   - the simulation equals the study bit for bit over 8 greedy decode steps after the
     study's prefill of the `factual` prompt (37 tokens);
   - the generated C on the software kernels equals the simulation.
-- **Next:** the prefill entries (the linears' weights in one layout shared with the
-  decode GEMVs), then the library (`generate_llm_project.py`) and its gates.
+
+**Step 3, the prefill entries (2026-11-25).**
+- **The prep with T rows:**
+  - at the first layer the q staging rows are zeroed (a COPY of their int8 rows as
+    int16 pairs);
+  - the q image is one byte TRANSPOSE of 8-row tiles per group;
+  - the cache rows go in at the runtime pos, as in decode.
+- **q·Kᵀ** is unchanged: a pixel's δ is its head's.
+- **The softmax** runs on VectorOPKernel8's unit (column mode), P at 2^-14 (`smx_cfg`'s
+  f_p field).
+- **P·V** is one W8A16 GEMM per group: B row-major, G·T rows, into `o_g [G][T][HD]`.
+- **The merge is a row-ops node** (`AttnMerge8RoNode`).  For T > 1 a group's rows are
+  not contiguous in `pv`; the int16 design writes them through ConvKernel's y channel
+  pattern, which MatmulKernel8 does not have.  So per group one byte TRANSPOSE of one-row
+  tiles moves them.
+- **Gates:**
+  - **tiny** (`test/test_attn8.py`): a session of the entries (prefills of one and two
+    chunks, the head, six decode steps) equals the study bit for bit; the prefill entry's
+    C equals the simulation;
+  - **SmolLM2-135M:** sessions of the `factual` and `code` prompts (37 / 42 tokens: three
+    chunks over buckets 16 / 64, then 8 greedy decode steps) equal the study bit for bit;
+    the 64-row prefill entry's C equals the simulation.
+- **Next:** the library (`generate_llm_project.py` on the 8-bit platform: one layout per
+  weight across the decode GEMVs and the prefill GEMMs) and its gates, then the board.
 
 ## Sources
 
