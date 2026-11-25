@@ -36,7 +36,13 @@ products keep |S1| <= 260 096 < 2^(FIELD-1) and both sums are recovered exactly
 (``unpack``).
 
 **W8A16.**  ``matmul_w8a16``: an int16 input times int8 weights, one product per DSP — for a
-layer whose input needs 16 bits while its weight bytes matter (the LM head).
+layer whose input needs 16 bits while its weight bytes matter (the LM head; every LLM linear,
+INT8_PLAN §10.9).  MatmulKernel8's int16 A and ConvKernel8's int16 conv weights (P4, §11.5)
+read the operand as ``w16_operand`` does (``clamp=True``): saturated to [-W16_HI, W16_HI]
+(W16_HI = 32 639) and a low byte 0x80 read one higher, so its two planes
+``w16_planes`` — x = hi 2^8 + lo — both lie in [-127, 127], the packed DSP pair's range (the
+upper slot's w1 2^19 + w0 must fit the 27-bit pre-adder).  ConvKernel8's int16 x keeps the
+full range (its 9-bit patch lanes).
 
 **Unsigned tensors.**  A static post-ReLU tensor holds u in [0, 255] stored as
 q = u - 128; the consumer adds 128 * sum_k w[k][n] to its accumulator (in the
@@ -255,14 +261,35 @@ def matmul(xq, f_x: int, xd, wq, f_w, block: int = BLOCK, dmax: int = DELTA_MAX,
     return wrap(acc, acc_bits), g
 
 
+W16_HI = 32639              # the W8A16 int16 operand's bound (INT8_PLAN §11.5): |hi| <= 127
+
+
+def w16_operand(x16) -> np.ndarray:
+    """The W8A16 int16 operand as MatmulKernel8's A and ConvKernel8's int16 conv weights read
+    it (INT8_PLAN §11.5): saturated to [-W16_HI, W16_HI], then a low byte 0x80 read one
+    higher (int64).  Its planes (w16_planes) then lie in [-127, 127]."""
+    c = np.clip(np.asarray(x16, dtype=np.int64), -W16_HI, W16_HI)
+    return c + ((c & 0xFF) == 0x80)
+
+
+def w16_planes(x16) -> Tuple[np.ndarray, np.ndarray]:
+    """(hi, lo) of an operand read by w16_operand: x = hi 2^8 + lo, both in [-127, 127] —
+    ConvKernel8's two int16-weight sweeps (P4: hi at the code 15 - δ, lo at 7 - δ)."""
+    x = w16_operand(x16)
+    hi = (x + 128) >> 8
+    return hi, x - (hi << 8)
+
+
 def matmul_w8a16(x16, f_x: int, wq, f_w, bias_acc=None,
-                 acc_bits: int = ACC_BITS) -> Tuple[np.ndarray, np.ndarray]:
+                 acc_bits: int = ACC_BITS, clamp: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     """The W8A16 mode (INT8_PLAN §9.5): an int16 input at one exponent f_x times int8 weights at
     the per-column exponents f_w — one product per DSP48E2 (int16 on the 18-bit port, int8 on the
     27-bit one), no blocks, no packing.  For the layers whose input 8 bits cost too much while
     their weights' bytes are what matters (the LM head: a bandwidth-bound GEMV in decode).
-    Returns (acc, g): value = acc * 2^-g, g = f_x + f_w; exact (|x * w| < 2^22, K < 2^31)."""
-    x16 = np.asarray(x16, dtype=np.int64)
+    Returns (acc, g): value = acc * 2^-g, g = f_x + f_w; exact (|x * w| < 2^22, K < 2^31).
+    ``clamp``: the int16 input read by w16_operand first (MatmulKernel8's A, ConvKernel8's
+    int16 conv weights; ConvKernel8's int16 x: the full range)."""
+    x16 = w16_operand(x16) if clamp else np.asarray(x16, dtype=np.int64)
     wq = np.asarray(wq, dtype=np.int64)
     if x16.shape[-1] != wq.shape[0]:
         raise ValueError(f"K mismatch: x {x16.shape[-1]}, w {wq.shape[0]}")

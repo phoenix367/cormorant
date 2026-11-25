@@ -488,8 +488,11 @@ static inline void XMatmulkernel8_Start(XMatmulkernel8 *t)
         for (r = 0; r < t->n; r++) {
             const uint8_t *arow = a0 + (size_t)ab * r * t->k;
             for (kk = 0; kk < k; kk++) {
-                if (af == 2) xs[kk] = (int16_t)(arow[2 * kk] | (arow[2 * kk + 1] << 8));
-                else {
+                if (af == 2) {                    /* int16, read as int8_spec.w16_operand */
+                    int64_t v = (int16_t)(arow[2 * kk] | (arow[2 * kk + 1] << 8));
+                    v = v > 32639 ? 32639 : v < -32639 ? -32639 : v;
+                    xs[kk] = (v & 0xFF) == 0x80 ? v + 1 : v;
+                } else {
                     int dl = af == 1 ? (d0[(size_t)r * (t->k / 32u) + kk / 32u] & 7) : 0;
                     xs[kk] = (int64_t)(int8_t)arow[kk] * ((int64_t)1 << (7 - dl));
                 }

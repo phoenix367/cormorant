@@ -97,7 +97,7 @@ all 128-bit).
 
 **Arithmetic:**
 
-    x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16)
+    x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  min(x, 32 639)  (int16)
     acc = bias + Σ_k x'[k] · w[k][n]      (40 bits, wrapping: int8_spec.ACC_BITS)
     C   = sat(rne(acc / 2^s))             (round half to even; int8 or int16)
 
@@ -130,7 +130,8 @@ The int16 kernel's structure ([MATMUL_RTL_KERNEL](MATMUL_RTL_KERNEL.md)
 - **A writer (`m8_awr`).**
   - A δ beat writes 16 block shifts into the row's table (2 rows × 128 blocks per port).
   - An int8 A beat becomes two 16-bit panel words, x · 2^(7 − δ), in two cycles.
-  - An int16 beat becomes one word.
+  - An int16 beat becomes one word, each element saturated at 32 639 (`int8_spec.W16_HI`:
+    the W8A16 operand's rule, which ConvKernel8's int16 conv weights need, INT8_PLAN §11.5).
   - So the A panel holds 16-bit words, as the int16 kernel's does, and the x
     prefetcher's K-index formulas are unchanged.
   - A run's last beat holds the writer until its panel is announced (`lastpend`):

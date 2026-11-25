@@ -269,6 +269,28 @@ class TestW8A16(unittest.TestCase):
         np.testing.assert_array_equal(g, 9 + f_w)
         self.assertLess(np.abs(acc).max(), 2 ** (s8.ACC_BITS - 1))
 
+    def test_operand(self):
+        """The 8-bit kernels' W8A16 operand (MatmulKernel8's A, ConvKernel8's int16 conv
+        weights, INT8_PLAN §11.5): saturated to +-W16_HI and a low byte 0x80 read one higher,
+        so both planes x = hi 2^8 + lo lie in [-127, 127] — every int16 checked."""
+        self.assertEqual(s8.W16_HI, 127 * 256 + 127)
+        x = np.arange(-32768, 32768)
+        op = s8.w16_operand(x)
+        hi, lo = s8.w16_planes(x)
+        np.testing.assert_array_equal(hi * 256 + lo, op)
+        self.assertEqual((int(hi.min()), int(hi.max()), int(lo.min()), int(lo.max())), (-127, 127, -127, 127))
+        moved = op != x
+        self.assertTrue(((x[moved] > s8.W16_HI) | (x[moved] < -s8.W16_HI) | ((x[moved] & 0xFF) == 0x80)).all())
+        self.assertLessEqual(int(np.abs(op[np.abs(x) <= s8.W16_HI] - x[np.abs(x) <= s8.W16_HI]).max()), 1)
+        np.testing.assert_array_equal(s8.w16_operand([-32768, 128, -128, 32640, 32767]),
+                                      [-32639, 129, -127, 32639, 32639])
+        wq = np.ones((5, 1), np.int64)
+        xs = np.array([[-32768, 128, -128, 32640, 32767]])
+        acc, _ = s8.matmul_w8a16(xs, 0, wq, [0], clamp=True)
+        self.assertEqual(int(acc[0, 0]), -32639 + 129 - 127 + 32639 + 32639)
+        acc, _ = s8.matmul_w8a16(xs, 0, wq, [0])               # ConvKernel8's int16 x: the full range
+        self.assertEqual(int(acc[0, 0]), int(xs.sum()))
+
 
 class TestPackedPair(unittest.TestCase):
 

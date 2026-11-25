@@ -10,7 +10,9 @@
 //     a table per row;
 //   * int8 A beats (16 elements): two panel words, x · 2^(7 - δ) with δ the
 //     element's block shift (0 for a static A), in two cycles;
-//   * int16 A beats (8 elements, W8A16): one panel word, unchanged.
+//   * int16 A beats (8 elements, W8A16): one panel word, each element read as
+//     int8_spec.w16_operand reads it — saturated to [-32 639, 32 639], a low byte
+//     0x80 one higher (the W8A16 operand's rule, INT8_PLAN §11.5).
 //
 // Panel word i of a row (elements 8i..8i+7, never straddling a K block of
 // 16 << lk elements) goes, as in MatmulKernel's A writer, to
@@ -113,13 +115,20 @@ module m8_awr
   assign emit_last = h_done && !h_dl && h_last;   // the A run's (or marker's) last word
   assign wi        = cfg.a16 ? {1'b0, h_beat} : {h_beat, hh};
   logic [BW-1:0] w8;          // the half's 8 int8 elements, x · 2^(7 - δ)
+  logic [BW-1:0] w16;         // the beat's 8 int16 elements as the W8A16 operand
   always_comb begin
     for (int i = 0; i < EA; i++) begin
       logic signed [15:0] x;
       x = 16'(signed'(h_data[(8*hh + i) * 8 +: 8]));
       w8[i*16 +: 16] = 16'(x <<< (3'd7 - h_d));
     end
-    wd = cfg.a16 ? h_data : w8;
+    for (int i = 0; i < BW / 16; i++) begin
+      logic signed [15:0] v, c;
+      v = signed'(h_data[i*16 +: 16]);
+      c = (v > 16'sd32639) ? 16'sd32639 : (v < -16'sd32639) ? -16'sd32639 : v;
+      w16[i*16 +: 16] = (c[7:0] == 8'h80) ? c + 16'sd1 : c;
+    end
+    wd = cfg.a16 ? w16 : w8;
   end
 
   // The panel is only announced once its last write (registered below) has

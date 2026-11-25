@@ -123,7 +123,7 @@ class TestI8Policy(unittest.TestCase):
         e16 = int(np.asarray(m.Eh("xf", sc.L, wq.shape[0])).min())
         x = np.rint(rng.normal(size=(4, wq.shape[0])) * 2.0 ** e16) / 2.0 ** e16
         y = m.lin(x, sc.L, "lm")
-        acc, g = s8.matmul_w8a16(np.rint(x * 2.0 ** e16).astype(np.int64), e16, wq, fw)
+        acc, g = s8.matmul_w8a16(np.rint(x * 2.0 ** e16).astype(np.int64), e16, wq, fw, clamp=True)
         eo = m.Eh("logits", sc.L, wq.shape[1])
         np.testing.assert_array_equal(y, s8.requant(acc, g, eo, -32768, 32767) / 2.0 ** eo)
 

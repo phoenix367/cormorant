@@ -2189,6 +2189,49 @@ rates):
     spread of fw − f_out within δ (≤ 7: SmolLM2-135M / 360M and SmolVLM's vision fit with
     no margin).
 
+### 11.5 P4: the prefill linears on ConvKernel8 (2026-11-25)
+
+The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
+
+**The W8A16 operand's rule** (the maintainer's choices: in the kernels; then the low byte).
+- **Why:** P4's int16 conv weights are split into two int8 planes, `w = hi · 2^8 + lo`, that
+  ride the packed DSP pair.  §10.9 checked the field sums but not the pre-adder: the pair's
+  word `w1 · 2^19 + w0` must fit 27 bits, so the upper slot `w1` takes [−127, 127] only
+  (−128 beside a negative `w0` overflows).  That is why every ConvKernel8 conv weight is
+  [−127, 127].  The lo plane would need all 256 residues of `w mod 256`.
+- **The rule** (`int8_spec.w16_operand`): the int16 operand is saturated to [−32 639,
+  32 639] and a low byte 0x80 is read one higher; then both planes
+  (`int8_spec.w16_planes`) lie in [−127, 127].
+  - It applies to MatmulKernel8's int16 A and ConvKernel8's int16 conv weights, whatever
+    wrote them; ConvKernel8's int16 x keeps the full range (its 9-bit patch lanes).
+  - It moves values within 0.4 % of int16 saturation, and 1 LSB on 1/256 of the others.
+  - In the kernels, so the producers (the row-ops unit, the host ops, VectorOP) stay as
+    they are for every model, and a token's linears compute the same in decode (GEMV) and
+    prefill (P4).
+- **The alternative measured: P3 with an image geometry.**  ConvKernel8's int16-x mode
+  unswapped, in Verilator with ideal memory: 1 × 2 / 1 × 4 images 232 / 252 MAC/cycle,
+  K = 1536 254, a 4 × 1 image over 64-token rows 238.
+  - It is as fast as P4, exact, with no RTL change.
+  - But its LLM weight becomes ConvKernel8's output-channel-major conv weight, which the
+    decode GEMV cannot read: a second copy of every linear weight (135M's pool 169 →
+    about 316 MiB), plus row-ops transposes around every linear.
+  - Not taken: P4 keeps one copy (the decode GEMV's image is P4's x).
+- **The study** (`llm_study.py` `i8a16`): the linears' int16 inputs go through
+  `w16_operand`.  An o projection whose input P·V wrote as int8 now takes the int8 path,
+  as MatmulKernel8 reads it: as a W8A16 operand that int8 times 2^7 has a low byte 0x80
+  whenever it is odd.
+
+**Sub-steps:**
+1. the rule: `int8_spec`, MatmulKernel8's A writer, its oracle and fixtures, the
+   scheduler's and the study's W8A16 (done 2026-11-25);
+2. ConvKernel8's int16-weight mode: the weight loader's planes and clamp, two sweeps
+   per channel tile with codes `7 − δ` and `15 − δ`, the one-hot grown to 16 bits; the
+   oracle, fixtures, random jobs, timing;
+3. the scheduler: the prefill linears in swapped roles on ConvKernel8 (the activation the
+   int16 conv weight, the LLM weight the blocked int8 x with its δ per feature, one
+   record shift), sharing the decode GEMV's weight bytes where the image allows;
+4. the block design, then the board (`llm_board.py`).
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

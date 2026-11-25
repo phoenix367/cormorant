@@ -8,7 +8,7 @@
 // RTL against it, and it against the fixtures that scripts/gen_fixtures.py
 // writes from the Python specification.
 //
-//   x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  x  (int16)
+//   x'  = x · 2^(7 − δ)  (blocked int8)  |  x · 2^7  (static int8)  |  w16(x)  (int16: int8_spec.w16_operand)
 //   acc = bias + Σ_k x'[k] · w[k][n]      (40 bits, wrapping)
 //   C   = sat(rne(acc / 2^s))             (int8 or int16)
 // ---------------------------------------------------------------------------
@@ -57,6 +57,13 @@ inline int64_t m8_wrap40(int64_t v) {
 }
 
 // round half to even of v / 2^s, s >= 0 (int8_spec.rne_shr)
+// The W8A16 int16 operand (int8_spec.w16_operand, INT8_PLAN §11.5): saturated to
+// [-32639, 32639], a low byte 0x80 read one higher.
+inline int64_t m8_w16(int64_t v) {
+  v = v > 32639 ? 32639 : v < -32639 ? -32639 : v;
+  return (v & 0xFF) == 0x80 ? v + 1 : v;
+}
+
 inline int64_t m8_rne_shr(int64_t v, int s) {
   if (s == 0) return v;
   const int64_t fl = v >> s;                       // arithmetic: floor
@@ -89,6 +96,7 @@ void m8_reference(Mem& mem, const M8Job& t, std::vector<int32_t>& out) {
         for (uint32_t kk = 0; kk < k; kk++) {
           if (af == 2) {
             xs[kk] = (int16_t)(mem.rd8(arow + 2 * kk) | (mem.rd8(arow + 2 * kk + 1) << 8));
+            xs[kk] = m8_w16(xs[kk]);                       // int8_spec.w16_operand (INT8_PLAN §11.5)
           } else {
             const int dl = (af == 1) ? (mem.rd8(d0 + (uint64_t)r * (t.k / 32) + kk / 32) & 7) : 0;
             xs[kk] = (int64_t)(int8_t)mem.rd8(arow + kk) * ((int64_t)1 << (7 - dl));

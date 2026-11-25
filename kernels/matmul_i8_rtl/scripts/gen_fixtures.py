@@ -104,7 +104,7 @@ def slice_from_floats(rng, n, k, m, afmt, c16, unsigned=False, bias=True, scale=
     if afmt == AF_I16:
         f_x = s8.base_exponent(amax) + 8                   # int16 at 8 bits finer
         s.x = np.clip(s8.rne_float(x * 2.0 ** f_x), -32768, 32767)
-        acc0, g = s8.matmul_w8a16(s.x, f_x, s.wq, f_w)
+        acc0, g = s8.matmul_w8a16(s.x, f_x, s.wq, f_w, clamp=True)
         xv = s.x * 2.0 ** -f_x
     elif afmt == AF_I8B:
         f_x = s8.base_exponent(amax)
@@ -147,7 +147,7 @@ def slice_raw(rng, n, k, m, afmt, c16, shifts=None, ties=False):
     s.wq = rng.integers(-127, 128, size=(k, m))
     if afmt == AF_I16:
         s.x = rng.integers(-32768, 32768, size=(n, k))
-        acc0, _ = s8.matmul_w8a16(s.x, 0, s.wq, np.zeros(m, dtype=np.int64))
+        acc0, _ = s8.matmul_w8a16(s.x, 0, s.wq, np.zeros(m, dtype=np.int64), clamp=True)
     else:
         s.x = rng.integers(-128, 128, size=(n, k))
         if ties:
@@ -187,7 +187,7 @@ def build(rng):
                     s.bias, s.shift = sl[0].bias, sl[0].shift
                 # recompute C with the shared operands
                 if afmt == AF_I16:
-                    acc0, _ = s8.matmul_w8a16(s.x, 0, s.wq, np.zeros(m, dtype=np.int64))
+                    acc0, _ = s8.matmul_w8a16(s.x, 0, s.wq, np.zeros(m, dtype=np.int64), clamp=True)
                 elif afmt == AF_I8B:
                     acc0, _ = s8.matmul(s.x, 0, s.d, s.wq, np.zeros(m, dtype=np.int64))
                 else:

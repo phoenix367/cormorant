@@ -77,7 +77,7 @@ class TestMatmul8(unittest.TestCase):
             x16 = rng.integers(-32768, 32768, (*batch, n, k))
             got = CodeGenerator(g, model_path="t.onnx").simulate({"A": x16 / 2.0 ** 10})["Y"]
             wq, fw = s8.encode_weights(w.astype(np.float64), axis=1)
-            acc, gg = s8.matmul_w8a16(x16.reshape(-1, k), 10, np.asarray(wq), np.asarray(fw))
+            acc, gg = s8.matmul_w8a16(x16.reshape(-1, k), 10, np.asarray(wq), np.asarray(fw), clamp=True)
             want = s8.requant(acc, gg[None, :], fo[None, :], -32768, 32767) / 2.0 ** fo[None, :]
             np.testing.assert_array_equal(np.asarray(got).reshape(-1, m), want)
 

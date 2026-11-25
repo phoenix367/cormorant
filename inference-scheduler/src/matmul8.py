@@ -7,8 +7,9 @@ the contract doc/kernels/MATMUL_I8_RTL_KERNEL.md).
 
 Every MatMul with a constant B runs there:
 
-    A   int16 at ONE exponent e (W8A16: the producer's int16 as it is, the 8-bit
-        LLM dataflow, §10.9), or int8 static at e (``dma: "i8"``: x' = x 2^7)
+    A   int16 at ONE exponent e (W8A16: the producer's int16, saturated at
+        int8_spec.W16_HI = 32 639, §10.9 / §11.5), or int8 static at e (``dma: "i8"``:
+        x' = x 2^7)
     B   int8 in [-127, 127] at a power-of-two exponent per output column
         (int8_spec.encode_weights: the least squared error of three candidates)
     acc = sum_k A'[k] B[k][j]            exact, wrapping at 40 bits; the grid
@@ -169,7 +170,8 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
 
 def simulate(sn, a: np.ndarray) -> np.ndarray:
     """The kernel's C values for A values ``a`` (float64, on A's exponent grid):
-    x = A * 2^e exactly, acc = x' @ wq wrapped at 40 bits (int8_spec.matmul_w8a16,
+    x = A * 2^e exactly (an int16 A saturated at int8_spec.W16_HI), acc = x' @ wq wrapped at
+    40 bits (int8_spec.matmul_w8a16,
     or int8_spec.matmul for an int8 A), C = sat(rne(acc / 2^s)) * 2^-f_out
     (int8_spec.requant: int16, or int8 in [-128, 127])."""
     s8 = _s8
@@ -183,7 +185,7 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     if getattr(sn, "mm8_a8", False):
         acc, g = s8.matmul(x.astype(np.int64).reshape(-1, sn.k), e, 0, wq.astype(np.int64), fw)
     else:
-        acc, g = s8.matmul_w8a16(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw)
+        acc, g = s8.matmul_w8a16(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw, clamp=True)
     fo = sn.output.exp_channels(8).astype(np.int64)
     lo, hi = (-128, 127) if sn.output.dma == "i8" else (-32768, 32767)
     r = s8.requant(acc, g[None, :], fo[None, :], lo, hi)

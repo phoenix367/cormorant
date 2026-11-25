@@ -267,7 +267,7 @@ class LlmAttnPV8Node(LlmKernelNode):
         g, HD = self.group, self.HD
         P = np.rint(np.asarray(ins[0], np.float64)[:, :keys]).astype(np.int64)           # raw at 2^-fp
         V = np.rint(np.asarray(ins[1], np.float64)[:keys, g * HD:(g + 1) * HD] * 2.0 ** self.fv8)
-        acc, gg = _s8.matmul_w8a16(P, self.fp, V.astype(np.int64), np.full(HD, self.fv8))
+        acc, gg = _s8.matmul_w8a16(P, self.fp, V.astype(np.int64), np.full(HD, self.fv8), clamp=True)
         return _s8.requant(acc, gg[None, :], self.fo).astype(np.float64)
 
 

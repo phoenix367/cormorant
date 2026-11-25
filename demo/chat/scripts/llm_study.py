@@ -850,17 +850,20 @@ class Model:
         K = wq.shape[0]
         if self.i8_pt and self.phase == "prefill" and key != "lm":
             return self.lin8_pt(x, l, key, ci, co)
-        if self.i8_a16 and key != "lm":
+        if self.i8_a16 and key != "lm" and not (key == "o" and self.i8_attn and ("pv8", l) in self.fmt):
             # W8A16 (§10.9): the producer writes int16 at one exponent (a class with several
-            # takes its coarsest), the kernel multiplies it as it is
+            # takes its coarsest), the kernel multiplies it as it is (an o projection whose
+            # input P.V wrote as int8 reads it as int8: below)
             e16 = int(np.asarray(self.Ev(ci, l, K)).min())
             x16 = np.clip(np.rint(x * p2(e16)), I16_LO, I16_HI).astype(np.int64)
-            acc, g = s8.matmul_w8a16(x16, e16, wq, fw, acc_bits=63)
+            # the 8-bit kernels read it saturated at W16_HI (INT8_PLAN §11.5)
+            acc, g = s8.matmul_w8a16(x16, e16, wq, fw, acc_bits=63, clamp=True)
             return self.out16(acc, g, co, l)
         if key == "lm" and self.i8_head_a16:              # W8A16: the int16 input as it is
             e16 = int(np.asarray(self.Ev(ci, l, K)).min())
             assert (self.Ev(ci, l, K) == e16).all(), "the W8A16 input has one exponent"
-            acc, g = s8.matmul_w8a16(np.rint(x * p2(e16)).astype(np.int64), e16, wq, fw, acc_bits=63)
+            acc, g = s8.matmul_w8a16(np.rint(x * p2(e16)).astype(np.int64), e16, wq, fw, acc_bits=63,
+                                     clamp=True)
             return self.out16(acc, g, co, l)
         if key == "o" and self.i8_oblk:
             # blocks at the base pvb: P.V wrote them (attn8_head; the values re-derive the same
@@ -951,7 +954,7 @@ class Model:
         if self.i8_p16:
             # W8A16 on MatmulKernel8: the softmax's int16 P (2^-14) times the int8 V, exact
             A16 = np.rint(p * p2(self.P8_SRC)).astype(np.int64)
-            acc, g = s8.matmul_w8a16(A16, self.P8_SRC, v8, fv8, acc_bits=63)
+            acc, g = s8.matmul_w8a16(A16, self.P8_SRC, v8, fv8, acc_bits=63, clamp=True)
         else:
             pad = (-p.shape[1]) % s8.BLOCK
             A = np.rint(np.pad(p, ((0, 0), (0, pad))) * p2(self.P8_SRC)).astype(np.int64)
