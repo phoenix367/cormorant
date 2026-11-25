@@ -210,9 +210,11 @@ if(C8_RTL_VIVADO)
         COMMENT "ConvKernel8 RTL: Vivado OOC synthesis + P&R (${C8_RTL_PART}, ${C8_RTL_PERIOD} ns)"
         USES_TERMINAL VERBATIM)
 
+    # the MAC chains instantiate DSP48E2: elaborated against unisims_ver (+ glbl)
     add_custom_target(xsim_conv_i8_rtl
         COMMAND "${_c8_rtl_vivado_bin}/xvlog" -sv ${C8_RTL_SOURCES}
-        COMMAND "${_c8_rtl_vivado_bin}/xelab" -debug off ConvKernel8 -s cv8_elab
+        COMMAND "${_c8_rtl_vivado_bin}/xvlog" "${_c8_rtl_vivado_bin}/../data/verilog/src/glbl.v"
+        COMMAND "${_c8_rtl_vivado_bin}/xelab" -debug off --timescale 1ns/1ps -L unisims_ver ConvKernel8 glbl -s cv8_elab
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/xsim"
         COMMENT "ConvKernel8 RTL: xvlog / xelab"
         VERBATIM)

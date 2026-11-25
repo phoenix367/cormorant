@@ -155,6 +155,9 @@ module cv8_drain
   assign f_chunk_last_rd = f_seg_last_rd && f_last_ph && ({1'b0, f_gt} + {6'b0, f_gn} >= {1'b0, j.m_tiles}) &&
                            (f_seg0 + 13'(DSEG) >= f_runlen);
 
+  // the emitter's (below), declared before their use here (xsim)
+  logic        e_dc_done;
+  seg_t        es;
   always_ff @(posedge clk) begin
     if (rst) begin
       f_act   <= 1'b0;
@@ -261,10 +264,10 @@ module cv8_drain
     end
   end
 
-  assign d_free     = f_chunk_last_rd_d[3];
-  assign d_free_par = f_par_d[3];
   logic [3:0] f_chunk_last_rd_d;
   logic [3:0] f_par_d;
+  assign d_free     = f_chunk_last_rd_d[3];
+  assign d_free_par = f_par_d[3];
   always_ff @(posedge clk) begin
     if (rst) f_chunk_last_rd_d <= '0;
     else     f_chunk_last_rd_d <= {f_chunk_last_rd_d[2:0], f_chunk_last_rd};
@@ -604,13 +607,12 @@ module cv8_drain
 
   // ---- emitter --------------------------------------------------------------------
   logic        e_act;
-  seg_t        es;
   logic [4:0]  e_m1;
   logic [5:0]  e_j, e_nw;                  // word within the channel's run
   logic [31:0] e_e;                        // element offset of (channel e_m1, segment)
   logic [31:0] e_b;                        // its byte offset
   logic        e_go, e_runpush, e_dl;     // e_dl: this step is the channel's δ word
-  logic        e_dc, e_dc_done;            // a channel-blocked y: the segment's δ run (after its channels)
+  logic        e_dc;                       // a channel-blocked y: the segment's δ run (after its channels)
   logic        rd_v1, rd_v2, rd_v3, rd_dl1, rd_dl2, rd_dl3;
   logic [BW-1:0] dlw1, dlw2, dlw3;         // the δ word, rotated, beside the RAM read
   logic [3:0]  rd_rot1, rd_rot2, rd_rot3;

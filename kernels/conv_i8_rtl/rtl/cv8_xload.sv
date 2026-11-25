@@ -307,6 +307,7 @@ module cv8_xload
     for (int g = 0; g <= TIC / RBG; g++) rbw_data[g] <= rdata;
   end
 
+  logic        e_half, e_done;      // the emitter's (below): declared before this use (xsim)
   always_ff @(posedge clk) begin
     if (rst) begin
       d_q <= '0;
@@ -323,7 +324,6 @@ module cv8_xload
   // Two registered stages, which stall together: A takes the column's raw
   // values (16 int16 lanes, or 16 bytes and the column's δ), B (the output
   // register) the 9-bit lanes.
-  logic        e_half, e_done;
   logic [6:0]  e_i;
   logic [BW-1:0] rb_rd [TIC + 1];
   logic [TIC-1:0][15:0] e_raw;             // int16 lanes / int8 bytes (low half)
