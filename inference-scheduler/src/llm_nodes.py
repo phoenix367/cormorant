@@ -1253,6 +1253,9 @@ class LlmAttnConvNode(LlmKernelNode):
     def from_onnx_node(cls, node, tensors, index, align_elems, ctx: HostContext):
         from ._conv_hw_config import (CONV_MAX_ACC_PERSIST_ENTRIES, CONV_MAX_IN_CH,
                                       CONV_MAX_OUT_CH)
+        if int(_attrs(node).get("i8", 0)):       # the 8-bit platform's calls (src/attn8.py)
+            from . import attn8
+            return attn8.from_onnx_node(node, tensors, index, align_elems, ctx)
         ins = _llm_inputs(node, tensors)
         _require(len(ins) in (2, 4), node, "inputs: weight, x[, pos, n (may be empty: n = T)]")
         y = _resolve(tensors, node.output[0], node)
@@ -1615,6 +1618,8 @@ class LlmAttnMergeNode(LlmNode):
         once merged in place."""
         if self.patterned:
             return [(off, span) for off, _p, span in self.pattern_views()]
+        if self.output.dma == "i8":           # int8 (the 8-bit platform): bytes -> Data_t words
+            return [(off // 2, t.alloc_numel) for off, t in zip(self.view_offsets(), self.inputs, strict=True)]
         return [(off, t.numel) for off, t in zip(self.view_offsets(), self.inputs, strict=True)]
 
     @classmethod
@@ -1633,14 +1638,20 @@ class LlmAttnMergeNode(LlmNode):
         _require(list(y.shape) == [T, H * HD], node, f"output must be [{T}][{H * HD}]")
         sn = cls(onnx_node=node, inputs=list(ins), output=y, index=index,
                  align_elems=align_elems, T=T, H=H, KV=KV, HD=HD, R=R, F=ctx.frac_bits)
+        # int8 (the 8-bit platform's P.V outputs, src/attn8.py): merged in place only
+        # (CodeGenerator._merge_in_place; c_call copies Data_t words)
+        kind = "dma:i8" if y.dma == "i8" else None
         for t in ins + [y]:
-            sn._want(t, None, "tensor")
+            sn._want(t, kind, "tensor")
         return sn
 
     def describe(self):
         return f"{self.KV} groups x {self.H // self.KV} heads x {self.T} rows -> [{self.T}][{self.H * self.HD}]"
 
     def c_call(self, ins, out, scratch, direct, dtype):
+        if self.output.dma == "i8":
+            raise SchedulerError(f"LlmAttnMerge '{_label(self.onnx_node)}': an int8 merge runs in place only "
+                                 f"(its P.V outputs could not be views of '{self.output.onnx_name}')")
         if self.R == 1:
             return [
                 "{",

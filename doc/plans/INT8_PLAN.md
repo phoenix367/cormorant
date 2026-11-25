@@ -2010,10 +2010,88 @@ models, Δ against the original float:
 | | ppl | Δ | top-1 held-out | KL held-out | identical answers |
 |---|---:|---:|---:|---:|---:|
 | 135M `…+i8a16` | 18.267 | +0.61 % | 0.945 | 0.010 | 4/12 |
-| **135M `…+i8a16+i8r1+i8p16`** | **18.264** | **+0.59 %** | **0.941** | **0.010** | **2/12** |
+| **135M `…+i8a16+i8r1+i8p16`** | **18.256** | **+0.58 %** | **0.941** | **0.010** | **4/12** |
 
 The attention as the kernels compute it costs nothing.  `…+i8a16+i8r1+i8p16` is the
 8-bit LLM's policy.
+
+**Step 3, the plan: the decode entry first** (the maintainer's choice), then the prefill.
+The decode step on the 8-bit platform, node by node:
+- **RMSNorm, the residual adds, SiLU · up:** the row-ops unit's int16 ops (renamed).
+  The norm and SiLU · up outputs are at `I8Cal`'s one int16 exponent (`x`, `x2`, `a`).
+- **q / k / v, gate / up / down and the LM head:** W8A16 GEMVs on MatmulKernel8 (step
+  2.1).
+- **The attention prep on the unit (`drope`):**
+  - ROPE of q into the q image and of k into the K cache row, as `K_I8` at `q8` / `k8`;
+  - a COPY of v into the V cache as `K_I8` at `vc8`;
+  - the caches are int8 states (`dma: "i8"`, group-major).
+- **q·Kᵀ on ConvKernel8:**
+  - weights: the K cache rows, int8, a runtime operand;
+  - image: q, int8;
+  - one record per key; the key count is a runtime value.
+- **The softmax:** the host op (as in the int16 design's decode), P at 2^-14.
+- **P·V on MatmulKernel8:**
+  - A is P, int16; B is the group's V cache rows, int8 at a runtime k;
+  - C is o_proj's input, int8 at `pv8`.
+- **o_proj:** int8 A at `pv8` (as the study: P·V writes `pv8`, o_proj reads it exactly).
+
+**The scores' per-head shift.**
+- **The constraint:** ConvKernel8's output shift is per output channel (here: per key),
+  but the study's scores need `sh_h = f_q8[h] + 7 + f_k8[g] − f_s[h]`, which varies with
+  the head (a pixel of the call: q8 and s are per head).
+- **The q image is a blocked x instead of a static one:**
+  - its block shift δ is per (32 channels, pixel), i.e. per head: `δ_h = sh_h − S`
+    with `S = min_h sh_h`;
+  - the records' shift is S;
+  - the kernel's `rne(Σ q·k·2^(7−δ_h) / 2^S)` is the study's `rne(Σ q·k·2^7 / 2^sh_h)`,
+    exactly.
+- **The δ plane is a constant** (the exponents are static): `[ceil(HD/32)][G·T]` bytes per
+  group.  It needs `sh_h − S ≤ 7` within a group.
+
+**Sub-steps:**
+1. the frontend's 8-bit formats and int8 caches;
+2. the attention prep's int8 jobs;
+3. q·Kᵀ on ConvKernel8 with a runtime weight count;
+4. P·V on MatmulKernel8 with a runtime k;
+5. the gates: `llm_sched_check` (study == simulation) and `llm_host_emu` on a tiny Llama,
+   then SmolLM2-135M.
+
+**Step 3, the decode entry: sub-steps 1–4 and the tiny gates (2026-11-25).**
+- **The frontend** (`LlamaFrontend(i8=True)`, `src/llama.py`; it needs `drope` and the
+  FPGA decode attention, and refuses the prefill entries for now):
+  - the caches are int8 DMA states at `k8` / `vc8`; their sink rows are the int16 ones
+    rounded once to the int8 exponents, as the study's attention reads them;
+  - the staging rows, the q image, the P·V outputs and o_proj's input are int8; P is at
+    2^-14.
+- **The prep** (`AttnPrepRoNode.i8`):
+  - ROPE of q / k and the COPY of v as `K_I8`;
+  - the q image is one byte TRANSPOSE (R = G);
+  - the staging rows go into the caches as byte TRANSPOSEs of one-row tiles (the unit's
+    COPY reads no int8).
+- **`src/attn8.py`:**
+  - q·Kᵀ on ConvKernel8 (`LlmAttnScores8Node`, `run_conv8_at`): the blocked x with its
+    δ plane, as planned above;
+  - P·V on MatmulKernel8 (`LlmAttnPV8Node`, `run_matmul8_off`): one W8A16 call per KV
+    group of G rows (the GEMV path for G ≤ 4), writing its rows of the merged tensor in
+    place (the int8 views in Data_t words).
+- **The V cache rounds once.**  The study rounded v twice: first to the int16 V cache
+  exponent `vc`, which only the int16 P·V needs (p12), then to `vc8`.  With `i8r1` it now
+  rounds v once, as the unit's COPY does.  The 135M row above is re-measured so (with v
+  rounded twice: ppl 18.264, +0.59 %, 2/12 identical answers).
+- **Found on the way:** the DMA states' initial values were written as int16 (the
+  encoding and the group-major scatter).  An int8 state now gets an int8 image and a byte
+  scatter (`_state_scatter8`).
+- **Gates on the tiny Llama** (`test/test_attn8.py`):
+  - the simulation equals the study bit for bit over six decode steps whose caches the
+    study's prefill filled; the policy without `i8r1` differs by 0.3 to 0.85 in the logits;
+  - the generated C on the software kernels equals the simulation.
+- **Gates on SmolLM2-135M** (the fine-tuned checkpoint, `llm_study.py formats` of the
+  policy; the decode entry: 695 nodes):
+  - the simulation equals the study bit for bit over 8 greedy decode steps after the
+    study's prefill of the `factual` prompt (37 tokens);
+  - the generated C on the software kernels equals the simulation.
+- **Next:** the prefill entries (the linears' weights in one layout shared with the
+  decode GEMVs), then the library (`generate_llm_project.py`) and its gates.
 
 ## Sources
 

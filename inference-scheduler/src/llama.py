@@ -124,6 +124,23 @@ class Formats(ExponentTable):
         key = "vc" if f"vc@{li}" in self.exp else "v"
         return self.get(key, li, c.KV * c.HD)
 
+    # the 8-bit platform's classes (llm_study.I8Cal, doc/plans/INT8_PLAN.md §11.4 step 3)
+    def q8(self, li: int) -> np.ndarray:
+        """[H]: q's int8 exponent per head (RowOpsKernel8's ROPE output)."""
+        return self.heads("q8", li, self.cfg.H)
+
+    def k8(self, li: int) -> np.ndarray:
+        """[KV]: the int8 K cache's exponent per KV head."""
+        return self.heads("k8", li, self.cfg.KV)
+
+    def vc8(self, li: int) -> np.ndarray:
+        """[KV]: the int8 V cache's exponent per KV head."""
+        return self.heads("vc8", li, self.cfg.KV)
+
+    def pv8(self, li: int) -> int:
+        """P.V's int8 output exponent (o_proj's int8 input)."""
+        return int(self.get("pv8", li, 1)[0])
+
     def pv(self, li: int) -> np.ndarray:
         """P.V output exponent per channel of [H*HD]: f_p[h] + f_vc[g(h)] - F."""
         c = self.cfg
@@ -147,7 +164,7 @@ class LlamaFrontend(GraphBuilder):
                  decode_attn: str = "host",
                  qk_kw: Optional[int] = None, pv_kw: Optional[int] = None,
                  image_rows: int = 0, image_state: str = "vlm.img", vsmx: bool = False,
-                 rowops: bool = False, drope: bool = False, uprep: Optional[bool] = None):
+                 rowops: bool = False, drope: bool = False, uprep: Optional[bool] = None, i8: bool = False):
         # vsmx (policy pow2+sink+p12+vsmx, doc/plans/SOFTMAX_PLAN.md): the FPGA
         # prefill's softmax on VectorOPKernel's softmax unit (LlmAttnSoftmax
         # vsmx = 1, src/smx_nodes.py); decode steps keep the host softmax
@@ -179,6 +196,15 @@ class LlamaFrontend(GraphBuilder):
             raise ValueError(f"uprep: head_dim {cfg.HD} beyond the unit's ROPE segment (128)")
         if self.drope and not self.uprep:
             raise ValueError("drope needs the attention prep on the unit (uprep)")
+        # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's ...+i8a16+i8r1+i8p16,
+        # doc/plans/INT8_PLAN.md §11.4 step 3): int8 caches, q, the scores' int8 operands on
+        # ConvKernel8, P.V on MatmulKernel8 into o_proj's int8 input, the linears W8A16 on
+        # MatmulKernel8 (src/matmul8.py); the decode step only for now
+        self.i8 = bool(i8)
+        if self.i8 and not (self.drope and decode_attn == "fpga"):
+            raise ValueError("i8 needs the decode attention on the FPGA with its prep on the unit (drope)")
+        if self.i8:
+            pv_kw = 1                                  # MatmulKernel8 reads the V cache rows as they are
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
         # LlmEmbed also reads image_state [image_rows][D] (float32 host state the
         # vision entry writes); ids V .. V + image_rows - 1 select its rows
@@ -241,6 +267,13 @@ class LlamaFrontend(GraphBuilder):
                          np.float64).reshape(-1)                      # [KV*HD]
         f = self.fmt.k_cache(li) if which == "k" else self.fmt.v_cache(li)
         init = np.zeros((self.C, c.KV * c.HD), np.float32)
+        if self.i8:
+            # the int8 caches: the sink row's int16 rounded once to the int8 exponents, as the
+            # study's attention reads the cache (llm_study.Model.attn8_head)
+            f8 = np.repeat(self.fmt.k8(li) if which == "k" else self.fmt.vc8(li), c.HD).astype(np.float64)
+            q = np.clip(np.rint(raw * np.power(2.0, f8 - f.astype(np.float64))), -127, 127)
+            init[0] = (q * np.power(2.0, -f8)).astype(np.float32)
+            return init
         init[0] = (raw * np.power(2.0, -f.astype(np.float64))).astype(np.float32)
         return init
 
@@ -318,8 +351,14 @@ class LlamaFrontend(GraphBuilder):
     def _caches(self, li):
         c, fm = self.cfg, self.fmt
         host = "i16" if self.prefill_attn == "host" else None
-        kc = self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=fm.k_cache(li), host=host, state=True)
-        vc = self._t(f"kv.v.l{li}", [self.C, c.KV * c.HD], exp=fm.v_cache(li), host=host, state=True)
+        if self.i8:                                    # int8 caches at the int8 exponents per KV head
+            kc = self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=np.repeat(fm.k8(li), c.HD), dma="i8",
+                         state=True)
+            vc = self._t(f"kv.v.l{li}", [self.C, c.KV * c.HD], exp=np.repeat(fm.vc8(li), c.HD), dma="i8",
+                         state=True)
+        else:
+            kc = self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=fm.k_cache(li), host=host, state=True)
+            vc = self._t(f"kv.v.l{li}", [self.C, c.KV * c.HD], exp=fm.v_cache(li), host=host, state=True)
         self._meta["layout"][kc] = [c.KV, c.HD]
         self._meta["layout"][vc] = [c.KV, c.HD] + ([self.pv_kw] if self.pv_kw > 1 else [])
         self._init(kc, self._cache_init(li, "k"))
@@ -341,21 +380,24 @@ class LlamaFrontend(GraphBuilder):
         # writes the q image at kw = 1 (its TRANSPOSE granules are one column)
         kw = 1 if self.uprep else self.choose_qk_kw(T)
         common = dict(num_heads=H, num_kv_heads=KV, head_dim=HD, key_quantum=16 * self.pv_kw)
-        qx = self._t(f"{e}.l{li}.qx", [KV, HD, G * T], exp=0)
+        i8 = {"dma": "i8"} if self.i8 else {}
+        if self.i8 and n:
+            raise ValueError("i8: the prefill entries are not supported yet (the decode step only)")
+        qx = self._t(f"{e}.l{li}.qx", [KV, HD, G * T], exp=0, **i8)
         prep_in = [q0, k0, v, pos, n, kc, vc] + list(rope_in)
         prep_attrs = {}
         if self.uprep and (n or self.drope):
             # the unit's jobs stage the rotated rows in DMA states of the entry
             # (rowops_nodes.AttnPrepRoNode); v is re-rounded only where the V
             # cache's exponents differ from the projection's
-            qs = self._t(f"{e}.ro.qs", [T, H * HD], exp=0, state=True)
-            ks = self._t(f"{e}.ro.ks", [T, KV * HD], exp=0, state=True)
+            qs = self._t(f"{e}.ro.qs", [T, H * HD], exp=0, state=True, **i8)
+            ks = self._t(f"{e}.ro.ks", [T, KV * HD], exp=0, state=True, **i8)
             self._init(qs, np.zeros((T, H * HD), np.float32))
             self._init(ks, np.zeros((T, KV * HD), np.float32))
             vs = ""
-            if not np.array_equal(np.broadcast_to(fm.v_cache(li), (KV * HD,)),
-                                  np.broadcast_to(fm.get("v", li, KV * HD), (KV * HD,))):
-                vs = self._t(f"{e}.ro.vs", [T, KV * HD], exp=0, state=True)
+            if self.i8 or not np.array_equal(np.broadcast_to(fm.v_cache(li), (KV * HD,)),
+                                             np.broadcast_to(fm.get("v", li, KV * HD), (KV * HD,))):
+                vs = self._t(f"{e}.ro.vs", [T, KV * HD], exp=0, state=True, **i8)
                 self._init(vs, np.zeros((T, KV * HD), np.float32))
             prep_in += [qs, ks, vs]
             # first: zero the q staging rows past n once per run (a decode step's one row is
@@ -366,14 +408,21 @@ class LlamaFrontend(GraphBuilder):
             # unit filled during the prefill — invalidate them first (§10.5)
             prep_attrs = dict(rowops_cache=1)
         self._node("LlmAttnPrep", prep_in, [qx], f"{e}.l{li}.attn_prep", domain=LLM_DOMAIN, qk_kw=kw,
-                   q_exp=[int(x) for x in fq], **common, **prep_attrs)
+                   q_exp=[int(x) for x in (fm.q8(li) if self.i8 else fq)], **common, **prep_attrs)
         s = [self._t(f"{e}.l{li}.s{g}", [self.C, G * T], exp=0) for g in range(KV)]
         p = [self._t(f"{e}.l{li}.p{g}", [G * T, self.C], exp=0) for g in range(KV)]
-        o = [self._t(f"{e}.l{li}.o{g}", [G * T, HD], exp=0) for g in range(KV)]
+        o = [self._t(f"{e}.l{li}.o{g}", [G * T, HD], exp=0, **i8) for g in range(KV)]
+        if self.i8:
+            # the study's attention (llm_study.Model.attn8_head): scores at f_s from q8 x k8, P at
+            # 2^-14 (P8_SRC), P.V into int8 at pv8
+            fp = np.full(H, 14, np.int64)
 
         def qk(g):
+            hs = slice(g * G, (g + 1) * G)
+            a8 = dict(i8=1, q8_exp=[int(x) for x in fm.q8(li)[hs]], k8_exp=int(fm.k8(li)[g]),
+                      s_exp=[int(x) for x in fs[hs]]) if self.i8 else {}
             self._node("LlmAttnScores", [kc, qx, pos, n], [s[g]], f"{e}.l{li}.qk{g}",
-                       domain=LLM_DOMAIN, group=g, qk_kw=kw, **common)
+                       domain=LLM_DOMAIN, group=g, qk_kw=kw, **common, **a8)
         if self.vsmx and n and T % 16:
             raise ValueError(f"vsmx: prefill rows {T} must be a multiple of 16 (the softmax "
                              f"unit's column blocks)")
@@ -391,12 +440,13 @@ class LlamaFrontend(GraphBuilder):
                        p_exp=[int(x) for x in fp[hs]], **common, **vsmx)
 
         def pv_(g):
+            a8 = dict(i8=1, p_exp=14, v8_exp=int(fm.vc8(li)[g]), o_exp=fm.pv8(li)) if self.i8 else {}
             self._node("LlmAttnPV", [p[g], vc, pos, n], [o[g]], f"{e}.l{li}.pv{g}",
-                       domain=LLM_DOMAIN, group=g, **common)
+                       domain=LLM_DOMAIN, group=g, **common, **a8)
         stage = {"qk": qk, "softmax": softmax, "pv": pv_}
         for st, g in group_order(KV, "ahead1"):
             stage[st](g)
-        pv = self._t(f"{e}.l{li}.pv", [T, H * HD], exp=fm.pv(li))
+        pv = self._t(f"{e}.l{li}.pv", [T, H * HD], exp=fm.pv8(li) if self.i8 else fm.pv(li), **i8)
         self._node("LlmAttnMerge", o, [pv], f"{e}.l{li}.attn_merge", domain=LLM_DOMAIN,
                    num_heads=H, num_kv_heads=KV, head_dim=HD)
         return pv

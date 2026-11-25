@@ -13,6 +13,7 @@ from ..nodes    import (ACT_NAMES, OP_NAMES, OP_SOFTMAX, ConvNode, MatmulConvNod
                         PoolNode, ScheduledNode, SchedulerError, SpaceToDepthNode)
 from ..host_nodes import (HOST_C_COMMON, HOST_C_HELPER_ORDER, HOST_C_POOL, ConcatNode, HostNode,
                           SliceNode, host_c_helper)
+from ..attn8 import LlmAttnPV8Node, LlmAttnScores8Node
 from ..llm_nodes import (LLM_C_DMA, RUNTIME_GROUPS, LlmAttnConvNode, LlmKernelNode, LlmNode,
                          llm_c_helpers, llm_ext_c_helpers)
 from ..vit_nodes import vit_c_helpers
@@ -45,13 +46,26 @@ static void _state_scatter(int16_t *dst, const int16_t *init, unsigned rows,
 }
 """
 
+# The same for an int8 state (the 8-bit platform's KV caches, dma i8; rows not interleaved).
+_STATE_SCATTER8_C = """/* A group-major int8 state [G][R][D] from its logical initial image [rows][G*D]. */
+static void _state_scatter8(int8_t *dst, const int8_t *init, unsigned rows,
+                            unsigned R, unsigned G, unsigned D)
+{
+    unsigned r, g;
+    for (r = 0u; r < rows; r++)
+        for (g = 0u; g < G; g++)
+            memcpy(dst + ((size_t)g * R + r) * D, init + ((size_t)r * G + g) * D, D);
+}
+"""
 
 
-def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
-    """run_matmul8() / run_matmul8_at(): MatmulKernel8 (the 8-bit platform,
-    src/matmul8.py, doc/kernels/MATMUL_I8_RTL_KERNEL.md).  B is int8 (its strides
-    in bytes), A / C int16 (their strides in elements), P the column records
-    {int32 bias, u8 shift} broadcast across the batch, no δ plane."""
+
+def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool, off: bool = False) -> str:
+    """run_matmul8() / run_matmul8_at() / run_matmul8_off(): MatmulKernel8 (the 8-bit
+    platform, src/matmul8.py, doc/kernels/MATMUL_I8_RTL_KERNEL.md).  B is int8 (its
+    strides in bytes), A / C int16 (their strides in elements), P the column records
+    {int32 bias, u8 shift} broadcast across the batch, no δ plane.  run_matmul8_off():
+    run_matmul8_at() without the wait (the 8-bit attention's P.V, src/attn8.py)."""
     def body(a: str, b: str, c: str) -> str:
         return (f"    XMatmulkernel8_Set_a(&{mm_var}, {a});\n"
                 f"    XMatmulkernel8_Set_b(&{mm_var}, {b});\n"
@@ -106,7 +120,50 @@ def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
                    "inference_buf_phys(c) + (uint64_t)c_off")
             + "    kernel_wait(KERNEL_MATMUL);\n"
             + "}\n")
+    if off:
+        out.append(
+            "/*\n"
+            " * run_matmul8_off() — run_matmul8() at byte offsets into a / b / c; NON-BLOCKING.\n"
+            " */\n"
+            "static void run_matmul8_off(\n"
+            "    inference_buf_t *a, unsigned a_off, inference_buf_t *b, unsigned b_off,\n"
+            "    inference_buf_t *c, unsigned c_off, inference_buf_t *p,\n"
+            "    uint32_t n, uint32_t k, uint32_t m, uint32_t batch,\n"
+            "    uint32_t a_stride, uint32_t b_stride, uint32_t c_stride,\n"
+            "    uint32_t b_packed, uint32_t gemv_kw, uint32_t fmt)\n"
+            "{\n"
+            + body("inference_buf_phys(a) + (uint64_t)a_off",
+                   "inference_buf_phys(b) + (uint64_t)b_off",
+                   "inference_buf_phys(c) + (uint64_t)c_off")
+            + "}\n")
     return "".join(out)
+
+
+def _run_conv8_at_helper(cv_var: str) -> str:
+    """run_conv8_at(): run_conv8() at byte offsets into x / w / y, with the δ plane d
+    of a blocked x (NULL: none) — the 8-bit attention's q.K^T (src/attn8.py).
+    NON-BLOCKING."""
+    regs = [("x", "inference_buf_phys(x) + (uint64_t)x_off"), ("weight", "inference_buf_phys(w) + (uint64_t)w_off"),
+            ("bias", "inference_buf_phys(p)"), ("y", "inference_buf_phys(y) + (uint64_t)y_off")]
+    regs += [(r, r) for r in ("batch", "in_ch", "in_h", "in_w", "out_ch", "out_h", "out_w", "kh", "kw",
+                              "stride_h", "stride_w", "dilation_h", "dilation_w", "pad_top", "pad_left",
+                              "is_depthwise", "fmt", "xpad")]
+    regs += [("has_bias", "1u"), ("y_cs", "0u"), ("y_cn", "0u"), ("y_gs", "0u"),
+             ("d", "d ? inference_buf_phys(d) : (uint64_t)0"), ("dy", "(uint64_t)0")]
+    body = "".join(f"    XConvkernel8_Set_{r}(&{cv_var}, {v});\n" for r, v in regs)
+    return ("/*\n"
+            " * run_conv8_at() — run_conv8() at byte offsets into x / w / y, d the δ plane of a\n"
+            " * blocked x (NULL: none); NON-BLOCKING.\n"
+            " */\n"
+            "static void run_conv8_at(\n"
+            "    inference_buf_t *x, unsigned x_off, inference_buf_t *w, unsigned w_off, inference_buf_t *p,\n"
+            "    inference_buf_t *y, unsigned y_off, inference_buf_t *d,\n"
+            "    uint32_t batch, uint32_t in_ch, uint32_t in_h, uint32_t in_w,\n"
+            "    uint32_t out_ch, uint32_t out_h, uint32_t out_w,\n"
+            "    uint32_t kh, uint32_t kw, uint32_t stride_h, uint32_t stride_w,\n"
+            "    uint32_t dilation_h, uint32_t dilation_w, uint32_t pad_top, uint32_t pad_left,\n"
+            "    uint32_t is_depthwise, uint32_t fmt, uint32_t xpad)\n"
+            "{\n" + body + f"    XConvkernel8_Start(&{cv_var});\n}}\n")
 
 
 def _run_conv8_helper(cv_var: str) -> str:
@@ -542,7 +599,7 @@ class _SourceMixin:
             nc, ch, st = o_io
             lines.append(f"        out = host_out({sn.output.c_name}, s_host_stage + {o_off}u,"
                          f" {nc}u, {ch}u, {st}u);")
-        ctype = {"i32": "int32_t", "f32": "float"}
+        ctype = {"i32": "int32_t", "f32": "float", "i8": "int8_t"}
         args = []
         for t in sn.inputs:
             if t.onnx_name in staged:
@@ -698,6 +755,8 @@ class _SourceMixin:
             # (the compact init loop references it for every group-major state)
             if any(t.group_layout for t in states):
                 lines.append(_STATE_SCATTER_C)
+            if any(t.group_layout and t.dma == "i8" for t in states):
+                lines.append(_STATE_SCATTER8_C)
 
         if self._host_nodes:
             n = self._host_stage_elems
@@ -729,7 +788,13 @@ class _SourceMixin:
             n = -(-n // row) * row
         if t.dma == "f32":
             raise SchedulerError(f"state '{t.onnx_name}': a float32 DMA state starts at zero")
-        if t.dma == "i32":
+        if t.dma == "i8" and t.group_kw != 1:
+            raise SchedulerError(f"state '{t.onnx_name}': an int8 state's rows are not interleaved")
+        if t.dma == "i8":                         # int8 bytes at the state's exponents
+            raw = np.clip(np.rint(v[:n] * 2.0 ** t.exp_full(self._dtype.frac_bits).reshape(-1)[:n]),
+                          -128, 127).astype(np.int64)
+            lits = [str(int(x)) for x in raw]
+        elif t.dma == "i32":
             raw = np.clip(np.rint(v[:n] * 2.0 ** t.exp_full(self._dtype.frac_bits).reshape(-1)[:n]),
                           -2147483648.0, 2147483647.0).astype(np.int32).view(np.int16)
             lits = [str(int(x)) for x in raw]
@@ -744,7 +809,7 @@ class _SourceMixin:
             from ..host_nodes import _c_float
             lits = [_c_float(float(x)) for x in v[:n]]
         rows = ",\n".join("    " + ", ".join(lits[i:i + 12]) for i in range(0, n, 12))
-        ctype = self._host_c_type(t) if t.is_host else "int16_t"
+        ctype = self._host_c_type(t) if t.is_host else "int8_t" if t.dma == "i8" else "int16_t"
         return (f"static const {ctype} _state_init_{t.c_name}[{n}] = {{\n"
                 f"{rows}\n}};  /* initial value of '{t.onnx_name}' (non-zero prefix) */", n)
 
@@ -1095,6 +1160,9 @@ class _SourceMixin:
                                for sn in nodes)
         need_run_matmul8_at = any(isinstance(sn, MatmulNode) and sn.k8 and sn.outer_count > 1
                                   for sn in nodes)
+        # the 8-bit attention (src/attn8.py): P.V on MatmulKernel8, q.K^T on ConvKernel8
+        need_run_matmul8_off = any(isinstance(sn, LlmAttnPV8Node) for sn in nodes)
+        need_run_conv8_at = any(isinstance(sn, LlmAttnScores8Node) for sn in nodes)
         need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.k8 for sn in nodes)
         need_run_matmul_at = any(
             isinstance(sn, MatmulNode) and not sn.k8 and sn.outer_count > 1
@@ -1114,7 +1182,8 @@ class _SourceMixin:
         need_run_conv_dw = any(isinstance(sn, ConvNode) and sn.sliced for sn in nodes)
         need_run_conv_at = any(
             (isinstance(sn, MatmulConvNode) and sn.calls > 1)
-            or (isinstance(sn, LlmAttnConvNode) and sn.y_pat is None) for sn in nodes
+            or (isinstance(sn, LlmAttnConvNode) and sn.y_pat is None and not isinstance(sn, LlmAttnScores8Node))
+            for sn in nodes
         )
         # run_conv_at_y: the P.V calls that write the merged tensor through the
         # y channel pattern (CodeGenerator._merge_in_place, RPU_PLAN §13.2)
@@ -1137,7 +1206,8 @@ class _SourceMixin:
         elif need_run_matmul:
             titles.append("run_matmul() — MatmulKernel dispatch helper")
         mm8_helpers = [n for n, need in (("run_matmul8()", need_run_matmul8),
-                                         ("run_matmul8_at()", need_run_matmul8_at)) if need]
+                                         ("run_matmul8_at()", need_run_matmul8_at),
+                                         ("run_matmul8_off()", need_run_matmul8_off)) if need]
         if mm8_helpers:
             titles.append(" / ".join(mm8_helpers) + " — MatmulKernel8 dispatch helper"
                           + ("s" if len(mm8_helpers) > 1 else ""))
@@ -1147,8 +1217,10 @@ class _SourceMixin:
         if conv_helpers:
             titles.append(" / ".join(conv_helpers) + " — ConvKernel dispatch helper"
                           + ("s" if len(conv_helpers) > 1 else ""))
-        if need_run_conv8:
-            titles.append("run_conv8() — ConvKernel8 dispatch helper")
+        if need_run_conv8 or need_run_conv8_at:
+            titles.append(" / ".join(n for n, need in (("run_conv8()", need_run_conv8),
+                                                       ("run_conv8_at()", need_run_conv8_at)) if need)
+                          + " — ConvKernel8 dispatch helper" + ("s" if need_run_conv8 and need_run_conv8_at else ""))
         if need_run_pool:
             titles.append("run_pool() — PoolingKernel dispatch helper")
         if need_run_rowops:
@@ -1466,8 +1538,9 @@ class _SourceMixin:
                 "}\n"
             )
 
-        if need_run_matmul8 or need_run_matmul8_at:
-            parts.append(_run_matmul8_helpers(mm_var, need_run_matmul8, need_run_matmul8_at))
+        if need_run_matmul8 or need_run_matmul8_at or need_run_matmul8_off:
+            parts.append(_run_matmul8_helpers(mm_var, need_run_matmul8, need_run_matmul8_at,
+                                              need_run_matmul8_off))
 
         if need_run_matmul_at:
             parts.append(
@@ -1521,6 +1594,8 @@ class _SourceMixin:
 
         if need_run_conv8:
             parts.append(_run_conv8_helper(conv_var))
+        if need_run_conv8_at:
+            parts.append(_run_conv8_at_helper(conv_var))
 
         if need_run_conv:
             parts.append(
@@ -2008,23 +2083,29 @@ class _SourceMixin:
         dma_states = self._dma_states
         if dma_states:
             rows = []
+            # int8 states (the 8-bit platform): byte images, the slot's element size eb
+            i8s = any(t.dma == "i8" for t in dma_states)
             for t in dma_states:
                 off, alloc = pool_map[t.onnx_name]
                 pre = self._state_init_prefix(t)
                 G, D = t.group_layout or (0, 0)
                 init = f"_state_init_{t.c_name}" if pre is not None else "NULL"
                 n_init = (pre[1] // (G * D) if G else pre[1]) if pre is not None else 0
+                eb = f", {1 if t.dma == 'i8' else 2}u" if i8s else ""
                 rows.append(f"    {{ &_s_buf_{t.c_name}, &{t.c_name}, {off}u, {alloc}u, {init},"
-                            f" {n_init}u, {t.shape[0]}u, {G}u, {D}u, {t.group_kw}u }},")
+                            f" {n_init}u, {t.shape[0]}u, {G}u, {D}u, {t.group_kw}u{eb} }},")
             slot_tables.append(
                 "typedef struct {\n"
                 "    inference_buf_t  *view;\n"
                 "    inference_buf_t **var;\n"
                 "    unsigned          off, count;\n"
-                "    const int16_t    *init;        /* logical non-zero prefix, or NULL */\n"
-                "    unsigned          n_init;      /* its rows (group-major) / elements */\n"
+                + ("    const void       *init;        /* logical non-zero prefix, or NULL */\n" if i8s else
+                   "    const int16_t    *init;        /* logical non-zero prefix, or NULL */\n")
+                + "    unsigned          n_init;      /* its rows (group-major) / elements */\n"
                 "    unsigned          R, G, D, K;  /* group-major [G][R][D] (rows x K); G = 0: flat */\n"
-                "} _state_slot_t;\n\n"
+                + ("    unsigned          eb;          /* bytes per element of init: 1 int8, else 2 */\n"
+                   if i8s else "")
+                + "} _state_slot_t;\n\n"
                 f"static const _state_slot_t _s_state_slots[{len(rows)}] = {{\n"
                 + "\n".join(rows) + "\n};")
             state_lines = [
@@ -2038,12 +2119,22 @@ class _SourceMixin:
                 "            *s->var = s->view;",
                 "            p = inference_buf_ptr(s->view);",
                 "            memset(p, 0, (size_t)s->count * INFERENCE_BYTES_PER_ELEM);",
-                *(["            if (s->init && s->G)",
+                *(["            if (s->init && s->G && s->eb == 1u)",
+                   "                _state_scatter8((int8_t *)p, (const int8_t *)s->init, s->n_init, s->R, s->G,"
+                   " s->D);",
+                   "            else if (s->init && s->G)",
+                   "                _state_scatter((int16_t *)p, (const int16_t *)s->init, s->n_init, s->R, s->G,"
+                   " s->D, s->K);",
+                   "            else if (s->init)",
+                   "                memcpy(p, s->init, (size_t)s->n_init * s->eb);"]
+                  if i8s else
+                  ["            if (s->init && s->G)",
                    "                _state_scatter((int16_t *)p, s->init, s->n_init, s->R, s->G, s->D, s->K);",
-                   "            else if (s->init)"]
+                   "            else if (s->init)",
+                   "                memcpy(p, s->init, (size_t)s->n_init * INFERENCE_BYTES_PER_ELEM);"]
                   if any(t.group_layout for t in dma_states) else
-                  ["            if (s->init)"]),
-                "                memcpy(p, s->init, (size_t)s->n_init * INFERENCE_BYTES_PER_ELEM);",
+                  ["            if (s->init)",
+                   "                memcpy(p, s->init, (size_t)s->n_init * INFERENCE_BYTES_PER_ELEM);"]),
                 "        }",
                 "    }",
                 ""]

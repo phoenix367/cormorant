@@ -659,8 +659,9 @@ class Model:
         self.i8_head_a16 = self.i8_head and bool(self.pol.get("i8_head_a16"))
         self.i8_a16 = self.i8 and bool(self.pol.get("i8_a16"))    # every linear W8A16 (§10.9)
         self.i8_pt = self.i8 and bool(self.pol.get("i8_pt"))      # P2: prefill rows per token
-        # the row-ops unit's int8 outputs (INT8_PLAN §10.10): q / k from ROPE rounded once at
-        # the int8 exponents, sat8 to [-127, 127] (i8r1); P.V as W8A16 on MatmulKernel8, the
+        # the row-ops unit's int8 outputs (INT8_PLAN §10.10): q / k from ROPE and the V cache
+        # from v's COPY rounded once at the int8 exponents, sat8 to [-127, 127] (i8r1; no int16
+        # V cache between v and vc8); P.V as W8A16 on MatmulKernel8, the
         # softmax's int16 P times the int8 V cache (i8p16; no blocked P)
         self.i8_r1 = self.i8_attn and bool(self.pol.get("i8_r1"))
         self.i8_p16 = self.i8_attn and bool(self.pol.get("i8_p16"))
@@ -1299,7 +1300,8 @@ class Model:
             q = self.rope(q.reshape(T, H, HD), pos, "q", l)
             k = self.rope(k.reshape(T, KV, HD), pos, "k", l)
             v = self.lin(x, l, "v")
-            if self.q and ("vc", l) in self.fmt:            # host writes the V cache at its own exponent
+            if self.q and ("vc", l) in self.fmt and not self.i8_r1:   # host writes the V cache at its own exponent
+                # (i8r1: RowOpsKernel8's COPY writes the int8 V cache from v, one rounding at vc8)
                 v = self.host(v, "vc", l, self.E("vc", l))
             v = v.reshape(T, KV, HD)
             if self.i8cal is not None:

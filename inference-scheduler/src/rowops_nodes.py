@@ -952,7 +952,14 @@ class AttnPrepRoNode(RowOpsNode):
     A decode step (T = 1, no n input: n = 1; the frontend's drope, RPU_PLAN
     §13.4) runs the same jobs with one row, its q image one TRANSPOSE for
     every group — R = G (the group's heads as the tile's rows), the groups as
-    blocks, contiguous granules x_g[d][h'] — and no zeroing."""
+    blocks, contiguous granules x_g[d][h'] — and no zeroing.
+
+    ``i8`` (the 8-bit platform, doc/plans/INT8_PLAN.md §11.4 step 3; a decode step):
+    int8 caches, staging rows and q image, RowOpsKernel8's K_I8 — ROPE of q0 / k0
+    at the int8 exponents (q8 per head, k8 per KV head) and the COPY of v at the
+    V cache's (vc8), each sat8; the q image a byte TRANSPOSE; the staging rows
+    into the caches as byte TRANSPOSEs of one-row tiles (the unit's COPY reads no
+    int8).  The study's i8r1: llm_study.Model.rope."""
     T:   int = 1
     H:   int = 1
     KV:  int = 1
@@ -984,6 +991,7 @@ class AttnPrepRoNode(RowOpsNode):
     pk:   object = field(default=None, repr=False)
     pvb:  object = field(default=None, repr=False)
     pz:   object = field(default=None, repr=False)
+    i8:   bool = False
 
     # ---- geometry ------------------------------------------------------ #
     @property
@@ -1022,11 +1030,11 @@ class AttnPrepRoNode(RowOpsNode):
 
     @property
     def op_rope(self) -> int:
-        return rs.opword(rs.OP_ROPE, rs.K_I16, rs.K_I32, rs.K_I16, b_en=True)
+        return rs.opword(rs.OP_ROPE, rs.K_I16, rs.K_I32, rs.K_I8 if self.i8 else rs.K_I16, b_en=True)
 
     @property
     def op_xpose(self) -> int:
-        return rs.opword(rs.OP_XPOSE)
+        return rs.opword(rs.OP_XPOSE, rs.K_I8, rs.K_I16, rs.K_I8) if self.i8 else rs.opword(rs.OP_XPOSE)
 
     def _jobs(self, layouts, pos: int, n):
         """Every job as (comment, a, a_off, b, b_off, c, c_off, p, op, n, rows, blocks,
@@ -1037,6 +1045,8 @@ class AttnPrepRoNode(RowOpsNode):
         sqs, sks = self.nq * 2, self.nk * 2
         NW = NO_WINDOW
         bo = f"{pos} * {8 * HD}u" if isinstance(pos, str) else pos * 8 * HD
+        if self.i8:
+            return self._jobs8(sq, sk, sv, pos, n, bo), self.vs, self.nk
         jobs = []
         if self.first:
             jobs.append(("the q staging zeroed: rows past n stay 0", self.qs, 0, None, 0, self.qs, 0,
@@ -1078,6 +1088,31 @@ class AttnPrepRoNode(RowOpsNode):
                                  g * C * HD * 2 + c_off, None, self.op_xpose, HD, rows, blocks, a_s1, a_s2,
                                  b_s1, b_s2, c_s1, c_s2, R, 0, NW, True))
         return jobs, vsrc, svs
+
+    def _jobs8(self, sq, sk, sv, pos, n, bo):
+        """The 8-bit decode prep's jobs (see the class docstring): bytes throughout."""
+        KV, HD, C, G = self.KV, self.HD, self.C, self.G
+        nq, nk, NW = self.nq, self.nk, NO_WINDOW
+        co = f"{pos} * {HD}u" if isinstance(pos, str) else pos * HD
+        op_copy8 = rs.opword(rs.OP_COPY, rs.K_I16, rs.K_I16, rs.K_I8, p_bcast=self.pv_bc)
+        x8 = self.op_xpose
+        return [
+            ("RoPE(q0) at q8[h] -> qs (int8; B = cos / sin of pos)", self.q0, 0, self.raw, bo, self.qs, 0,
+             self.pq, self.op_rope | (rs.F_P_BCAST if self.pq_bc else 0), nq, n, 1, sq, 0, 8 * HD, 0, nq, 0,
+             HD, 0, NW, False),
+            ("RoPE(k0) at k8[g] -> ks (int8)", self.k0, 0, self.raw, bo, self.ks, 0, self.pk,
+             self.op_rope | (rs.F_P_BCAST if self.pk_bc else 0), nk, n, 1, sk, 0, 8 * HD, 0, nk, 0, HD, 0,
+             NW, False),
+            ("v at the V cache's exponents -> vs (int8)", self.v, 0, None, 0, self.vs, 0, self.pvb, op_copy8,
+             nk, n, 1, sv, 0, 0, 0, nk, 0, 0, 0, NW, False),
+            ("the q.K^T x image of every group: qs -> qx (bytes; the group's heads as the tile's rows)",
+             self.qs, 0, None, 0, self.output, 0, None, x8, HD, 1, KV, 0, G * HD, HD, G, 0, HD * G, G, 0, NW,
+             False),
+            ("ks -> the K cache rows [pos, pos + n), group-major (one-row byte tiles)", self.ks, 0, None, 0,
+             self.ck, co, None, x8, HD, n, KV, nk, HD, HD, 1, HD, C * HD, 1, 0, NW, False),
+            ("vs -> the V cache rows [pos, pos + n), group-major (one-row byte tiles)", self.vs, 0, None, 0,
+             self.cv, co, None, x8, HD, n, KV, nk, HD, HD, 1, HD, C * HD, 1, 0, NW, False),
+        ]
 
     def kernel_calls(self, layouts: dict) -> list:
         from .perf_calls import KernelCall, merge
@@ -1164,13 +1199,14 @@ class AttnPrepRoNode(RowOpsNode):
             v = np.asarray(a[self.v.onnx_name], np.float64).reshape(T, KV * HD)[:n]
             xq = np.rint(q0 * p2(fq0)[None, :]).astype(np.int64).reshape(n, H, HD)
             xk = np.rint(k0 * p2(fk0)[None, :]).astype(np.int64).reshape(n, KV, HD)
-            yq = rs.rope(xq, fq0.reshape(H, HD), cr[pos:pos + n], sr[pos:pos + n], self.fq)
-            yk = rs.rope(xk, fk0.reshape(KV, HD), cr[pos:pos + n], sr[pos:pos + n], fkc.reshape(KV, HD))
+            sat = rs.sat8 if self.i8 else rs.sat16          # i8: RowOpsKernel8's K_I8
+            yq = sat(rs.rope(xq, fq0.reshape(H, HD), cr[pos:pos + n], sr[pos:pos + n], self.fq))
+            yk = sat(rs.rope(xk, fk0.reshape(KV, HD), cr[pos:pos + n], sr[pos:pos + n], fkc.reshape(KV, HD)))
             ck[pos:pos + n] = yk.reshape(n, -1) / p2(fkc)[None, :]
             vr = np.rint(v * p2(fv)[None, :]).astype(np.int64)
             sa = np.maximum(fvc - fv, 0)
             sc = np.maximum(fv - fvc, 0)
-            cv[pos:pos + n] = rs.sat16(rs.rne_shr_vec(vr << sa[None, :], sc[None, :])) / p2(fvc)[None, :]
+            cv[pos:pos + n] = sat(rs.rne_shr_vec(vr << sa[None, :], sc[None, :])) / p2(fvc)[None, :]
             for h in range(H):
                 g, hh = divmod(h, G)
                 qx[g, :, hh * T: hh * T + n] = yq[:, h, :].T
@@ -1207,16 +1243,26 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
     _require(C % Q == 0 and Q % (16 * K) == 0, node, "cache rows % key_quantum, key_quantum % 16 x the V interleave")
     _require(q0.numel == T * H * HD and k0.numel == T * KV * HD and v.numel == k0.numel, node, "q / k / v shapes")
     _require(list(y.shape) == [KV, HD, G * T], node, f"qx must be [{KV}][{HD}][{G * T}]")
-    for t, w in ((q0, "q0"), (k0, "k0"), (v, "v"), (y, "qx")):
+    # int8 caches (the 8-bit platform): the prep's int8 outputs, a decode step for now
+    i8 = ck.dma == "i8"
+    if i8:
+        from . import platform_config
+        _require(platform_config.kernel_flag("rowops", "i8", False), node,
+                 "int8 caches need the 8-bit row-ops unit (kernels.rowops.i8)")
+        _require(T == 1 and n is None, node, "int8 caches: the decode step only (the prefill: not yet)")
+        _require(cv.dma == "i8" and y.dma == "i8" and K == 1, node,
+                 "int8 caches: the V cache and qx int8 too, the V rows not interleaved")
+    for t, w in ((q0, "q0"), (k0, "k0"), (v, "v")) + (() if i8 else ((y, "qx"),)):
         _require(t.dma is None and t.host is None and not t.is_state, node, f"{w}: an int16 DMA tensor")
     _require(pos.host == "i32" and (n is None or n.host == "i32"), node, "pos / n: int32 host tensors")
     for t, w in ((ck, "cache_k"), (cv, "cache_v")):
         _require(t.is_state and not t.is_host and t.group_layout == (KV, HD), node,
                  f"{w} must be a DMA state stored group-major [{KV}][{C}][{HD}]")
     _require(ck.group_kw == 1, node, "the K cache rows must not be interleaved")
-    for t, w, cols in ((qs, "qs", H * HD), (ks, "ks", KV * HD)):
-        _require(t is not None and t.is_state and not t.is_host and t.dma is None
-                 and list(t.shape) == [T, cols], node, f"{w}: an int16 DMA state [{T}][{cols}]")
+    for t, w, cols in ((qs, "qs", H * HD), (ks, "ks", KV * HD)) + (((vs, "vs", KV * HD),) if i8 else ()):
+        _require(t is not None and t.is_state and not t.is_host and t.dma == ("i8" if i8 else None)
+                 and list(t.shape) == [T, cols], node,
+                 f"{w}: an {'int8' if i8 else 'int16'} DMA state [{T}][{cols}]")
     cos = _const_array(ctx, tensors, node.input[7], node, "cos").astype(np.float32)
     sin = _const_array(ctx, tensors, node.input[8], node, "sin").astype(np.float32)
     _require(cos.shape == (C, HD // 2) and sin.shape == cos.shape, node, "cos / sin shape")
@@ -1239,11 +1285,11 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
     sa, sb, sc = rope_params(k0, KV, fkc[:, 0])
     pk, pk_bc = _pblock(tensors, f"{y.onnx_name}__rowops_pk", 0, 0, sa, sb, sc, KV * HD)
     fv, fvc = _exps(v, F), _exps(cv, F)
-    v_direct = bool((fv == fvc).all())
+    v_direct = bool((fv == fvc).all()) and not i8            # i8: always the int8 staging row
     pvb, pv_bc = None, True
     if not v_direct:
-        _require(vs is not None and vs.is_state and not vs.is_host and vs.dma is None
-                 and list(vs.shape) == [T, KV * HD], node, f"vs: an int16 DMA state [{T}][{KV * HD}] "
+        _require(vs is not None and vs.is_state and not vs.is_host and vs.dma == ("i8" if i8 else None)
+                 and list(vs.shape) == [T, KV * HD], node, f"vs: a DMA state [{T}][{KV * HD}] "
                  "(the V cache exponents differ from v's)")
         sa_v, sc_v = np.maximum(fvc - fv, 0), np.maximum(fv - fvc, 0)
         _require((sa_v <= 63).all() and (sc_v <= 63).all(), node, "v / V cache exponents beyond the shifts")
@@ -1260,7 +1306,7 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
                           has_n=n is not None,
                           v_direct=v_direct, pq_bc=pq_bc, pk_bc=pk_bc, pv_bc=pv_bc, fq=fq, cos=cos, sin=sin,
                           q0=q0, k0=k0, v=v, pos=pos, n_t=n, ck=ck, cv=cv, qs=qs, ks=ks, vs=vs, raw=raw,
-                          pq=pq, pk=pk, pvb=pvb, pz=pz)
+                          pq=pq, pk=pk, pvb=pvb, pz=pz, i8=i8)
 
 
 # ------------------------------------------------------------------ #

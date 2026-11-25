@@ -42,6 +42,9 @@ from src.llama import (Formats, LlamaConfig,   # noqa: E402
 OUT_DIR = os.path.join(HERE, "models")   # gen_all_models.py sets it
 POLICY = "pow2+sink+p12+xattn"      # the calibration (p12 formats) and host-attention policy
 MIX_POLICY = "pow2+sink+p12+mix"    # the default frontend (FPGA prefill attention)
+# the 8-bit platform's LLM policy (doc/plans/INT8_PLAN.md §11.4 step 3): W8A16 linears, the
+# attention as the 8-bit kernels compute it, the row-ops unit and its decode prep
+I8_POLICY = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16"
 FPGA_POLICY = "pow2+sink+p12"       # decode attention on the FPGA too (decode_attn="fpga")
 TINY = dict(model_type="llama", hidden_size=64, num_hidden_layers=2, num_attention_heads=4,
             num_key_value_heads=2, head_dim=16, intermediate_size=128, vocab_size=256,
@@ -99,7 +102,10 @@ def calibrate(cfg: dict, W: dict, policy: str = POLICY, seed: int = 1, n_seq: in
               length: int = 24) -> dict:
     """llm_study.py `formats` for an in-memory model: per-channel calibration
     maxima of a float run (sink at position 0 = token 1), make_formats, and
-    the sink K / V rows at the cache exponents.  Returns the formats JSON."""
+    the sink K / V rows at the cache exponents; an i8 policy also runs the 8-bit
+    calibration (llm_study.I8Cal, as llm_study.py study does: the int8 classes q8 /
+    k8 / vc8 / pv8 and the single exponents of the linears' inputs).  Returns the
+    formats JSON."""
     sc = study_cfg(cfg)
     rng = np.random.default_rng(seed)
     calib = [np.concatenate([[1], rng.integers(2, sc.V, length - 1)]) for _ in range(n_seq)]
@@ -109,6 +115,12 @@ def calibrate(cfg: dict, W: dict, policy: str = POLICY, seed: int = 1, n_seq: in
     for c in calib:
         study.teacher_forced(cm, c)
     fmt = study.make_formats(pol, cm.stats.ch, W, sc)
+    if pol.get("i8"):
+        ci = study.Model(W, sc, None, base=fm, sink=True, sink_model=fm)
+        ci.i8cal = study.I8Cal(cm.stats.ch, sc)
+        for c in calib:
+            study.teacher_forced(ci, c)
+        fmt.update(ci.i8cal.formats())
     out = {"policy": policy, "spec": pol, "margin": study.MARGIN,
            "exponents": {f"{k[0]}@{k[1]}": np.asarray(v).tolist() for k, v in fmt.items()}}
     m = study.Model(W, sc, pol, fmt, sink_model=fm)

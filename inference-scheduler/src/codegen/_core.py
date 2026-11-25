@@ -49,6 +49,7 @@ from ..graph   import OnnxGraph
 from ..nodes    import (ScheduledNode, MatmulNode, MatmulConvNode, ConvNode, PoolNode,
                         ReshapeNode, SpaceToDepthNode, SchedulerError)
 from ..host_nodes import ConcatNode, HostNode, SliceNode
+from ..attn8 import LlmAttnPV8Node
 from ..llm_nodes import LlmAttnConvNode, LlmAttnMergeNode, LlmKernelNode
 from ..kernels  import KernelDesc, KERNEL_REGISTRY
 from ..schedule import Dag
@@ -246,12 +247,14 @@ class _CoreMixin:
             pv = sn.output.onnx_name
             ok = (offs is not None and pv in inter and flat(pv)
                   and len({t.onnx_name for t in sn.inputs}) == len(sn.inputs))
+            eb = 1 if sn.output.dma == "i8" else bpe          # int8 (the 8-bit platform): bytes
             for t, off in zip(sn.inputs, offs or [], strict=False):
                 n = t.onnx_name
                 p = producer.get(n)
-                ok = ok and (n in inter and flat(n) and (off * bpe) % 16 == 0
-                             and isinstance(p, LlmAttnConvNode) and p.kind == "pv"
-                             and readers.get(n) == [sn])
+                ok = ok and (n in inter and flat(n) and (off * eb) % 16 == 0
+                             and ((isinstance(p, LlmAttnConvNode) and p.kind == "pv")
+                                  or isinstance(p, LlmAttnPV8Node))
+                             and t.dma == sn.output.dma and readers.get(n) == [sn])
             sn.in_place = bool(ok)
             sn.patterned = bool(ok) and pats is not None
             if sn.patterned:

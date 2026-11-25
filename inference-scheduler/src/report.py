@@ -178,7 +178,8 @@ def _node_notes(sn) -> str:
         from .cost_model import KERNEL_MHZ, cycles_to_ms
         est = ", ".join(f"{k} keys {cycles_to_ms(c):.2f} ms (MatmulKernel {cycles_to_ms(m):.2f})"
                         for k, c, m in sn.est_cycles)
-        return (f"{'q.K^T' if sn.kind == 'qk' else 'P.V'} group {sn.group} on ConvKernel · "
+        kern = "ConvKernel8 (int8, src/attn8.py)" if getattr(sn, "k8", False) else "ConvKernel"
+        return (f"{'q.K^T' if sn.kind == 'qk' else 'P.V'} group {sn.group} on {kern} · "
                 f"keys16 = roundup(pos + n, 16) at run time · est {est} @{KERNEL_MHZ:g} MHz")
     return ""
 
