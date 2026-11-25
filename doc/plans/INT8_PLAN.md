@@ -2136,7 +2136,30 @@ The decode step on the 8-bit platform, node by node:
   - `llm_host_emu.py`: the generated library on the software kernels equals the
     simulation for every logits vector of the gate prompts (`factual` with its second
     turn, `summarise`, `multi-turn`; 16 decode steps each), and a re-open reproduces them.
-- **Next:** the board (the 8-bit bitstream, `llm_board.py`), and the 360M library.
+
+**Step 3, on the board (2026-11-25).**  The 8-bit block design's bitstream (§10.11, id
+`a342f1f47f5a`, archived in `/mnt/data/bitstreams/kv260_250_i8_a342f1f47f5a` with the
+kernels-only overlay) on the KV260:
+- the PS ports read 128 bits; the 8-bit kernels' new registers (`fmt`, `shift`) write
+  and read back;
+- the 8-bit drivers come from the `driver_<k>_i8_rtl` targets
+  (`generate_llm_project.py --driver-dirs`);
+- **SmolLM2-135M's library: the logits bit-exact with the simulation** (`llm_board.py`:
+  `factual` with its second turn, `summarise`, `multi-turn`, 32 decode steps each, 33/33
+  every one; a re-open reproduces them).
+
+| SmolLM2-135M | 8-bit (`a342f1f47f5a`) | int16 (production, RPU_PLAN §13.12) |
+|---|---:|---:|
+| decode | **28.3 ms/token** (35 tokens/s) | ≤ 48.5 ms/token |
+| prefill 16 / 64 / 256 tokens | 77 / 288 / 1185 ms | ≈ 83 / 100 / 400 ms |
+| CMA used | 167.9 MB | ≈ 300 MB |
+
+- **Decode is 1.7× faster:** the GEMVs read half the bytes.
+- **The prefill is 3× slower from 64 tokens on:** the W8A16 GEMMs on MatmulKernel8 (P1,
+  §10.9) against the int16 design's ConvKernel.  P4 (§10.9: ConvKernel8 with int16 conv
+  weights) is the lever.
+- **Next:** the 360M library (its board run needs disk on the board: 686 MB free of 29 GB),
+  the prefill lever, the other models (§11).
 
 ## Sources
 
