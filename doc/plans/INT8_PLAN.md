@@ -2161,6 +2161,34 @@ kernels-only overlay) on the KV260:
 - **Next:** the 360M library (its board run needs disk on the board: 686 MB free of 29 GB),
   the prefill lever, the other models (§11).
 
+**The prefill lever, priced (2026-11-25).**  The 135M linears at 256 rows in Verilator
+with ideal memory (`--timing fast`; the default `rand` timing gives about 2/3 of these
+rates):
+
+| engine | 576 → 576 | MAC/cycle |
+|---|---:|---:|
+| **P1:** MatmulKernel8, W8A16 (today) | 701 558 cycles | 121 (all seven linears: 120 – 125) |
+| **P3:** ConvKernel8 unswapped, W8A16 (x = the activation, 256 pixels) | 724 522 | 117 |
+| ConvKernel8 swapped, int8 conv weights, 1 × 1 over 576 pixels | 334 984 | 253 |
+| ConvKernel8 swapped, int8 conv weights, 1 × 4 image (the int16 design's geometry) | 169 553 | 501 |
+
+- **P3 is no faster than P1:** a 1 × 1 conv over 256 pixels is bound by its weight
+  loads.  That is why the int16 design swaps the roles.
+- **P4's ceiling** is the swapped image geometry with two weight planes: about 250
+  MAC/cycle, 2× P1, as estimated above.
+- **For 135M's 256-token prefill:**
+  - P1's linears are 223 M cycles (0.89 s of the 1.185 s measured on the board);
+  - P4 would take them to about 0.43 s and the prefill to about 0.72 s (−39 %);
+  - that is still about 1.8× the int16 design's 0.40 s, whose ConvKernel runs the
+    linears at 512.
+- **P4's cost:**
+  - ConvKernel8 RTL: the int16-weight mode (the two planes in the weight cache, codes 7 − δ
+    and 15 − δ, the one-hot grown to 16 bits), its oracle and fixtures, timing, and the
+    block design rebuilt;
+  - the scheduler's swapped-roles lowering on the 8-bit platform, with each linear's
+    spread of fw − f_out within δ (≤ 7: SmolLM2-135M / 360M and SmolVLM's vision fit with
+    no margin).
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·
