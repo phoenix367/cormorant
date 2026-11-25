@@ -1162,7 +1162,8 @@ class _SourceMixin:
                                   for sn in nodes)
         # the 8-bit attention (src/attn8.py): P.V on MatmulKernel8, q.K^T on ConvKernel8
         need_run_matmul8_off = any(isinstance(sn, LlmAttnPV8Node) for sn in nodes)
-        need_run_conv8_at = any(isinstance(sn, LlmAttnScores8Node) for sn in nodes)
+        need_run_conv8_at = any(isinstance(sn, LlmAttnScores8Node)
+                                or (isinstance(sn, MatmulConvNode) and sn.k8) for sn in nodes)
         need_run_matmul = any(isinstance(sn, MatmulNode) and not sn.k8 for sn in nodes)
         need_run_matmul_at = any(
             isinstance(sn, MatmulNode) and not sn.k8 and sn.outer_count > 1
@@ -1171,7 +1172,7 @@ class _SourceMixin:
         # run_conv: ConvNodes and single-call MatMuls on ConvKernel;
         # run_conv_at: MatMuls on ConvKernel issued as one call per batch item.
         need_run_conv = self._has_conv_nodes and any(
-            not (isinstance(sn, MatmulConvNode) and sn.calls > 1)
+            not (isinstance(sn, MatmulConvNode) and (sn.calls > 1 or sn.k8))
             and not isinstance(sn, LlmAttnConvNode)
             and not (isinstance(sn, ConvNode) and (sn.sliced or sn.k8))
             for sn in nodes if sn.kernel_name == "ConvKernel"

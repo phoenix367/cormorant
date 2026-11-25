@@ -110,14 +110,38 @@ def _a_exp(sn) -> int:
     return int(e[0])
 
 
+def encode_b(b, k: int, m: int, layout: tuple, name: str):
+    """A constant B's int8 weights (int8_spec.encode_weights, per output column) in the
+    layout ``(packed, kw)`` the kernel reads: sets b.packed_data (the image), b.wexp8 and
+    the exact b.data once; a second reader must read the same layout.  Returns (wq, fw).
+    Shared with the MatMuls on ConvKernel8 (src/matmul_conv8.py), whose x is this image."""
+    if getattr(b, "mm8_layout", None) is not None:
+        if b.mm8_layout != layout:
+            raise Matmul8Error(f"weight '{b.onnx_name}' read in two layouts {b.mm8_layout} / {layout} "
+                               f"(MatMul '{name}')")
+        fw = np.asarray(b.wexp8, np.int64)
+        wq = np.rint(np.asarray(b.data, np.float64).reshape(k, m) * np.power(2.0, fw)[None, :]).astype(np.int64)
+        return wq, fw
+    wq, fw = _s8.encode_weights(np.asarray(b.data, np.float64).reshape(k, m), axis=1)
+    wq = np.asarray(wq, np.int64)
+    fw = np.asarray(fw, np.int64)
+    b.data = (wq * np.power(2.0, -fw)[None, :]).astype(np.float32).reshape(b.shape)
+    b.packed_data = bytes_as_data(b_image(wq, *layout))
+    b.packed_note = (f"MatmulKernel8 int8 B [{k}][{m}], "
+                     + (f"image kw={layout[1]}" if layout[1] else
+                        "tiles of 64 columns" if layout[0] else "row-major"))
+    b.wexp8 = fw
+    b.mm8_layout = layout
+    return wq, fw
+
+
 def finalize(nodes, tensors: dict) -> Dict[str, int]:
     """Make every MatMul a MatmulKernel8 call: the int8 weights (once per B), the
     node's column-parameter tensor (inputs[2]), fmt.  Runs after the GEMV / packing
     choices.  Returns {weight name: weights clipped to [-127, 127]}: always 0 (the
     encoder picks each column's exponent to fit)."""
     from .nodes import MatmulNode
-    s8 = _s8
-    done: Dict[str, tuple] = {}
+    done: Dict[str, int] = {}
     for sn in nodes:
         if not isinstance(sn, MatmulNode):
             continue
@@ -131,22 +155,8 @@ def finalize(nodes, tensors: dict) -> Dict[str, int]:
                                f"{list(b.shape)} is not supported yet")
         if c.dma not in (None, "i8") or c.is_host:
             raise Matmul8Error(f"MatMul '{name}': C '{c.onnx_name}' must be an int16 or int8 DMA tensor")
-        layout = (bool(sn.b_packed), int(sn.gemv_kw))
-        if b.onnx_name in done:
-            wq, fw, lay = done[b.onnx_name]
-            if lay != layout:
-                raise Matmul8Error(f"weight '{b.onnx_name}' read in two layouts {lay} / {layout}")
-        else:
-            wq, fw = s8.encode_weights(np.asarray(b.data, np.float64).reshape(sn.k, sn.m), axis=1)
-            wq = np.asarray(wq, np.int64)
-            fw = np.asarray(fw, np.int64)
-            b.data = (wq * np.power(2.0, -fw)[None, :]).astype(np.float32).reshape(b.shape)
-            b.packed_data = bytes_as_data(b_image(wq, *layout))
-            b.packed_note = (f"MatmulKernel8 int8 B [{sn.k}][{sn.m}], "
-                             + (f"image kw={layout[1]}" if layout[1] else
-                                "tiles of 64 columns" if layout[0] else "row-major"))
-            b.wexp8 = fw
-            done[b.onnx_name] = (wq, fw, layout)
+        _wq, fw = encode_b(b, sn.k, sn.m, (bool(sn.b_packed), int(sn.gemv_kw)), name)
+        done[b.onnx_name] = 0
         e = _a_exp(sn)
         fo = c.exp_channels(8).astype(np.int64)
         if fo.size != sn.m:
@@ -192,5 +202,5 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     return (r / np.power(2.0, fo)[None, :]).reshape(x.shape[:-1] + (sn.m,))
 
 
-__all__ = ("enabled", "finalize", "simulate", "b_image", "b_index", "records", "bytes_as_data",
+__all__ = ("enabled", "finalize", "encode_b", "simulate", "b_image", "b_index", "records", "bytes_as_data",
            "Matmul8Error", "TILE", "FMT_A8", "FMT_A16", "FMT_C16")

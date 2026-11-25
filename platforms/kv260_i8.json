@@ -17,7 +17,8 @@
       "max_line_buf_rows":       16,
       "max_acc_persist_entries": 65536,
       "max_m_per_group":         4,
-      "y_pattern":               true
+      "y_pattern":               true,
+      "w16":                     false
     },
     "matmul": {
       "impl":   "rtl",

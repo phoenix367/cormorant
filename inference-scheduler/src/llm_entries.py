@@ -20,9 +20,11 @@ multi.py then deduplicates each weight by name and image.  Without the GEMV
 path (or where a decode MatMul cannot use it) decode keeps MatmulKernel's
 packed tile-major copy and multi.py renames the prefill copy ``<name>@1``.
 
-On the 8-bit platform (doc/plans/INT8_PLAN.md §11.4) every linear runs on
-MatmulKernel8, which streams B once per 4-row panel whatever its layout: the
-prefill GEMMs read every weight in the decode GEMVs' row-major image (kw = 1).
+On the 8-bit platform (doc/plans/INT8_PLAN.md §11.4, §11.5) every weight is read in
+one ConvKernel image of kernel width ``matmul_conv8.kw_for(K)``: by the decode GEMVs,
+by the prefill linears on ConvKernel8 (P4, src/matmul_conv8.py; its x is that image),
+and by those left on MatmulKernel8 (it streams B once per 4-row panel whatever the
+layout).
 
 With planning (``plan``, doc/plans/TACTICS_PLAN.md §4.1) step 1 becomes a
 joint choice: each shared weight takes the kernel width whose predicted
@@ -248,8 +250,13 @@ def entry_graphs(models: Dict[str, onnx.ModelProto], *, prefill_engine: str = "c
     for name in prefills:
         t0 = time.time()
         mp = models.pop(name)
-        # the 8-bit platform: every MatMul weight in the GEMV's row-major image
-        gkw = {nd.input[1]: 1 for nd in mp.graph.node if nd.op_type == "MatMul"} if i8 else None
+        # the 8-bit platform: every MatMul weight in one image (kw_for(K): P4's x, the GEMV's B)
+        gkw = None
+        if i8:
+            from .matmul_conv8 import kw_for
+            dims = {t.name: list(t.dims) for t in mp.graph.initializer}
+            gkw = {nd.input[1]: (kw_for(dims[nd.input[1]][0]) or 1) for nd in mp.graph.node
+                   if nd.op_type == "MatMul" and nd.input[1] in dims}
         g = OnnxGraph(mp, fuse_act=True, s2d_stem=True,
                       matmul_on_conv=mode, matmul_conv_kw=kw, matmul_conv_kws=kws, plan=plan,
                       array_pool=pool, matmul_gemv_kw=gkw)

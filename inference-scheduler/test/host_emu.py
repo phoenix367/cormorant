@@ -554,6 +554,7 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
 {
     const int xf = (t->fmt & 3u) == 3u ? 2 : (int)(t->fmt & 3u);
     const int y16 = (t->fmt & 4u) != 0;
+    const int w16 = (t->fmt & 32u) != 0;     /* int16 conv weights (P4): int8_spec.w16_operand */
     const uint64_t hw = (uint64_t)t->in_h * t->in_w, ohw = (uint64_t)t->out_h * t->out_w;
     const uint64_t dws = ((uint64_t)t->kh * t->kw + 15u) / 16u * 16u;
     const uint64_t per_m = (uint64_t)t->kh * t->kw * ((t->in_ch + 15u) / 16u) * 16u;
@@ -601,7 +602,16 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
                                 const uint64_t wi = t->is_depthwise ? (uint64_t)m * dws + khi * t->kw + kwi
                                     : (uint64_t)m * per_m + (uint64_t)(c / 16u) * t->kh * t->kw * 16u
                                       + ((uint64_t)khi * t->kw + kwi) * 16u + c % 16u;
-                                acc += xv * (int64_t)((const int8_t *)(uintptr_t)t->weight)[wi];
+                                int64_t wv;
+                                if (w16) {
+                                    const uint8_t *wb = (const uint8_t *)(uintptr_t)t->weight + 2u * wi;
+                                    wv = (int16_t)(wb[0] | (wb[1] << 8));
+                                    wv = wv > 32639 ? 32639 : wv < -32639 ? -32639 : wv;
+                                    if ((wv & 0xFF) == 0x80) wv++;
+                                } else {
+                                    wv = ((const int8_t *)(uintptr_t)t->weight)[wi];
+                                }
+                                acc += xv * wv;
                             }
                     v = emu_cv8_rne_shr(emu_cv8_wrap40(acc), s);
                     v = v < lo ? lo : v > hi ? hi : v;

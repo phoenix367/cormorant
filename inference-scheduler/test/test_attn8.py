@@ -110,20 +110,31 @@ class TestLlama8(_Tiny, unittest.TestCase):
                 np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
 
     def test_library_keeps_one_copy_per_weight(self):
-        """llm_entries.entry_graphs: the prefill GEMMs read the decode GEMVs' row-major
-        image (MatmulKernel8 streams B per 4-row panel in any layout) — no weight in two
-        layouts (multi.py would rename a second copy '<name>@1')."""
+        """llm_entries.entry_graphs: every reader of a weight reads it in one layout — a
+        weight a prefill reads in the image of kernel width matmul_conv8.kw_for(K)
+        (MatmulKernel8 streams B per 4-row panel in any layout; P4's x is that image) — so
+        no weight has a second copy (multi.py would rename it '<name>@1')."""
         from src.codegen.multi import MultiEntryGenerator
         from src.llm_entries import entry_graphs
+        from src.matmul_conv8 import kw_for
         from src.nodes import MatmulNode
         fe = self._fe()
         models = {"decode": fe.entry("decode", 1), "head": fe.entry("head", 1)}
         models.update({f"prefill_{b}": fe.entry("prefill", b) for b in BUCKETS})
         gs = entry_graphs(models)
-        for name, g in gs:
+        layouts = {}
+        for _name, g in gs:
             for sn in g.nodes:
                 if isinstance(sn, MatmulNode) and sn.m >= 64:        # the GEMV image's plane
-                    self.assertEqual((sn.gemv_kw, bool(sn.b_packed)), (1, False), f"{name} {sn.onnx_node.name}")
+                    layouts.setdefault(sn.inputs[1].onnx_name, set()).add((sn.gemv_kw, bool(sn.b_packed)))
+        self.assertTrue(layouts)
+        for w, lay in layouts.items():
+            self.assertEqual(len(lay), 1, f"{w}: {lay}")
+        # a weight a prefill reads is pinned to kw_for(K) (P4's x, the decode GEMVs' B)
+        pre = {sn.inputs[1].onnx_name: kw_for(sn.k) for name, g in gs if name.startswith("prefill_")
+               for sn in g.nodes if isinstance(sn, MatmulNode)}
+        for w, kw in pre.items():
+            self.assertEqual(layouts.get(w, {(kw, False)}), {(kw, False)}, w)
         mg = MultiEntryGenerator(gs, "llama_tiny_i8")
         names = [n for n, t in mg.cg._graph._tensors.items() if getattr(t, "is_weight", False)]
         self.assertTrue(names)

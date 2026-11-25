@@ -58,6 +58,7 @@ from . import rowops_nodes
 from . import smx_nodes
 from .matmul_gemv import choose_gemv
 from . import matmul8
+from . import matmul_conv8
 from . import conv8
 from . import vectorop8
 from . import pool8
@@ -889,6 +890,9 @@ class OnnxGraph:
             gemv_mode=matmul_gemv, gemv_hint=matmul_gemv_kw,
             perf_model=perf_model, plan_log=self.plan_log,
             engine=self.numeric.get("engine"))
+        # the 8-bit platform's P4 (src/matmul_conv8.py): the prefill linears on ConvKernel8
+        self.matmul_p4_stats = (matmul_conv8.lower(self._nodes, matmul_gemv_kw) if matmul_conv8.enabled()
+                                else {"lowered": 0, "kept": 0})
         self.matmul_gemv_stats = choose_gemv(
             self._nodes, mode=matmul_gemv,
             is_ap_fixed_16_8=(_dtype.name == AP_FIXED_16_8.name),
@@ -901,8 +905,9 @@ class OnnxGraph:
             # MatmulKernel8: int8 weights in the chosen layouts, the column records
             self.weights_saturated.update(matmul8.finalize(self._nodes, self._tensors))
         if conv8.enabled():
-            # ConvKernel8: int8 weights in its layout, the channel records
+            # ConvKernel8: int8 weights in its layout, the channel records; P4's operands
             self.weights_saturated.update(conv8.finalize(self._nodes, self._tensors))
+            matmul_conv8.finalize(self._nodes, self._tensors)
             # VectorOPKernel8's / PoolingKernel8's int8 modes for the nodes on int8 tensors
             vectorop8.finalize(self._nodes)
             pool8.finalize(self._nodes)

@@ -220,10 +220,14 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
 - **Capability flags of its own** (`platform_config.kernel_flag`):
   - `vectorop.div: false` (VectorOPKernel8 has no DIV);
   - `pool.lp: false` (PoolingKernel8 has no Lp);
-  - `rowops.i8: true` (RowOpsKernel8's int8 C kind `K_I8`).
+  - `rowops.i8: true` (RowOpsKernel8's int8 C kind `K_I8`);
+  - `conv.w16: false` until a bitstream carries ConvKernel8's int16-weight mode (P4,
+    INT8_PLAN §11.5): with it, the prefill linears run on ConvKernel8
+    (`src/matmul_conv8.py`; `AXI_CONV_W16=0` / `1` overrides).
 - **The same kernel names, lanes, AXI bases and UIO names**, with the 8-bit drivers
   (`make driver_<k>_i8_rtl`).
-- **No bitstream yet:** no `bitstream_config_kv260_i8.json` or
+- **Its bitstream** (`a342f1f47f5a`, INT8_PLAN §10.11, §11.4) has no
+  `bitstream_config_kv260_i8.json` in the tree (its upload config is local) and no
   `perf_models/kv260_i8/`, so `--plan` refuses and the R5 policy uses its analytic
   estimates.
 

@@ -2230,7 +2230,7 @@ The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
    in one window instead of two sweeps);
 3. the scheduler: the prefill linears in swapped roles on ConvKernel8 (the activation the
    int16 conv weight, the LLM weight the blocked int8 x with its δ per feature, one
-   record shift), sharing the decode GEMV's weight bytes where the image allows;
+   record shift), sharing the decode GEMV's weight bytes where the image allows (done);
 4. the block design, then the board (`llm_board.py`).
 
 **Sub-step 2: ConvKernel8's int16 conv weights (2026-11-25).**
@@ -2265,6 +2265,35 @@ The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
   - 5 400 random jobs, about 12 % with int16 weights;
   - the DSP48E2 check with codes 0–15;
   - the 28 earlier fixtures unchanged, and every existing mode at its earlier cycles.
+- **xsim:** `cv8_xload` / `cv8_drain` used four signals before their declarations (Vivado
+  synthesis and Verilator accept that, xvlog does not); they are declared first now, and
+  `xsim_conv_i8_rtl` elaborates against `unisims_ver` (the DSP48E2 primitives).  The int16
+  kernel's `xsim_conv_rtl` lacks the same library (left as it is).
+
+**Sub-step 3: the scheduler (2026-11-25).**  `src/matmul_conv8.py`:
+- **Which MatMuls:** on the 8-bit platform, a MatMul with an int16 A at one exponent, a
+  constant [K][M] B, an int16 C, at least 16 rows, no batch, and its features' shifts
+  `sh_j = e + f_w[j] − f_out[j]` within 7 of each other becomes a `MatmulConvNode` with
+  `k8`.  Decode's GEMVs and o_proj (its input is P·V's int8, which may hold −128) stay
+  on MatmulKernel8.
+- **The call** (`run_conv8_at`): the conv weights are A, x is B's int8 image (the decode
+  GEMV's, `matmul8.encode_b`), the δ plane gives feature j `δ_j = 7 − (S − sh_j)`, the
+  records shift S = max sh_j, and fmt is x blocked | y int16 | conv weights int16.  It
+  simulates as MatmulKernel8 does (`matmul8.simulate`): the same arithmetic, so the study
+  is unchanged.
+- **One copy of every weight:** `llm_entries.entry_graphs` reads every weight a prefill
+  reads in the image of kernel width `kw_for(K)` (4, 2 or 1), in prefill (P4, and o_proj
+  on MatmulKernel8) and decode.
+- **Enabled by** `kernels.conv.w16` (false until a bitstream carries the mode;
+  `AXI_CONV_W16=1` for the tests); `host_emu`'s ConvKernel8 models the mode.
+- **Gates** (`test/test_matmul_conv8.py`):
+  - a lowered MatMul's simulation equals `int8_spec`'s W8A16 with the rule's corners;
+  - a spread of 8 keeps the MatMul on MatmulKernel8;
+  - the generated C on the software kernels equals the simulation;
+  - the tiny Llama's session with P4 equals the study, its library keeps one copy.
+  - SmolLM2-135M with P4: 180 of the prefill's 210 linears on ConvKernel8 (every q / k
+    / v / gate / up / down; their δ leave 0–4 bits to spare); the sessions of `factual` and
+    `code` (three chunks, then 8 decode steps) equal the study bit for bit.
 
 ## Sources
 

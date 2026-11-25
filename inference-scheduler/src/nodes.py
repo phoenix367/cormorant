@@ -1768,6 +1768,9 @@ class MatmulConvNode:
     b_call_stride: int = 0
     c_call_stride: int = 0
     b_relayout:  bool = False   # B was emitted in the kw > 1 x layout
+    # the 8-bit platform's P4 (src/matmul_conv8.py): ConvKernel8 with the int16 A as the
+    # conv weights, B's int8 image (the decode GEMV's) blocked — run_conv8_at
+    k8:          bool = False
 
     # Engine choice (cost_model.py cycles, for the report)
     est_conv_cycles:   float = 0.0
@@ -1817,6 +1820,9 @@ class MatmulConvNode:
         )
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
+        if self.k8:
+            from .matmul_conv8 import emit_call as _emit_p4
+            return _emit_p4(self)
         a = self.inputs[0].c_name
         b = self.inputs[1].c_name
         c = self.output.c_name
