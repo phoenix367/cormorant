@@ -59,6 +59,7 @@ from . import smx_nodes
 from .matmul_gemv import choose_gemv
 from . import matmul8
 from . import conv8
+from . import vectorop8
 from . import fc_conv as fc_conv_mod
 
 _ALL_SUPPORTED_OP_TYPES: frozenset = (
@@ -901,6 +902,8 @@ class OnnxGraph:
         if conv8.enabled():
             # ConvKernel8: int8 weights in its layout, the channel records
             self.weights_saturated.update(conv8.finalize(self._nodes, self._tensors))
+            # VectorOPKernel8's int8 mode for the element-wise nodes on int8 tensors
+            vectorop8.finalize(self._nodes)
         self._choose_slice_views()
         self.order_log = None
         if self.plan.enabled:

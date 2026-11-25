@@ -1932,6 +1932,30 @@ whole flow:
 - **Not yet:** offset (unsigned) and blocked int8 tensors with their δ planes, the CNN
   path's (step 4).
 
+**Step 2.3, VectorOPKernel8 (2026-11-25).**
+- **The int16 modes.**  VectorOPKernel8 keeps every VectorOPKernel register and
+  RowOpsKernel8's map is the same, so the generated int16 calls are the int16 kernels'.
+  `kernels.rename_8bit` renames them to the 8-bit drivers (`XVectoropkernel8_*`,
+  `XRowopskernel8_*`).  Every int16 VectorOP call sets fmt 0, guarded by the register's
+  macro, so it is absent on the int16 platform.
+- **Div is refused** on the 8-bit platform (`kernels.vectorop.div: false`).
+- **The int8 mode** (`src/vectorop8.py`): Add, Sub, Mul, Relu and Relu6 on int8 tensors
+  at one exponent each, with `int8_spec.vop8_shifts`.  A fused Relu / Relu6 is the clamp
+  (the int8 mode ignores `act`).  It runs through `run_op8`, one contiguous run (no
+  broadcasting yet).
+- **`host_emu`:** the int16 VectorOP and RowOps models under the 8-bit names, and the
+  int8 mode written from `int8_spec.vop8`: offsets, the clamp's 25-bit bounds, rne,
+  saturation, the run's last word zero-padded.
+- **Tests:** `test_vectorop8.py`:
+  - the int16 element-wise ops, GELU, the softmax unit and the row-ops unit's
+    LayerNorm under the 8-bit names;
+  - Div refused;
+  - the int8 mode's simulation equals the exact value rounded once (Add, Sub finer,
+    Mul, Relu6);
+  - `host_emu` on 6 int8 models, one mixing Q8.8 and int8 calls (the fmt reset);
+  - the refusals.
+- **Not yet:** offset tensors, broadcasting, the activation and softmax units on int8.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

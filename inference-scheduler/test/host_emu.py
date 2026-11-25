@@ -298,6 +298,77 @@ def vop_source() -> str:
     return _VOP.replace("EMU_SMX_TAB", _smx_tab())
 
 
+def _as_8bit(text: str, kernel: str) -> str:
+    """An int16 kernel's emulated driver as the 8-bit platform's (``kernels.rename_8bit``):
+    the type and every function / macro name with the 8-bit driver's prefix."""
+    import re
+    import sys as _sys
+    _sys.path.insert(0, _ROOT)
+    from src.kernels import rename_8bit
+    return re.sub(rf"\b{kernel}\b", f"{kernel}8", rename_8bit(text))
+
+
+# VectorOPKernel8's int8 mode (src/vectorop8.py; int8_spec.vop8, the contract
+# doc/kernels/VECTOROP_I8_RTL_KERNEL.md): its registers beyond VectorOPKernel's, and a
+# Start that runs the int8 mode when fmt b0 is set, else the Q8.8 model (emu_vo16_start).
+_VOP8_EXTRA = r"""
+#include <stdlib.h>
+#define XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA 0x84
+static uint32_t emu_vo8_fmt, emu_vo8_shift;
+static int32_t emu_vo8_lo = INT32_MIN, emu_vo8_hi = INT32_MAX;
+static inline void XVectoropkernel8_Set_fmt(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_fmt = (uint32_t)v; }
+static inline void XVectoropkernel8_Set_shift(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_shift = (uint32_t)v; }
+static inline void XVectoropkernel8_Set_clip_lo(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_lo = (int32_t)(uint32_t)v; }
+static inline void XVectoropkernel8_Set_clip_hi(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_hi = (int32_t)(uint32_t)v; }
+static inline int64_t emu_vo8_rne_shr(int64_t v, int s)
+{
+    int64_t fl, rem, half;
+    if (s == 0) return v;
+    fl = v >> s; rem = v - (fl << s); half = (int64_t)1 << (s - 1);
+    return (rem > half || (rem == half && (fl & 1))) ? fl + 1 : fl;
+}
+static inline void XVectoropkernel8_Start(XVectoropkernel8 *p)
+{
+    const int sa = (int)(emu_vo8_shift & 15u), sb = (int)((emu_vo8_shift >> 8) & 15u);
+    const int so = (int)((emu_vo8_shift >> 16) & 31u);
+    const int xa = (emu_vo8_fmt >> 1) & 1u, xb = (emu_vo8_fmt >> 2) & 1u, xc = (emu_vo8_fmt >> 3) & 1u;
+    const int64_t vlo = -((int64_t)1 << 24), vhi = ((int64_t)1 << 24) - 1;
+    const int64_t lo = emu_vo8_lo < vlo ? vlo : emu_vo8_lo > vhi ? vhi : emu_vo8_lo;
+    const int64_t hi = emu_vo8_hi < vlo ? vlo : emu_vo8_hi > vhi ? vhi : emu_vo8_hi;
+    const unsigned outer = p->outer ? p->outer : 1u;
+    unsigned o, i, nw;
+    if (!(emu_vo8_fmt & 1u)) { emu_vo16_start(p); return; }
+    nw = (p->size + 15u) / 16u * 16u;
+    for (o = 0; o < outer; o++) {
+        const int8_t *A = (const int8_t *)(uintptr_t)p->a + (size_t)o * p->a_inc;
+        const int8_t *B = p->b ? (const int8_t *)(uintptr_t)p->b + (size_t)o * p->b_inc : NULL;
+        int8_t *C = (int8_t *)(uintptr_t)p->c + (size_t)o * (p->a_inc + p->b_inc);
+        for (i = 0; i < nw; i++) {
+            int64_t av, bv, v, r;
+            if (i >= p->size) { C[i] = 0; continue; }
+            av = (int64_t)A[i] + (xa ? 128 : 0);
+            bv = (p->op <= 2u && B) ? (int64_t)B[i] + (xb ? 128 : 0) : 0;
+            v = p->op == 0u ? (av << sa) + (bv << sb) : p->op == 1u ? (av << sa) - (bv << sb)
+                : p->op == 2u ? av * bv : (av << sa);
+            v = v < lo ? lo : v > hi ? hi : v;
+            r = emu_vo8_rne_shr(v, so);
+            if (xc) { r = r < 0 ? 0 : r > 255 ? 255 : r; C[i] = (int8_t)(r - 128); }
+            else C[i] = (int8_t)(r < -128 ? -128 : r > 127 ? 127 : r);
+        }
+    }
+}
+"""
+
+
+def vop8_source() -> str:
+    """The emulated xvectoropkernel8.h: the int16 model under the 8-bit driver's names
+    (VectorOPKernel8's int16 modes are VectorOPKernel's, but DIV)."""
+    src = _as_8bit(vop_source(), "XVectoropkernel")
+    head = "static inline void XVectoropkernel8_Start(XVectoropkernel8 *p)"
+    assert src.count(head) == 1
+    return src.replace(head, "static inline void emu_vo16_start(XVectoropkernel8 *p)") + _VOP8_EXTRA
+
+
 def _smx_tab() -> str:
     from src.vectorop_smx import TAB
     return ", ".join(str(int(v)) for v in TAB)
@@ -952,7 +1023,8 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     for kd in cg._active_kernels:
         if kd.name not in ("VectorOPKernel", "MatmulKernel", "ConvKernel", "RowOpsKernel"):
             raise RuntimeError(f"host emulation has no model of {kd.name}")
-        if kd.driver_prefix.endswith("8") and kd.name not in ("MatmulKernel", "ConvKernel"):
+        if kd.driver_prefix.endswith("8") and kd.name not in ("MatmulKernel", "ConvKernel", "VectorOPKernel",
+                                                               "RowOpsKernel"):
             raise RuntimeError(f"host emulation has no model of the 8-bit {kd.name} yet")
     inc, src, tst, emu = (os.path.join(workdir, d) for d in ("include", "src", "test", "emu"))
     for d in (inc, src, tst, emu):
@@ -971,6 +1043,8 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     w(os.path.join(emu, "xmatmulkernel.h"), _MM)
     w(os.path.join(emu, "xmatmulkernel8.h"), _MM8)
     w(os.path.join(emu, "xconvkernel8.h"), _CV8)
+    w(os.path.join(emu, "xvectoropkernel8.h"), vop8_source())
+    w(os.path.join(emu, "xrowopskernel8.h"), _as_8bit(_ROWOPS, "XRowopskernel"))
     w(os.path.join(emu, "xconvkernel.h"), _CONV)
     w(os.path.join(emu, "xrowopskernel.h"), _ROWOPS)
     shutil.copy(os.path.join(_ROOT, "runtime", "inference_prof.h"), inc)

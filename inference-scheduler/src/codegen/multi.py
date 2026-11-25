@@ -351,7 +351,12 @@ class MultiEntryGenerator:
         parts.append(cg._init_function())
         for name, _g in self.entries:
             parts.append(self.cgs[name]._inference_function())
-        return "\n".join(parts) + "\n"
+        src = "\n".join(parts) + "\n"
+        from .. import platform_config
+        if platform_config.is_i8():
+            from ..kernels import rename_8bit
+            src = rename_8bit(src)
+        return src
 
     def generate_buf_impl(self) -> str:
         return self.cg.generate_buf_impl()

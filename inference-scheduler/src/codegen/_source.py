@@ -163,7 +163,12 @@ class _SourceMixin:
             self._init_function(),
             self._inference_function(),
         ]
-        return "\n".join(parts) + "\n"
+        src = "\n".join(parts) + "\n"
+        from .. import platform_config
+        if platform_config.is_i8():
+            from ..kernels import rename_8bit
+            src = rename_8bit(src)
+        return src
 
     def _source_includes(self) -> str:
         stdio = '#include <stdio.h>    /* fopen, fread, snprintf, fprintf */\n' \
@@ -1074,10 +1079,14 @@ class _SourceMixin:
     def _run_op_helper(self) -> str:
         nodes          = self._graph.nodes
         # All VectorOP ScheduledNodes use run_op() (broadcast via outer/inc params)
-        need_run_op    = self._has_vectorop_nodes
+        # (an element-wise node in VectorOPKernel8's int8 mode calls run_op8)
+        need_run_op    = any((isinstance(sn, ScheduledNode) and not sn.k8)
+                             or (isinstance(sn, LlmKernelNode) and sn.kernel_name == "VectorOPKernel")
+                             for sn in nodes)
+        need_run_op8   = any(isinstance(sn, ScheduledNode) and sn.k8 for sn in nodes)
         # run_op_act(): fused activations, and the LLM nodes' activation calls
         need_run_op_act = any(
-            (isinstance(sn, ScheduledNode) and not sn.uses_run_op)
+            (isinstance(sn, ScheduledNode) and not sn.uses_run_op and not sn.k8)
             or (isinstance(sn, LlmKernelNode) and sn.uses_activation_unit) for sn in nodes
         )
         need_act_unit = self._uses_activation_unit
@@ -1171,6 +1180,9 @@ class _SourceMixin:
                           "#else\n"
                           "    (void)alpha;\n"
                           "#endif\n")
+        if need_run_op8:
+            from ..vectorop8 import RUN_OP8_C
+            parts.append(RUN_OP8_C.replace("@VOP@", vop_var))
         if need_run_op:
             parts.append(
                 "/*\n"
@@ -1233,6 +1245,9 @@ class _SourceMixin:
                 f"    XVectoropkernel_Set_b_inc(&{vop_var}, b_inc);\n"
                 f"    XVectoropkernel_Set_act(&{vop_var}, VECTOROP_ACT_NONE);\n"
                 + alpha_reg +
+                "#ifdef XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA  /* VectorOPKernel8: the Q8.8 mode */\n"
+                f"    XVectoropkernel8_Set_fmt(&{vop_var}, 0u);\n"
+                "#endif\n"
                 f"    XVectoropkernel_Start(&{vop_var});\n"
                 "}\n"
             )
@@ -1267,6 +1282,9 @@ class _SourceMixin:
                 f"    XVectoropkernel_Set_b_inc(&{vop_var}, b_inc);\n"
                 f"    XVectoropkernel_Set_act(&{vop_var}, act);\n"
                 + alpha_arg +
+                "#ifdef XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA  /* VectorOPKernel8: the Q8.8 mode */\n"
+                f"    XVectoropkernel8_Set_fmt(&{vop_var}, 0u);\n"
+                "#endif\n"
                 f"    XVectoropkernel_Start(&{vop_var});\n"
                 "}\n"
             )
@@ -1309,6 +1327,9 @@ class _SourceMixin:
                 f"    XVectoropkernel_Set_smx_cm(&{vop_var}, cm);\n"
                 f"    XVectoropkernel_Set_smx_cfg(&{vop_var}, cfg);\n"
                 f"    XVectoropkernel_Set_smx_mask(&{vop_var}, mask);\n"
+                "#ifdef XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA  /* VectorOPKernel8: the Q8.8 mode */\n"
+                f"    XVectoropkernel8_Set_fmt(&{vop_var}, 0u);\n"
+                "#endif\n"
                 f"    XVectoropkernel_Start(&{vop_var});\n"
                 "}\n"
             )

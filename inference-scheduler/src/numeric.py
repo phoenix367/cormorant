@@ -390,6 +390,10 @@ def check(nodes, dtype) -> None:
                     raise NumericError(f"{label}: '{src.onnx_name}' and '{out.onnx_name}' "
                                        f"must carry the same exponents")
             continue
+        if platform_config.is_i8():
+            from .vectorop8 import is_int8
+            if is_int8(sn):                 # VectorOPKernel8's int8 mode (src/vectorop8.py checks)
+                continue
         if any(t.exp is not None for t in ts):
             raise NumericError(f"{label}: tensors with power-of-two exponents are only "
                                f"supported on MatMul and the LLM host ops")

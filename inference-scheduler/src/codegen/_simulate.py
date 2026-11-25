@@ -44,7 +44,7 @@ import numpy as np
 from ..nodes  import (
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_RELU, OP_RELU6,
     ACT_RELU, ACT_RELU6, ACTIVATION_OPS, job_act,
-    MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode, SpaceToDepthNode,
+    MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode, SpaceToDepthNode, ScheduledNode,
     POOL_MAX, POOL_AVG,
 )
 from ..tensor import TensorInfo
@@ -627,6 +627,13 @@ class _SimulateMixin:
         for i, sn in enumerate(nodes):
             for name in dying.get(i - 1, ()):
                 arrays.pop(name, None)
+            if isinstance(sn, ScheduledNode) and sn.k8:
+                # VectorOPKernel8's int8 mode (the 8-bit platform): int8_spec.vop8
+                from ..vectorop8 import simulate as _vop8
+                arrays[sn.output.onnx_name] = _vop8(
+                    sn, arrays[sn.inputs[0].onnx_name],
+                    arrays[sn.inputs[1].onnx_name] if sn.arity == 2 else None).reshape(sn.output.shape)
+                continue
             if isinstance(sn, (MatmulNode, MatmulConvNode)):
                 # A MatMul lowered onto ConvKernel (MatmulConvNode) computes
                 # exactly what MatmulKernel computes: exact Q8.8 products,

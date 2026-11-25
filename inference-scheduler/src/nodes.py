@@ -342,6 +342,15 @@ class ScheduledNode:
     # LeakyReLU's slope, the kernel's alpha register (alpha / 2^16): set for
     # an OP_LEAKY_RELU node (vectorop_act.py) and carried by its fusion.
     alpha:              int  = field(default=0, init=False)
+    # VectorOPKernel8's int8 mode (the 8-bit platform, src/vectorop8.py): k8 and its
+    # op code, fmt / shift / clip registers and the tensors' exponents (fa, fb, fo)
+    k8:                 bool = field(default=False, init=False)
+    vop8_op:            int  = field(default=0, init=False)
+    vop8_fmt:           int  = field(default=0, init=False)
+    vop8_shift:         int  = field(default=0, init=False)
+    vop8_lo:            int  = field(default=0, init=False)
+    vop8_hi:            int  = field(default=0, init=False)
+    vop8_exps:          tuple = field(default=(0, 0, 0), init=False)
 
     @property
     def fusable_act(self) -> Optional[int]:
@@ -374,6 +383,12 @@ class ScheduledNode:
             )
 
         op_code, arity = _ONNX_OP_MAP[op_type]
+        if op_code == OP_DIV:
+            from . import platform_config
+            if not platform_config.kernel_flag("vectorop", "div", True):
+                raise SchedulerError(
+                    f"Div node '{node.name or op_type}': the platform's VectorOPKernel has no DIV "
+                    f"(platforms/{platform_config.name()}.json kernels.vectorop.div)")
 
         # Resolve input tensors (skip empty optional inputs)
         inputs = []
@@ -525,6 +540,9 @@ class ScheduledNode:
         output's alloc_size is used as op_size so run_op() covers the full
         padded buffer when the output inherited stride from upstream.
         """
+        if self.k8:
+            from .vectorop8 import emit_call as _emit8
+            return _emit8(self)
         a  = self.inputs[0].c_name
         b  = self.inputs[1].c_name if self.arity == 2 else "NULL"
         c  = self.output.c_name
