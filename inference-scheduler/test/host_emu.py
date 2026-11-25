@@ -884,15 +884,18 @@ static ro_param_t ro_param(const XRowopskernel *q, uint32_t c)
     r.sh_a = e[8] & 63u; r.sh_b = e[9] & 63u; r.sh_c = e[10] & 63u;
     return r;
 }
+/* kinds: 0 int16, 1 int32, 2 float32, 3 int8 (RowOpsKernel8's K_I8, INT8_PLAN §10.10) */
 static int64_t ro_elem(u64 addr, unsigned kind)
 {
     if (kind == 0u) { int16_t v; memcpy(&v, (const void *)(uintptr_t)addr, 2); return v; }
+    if (kind == 3u) return *(const int8_t *)(uintptr_t)addr;
     else { int32_t v; memcpy(&v, (const void *)(uintptr_t)addr, 4); return v; }
 }
+static inline int64_t ro_sat8(i128 x) { return x > 127 ? 127 : x < -127 ? -127 : (int64_t)x; }
 static void ro_row_write(u64 addr, const int64_t *vals, unsigned n, unsigned kind)
 {
     unsigned char *d = (unsigned char *)(uintptr_t)addr;
-    unsigned nb = kind == 0u ? 2u : 4u, bytes = n * nb, c, i;
+    unsigned nb = kind == 0u ? 2u : kind == 3u ? 1u : 4u, bytes = n * nb, c, i;
     for (c = 0; c < n; c++) {
         u64 x = (u64)vals[c];
         for (i = 0; i < nb; i++) d[c * nb + i] = (unsigned char)(x >> (8 * i));
@@ -972,7 +975,7 @@ static void ro_job(XRowopskernel *q)
         || (op == 7u && (q->aux & 15u) > 1u && (q->b_s1 & 15u))
         || (q->blocks > 1u && ((q->a_s2 & 15u) || (op != 7u && (q->b_s2 & 15u))))
         || (op != 7u && ((q->c & 15u) || (q->rows > 1u && (q->c_s1 & 15u)) || (q->blocks > 1u && (q->c_s2 & 15u))))
-        || (op == 7u && ((q->c & 1u) || (q->c_s1 & 1u) || (q->c_s2 & 1u) || (q->b_s2 & 1u)))) {
+        || (op == 7u && ck != 3u && ((q->c & 1u) || (q->c_s1 & 1u) || (q->c_s2 & 1u) || (q->b_s2 & 1u)))) {
         fprintf(stderr, "rowops: unaligned job (op %u): a %llx b %llx c %llx p %llx strides %u %u %u %u %u %u\n",
                 op, (unsigned long long)q->a, (unsigned long long)q->b, (unsigned long long)q->c,
                 (unsigned long long)q->p, q->a_s1, q->a_s2, q->b_s1, q->b_s2, q->c_s1, q->c_s2);
@@ -996,15 +999,17 @@ static void ro_job(XRowopskernel *q)
                     if (op == 1u || op == 2u) {
                         i128 s = ((i128)xv << pr.sh_a) + ((i128)yv << pr.sh_b) + ((i128)pr.bq << q->bq_sh);
                         i128 v = ro_rne_shr(scale ? s * (i128)pr.g : s, (int)pr.sh_c);
-                        r = ck == 0u ? ro_sat16(v) : ro_sat32(v);
+                        r = ck == 0u ? ro_sat16(v) : ck == 3u ? ro_sat8(v) : ro_sat32(v);
                         if (relu && r < 0) r = 0;
                     } else if (op == 3u) {
                         r = (int64_t)ro_float_bits(xv, (int)pr.sh_c);
                     } else if (op == 10u) {               /* GATE: tanh = 2 sigma(2a) - 1 */
                         const int64_t th = 2 * ro_sig_q(xv << pr.sh_a) - ((int64_t)1 << 24);
                         r = ro_sat16(ro_rne_shr((i128)th * ro_sig_q(yv << pr.sh_b), (int)pr.sh_c));
+                        if (ck == 3u) r = ro_sat8(r);
                     } else {
                         r = ro_sat16(ro_rne_shr((i128)ro_silu_q(xv << pr.sh_a) * yv, (int)pr.sh_c));
+                        if (ck == 3u) r = ro_sat8(r);
                     }
                     vals[c] = r;
                 }
@@ -1038,21 +1043,20 @@ static void ro_job(XRowopskernel *q)
                     int64_t cs = ro_elem(rb + 4ull * d, 1u), sn = ro_elem(rb + 4ull * (HD + d), 1u);
                     int64_t rot = d < half ? -x[c + half] : x[c - half];
                     i128 s = (((i128)x[c] * cs) << pr.sh_a) + (((i128)rot * sn) << pr.sh_b);
-                    vals[c] = ro_sat16(ro_rne_shr(s, (int)pr.sh_c));
+                    vals[c] = ck == 3u ? ro_sat8(ro_rne_shr(s, (int)pr.sh_c)) : ro_sat16(ro_rne_shr(s, (int)pr.sh_c));
                 }
-                ro_row_write(rc, vals, n, 0u);
-            } else if (op == 7u) {                 /* TRANSPOSE: tile (i2, i1), R rows of L */
-                const uint32_t R = q->aux & 15u, L = n;
+                ro_row_write(rc, vals, n, ck == 3u ? 3u : 0u);
+            } else if (op == 7u) {                 /* TRANSPOSE: tile (i2, i1), R rows of L (bytes: C = K_I8) */
+                const uint32_t R = q->aux & 15u, L = n, eb = ck == 3u ? 1u : 2u;
                 unsigned char *d = (unsigned char *)(uintptr_t)rc;
                 uint32_t dd, r;
                 if (R == 0u || R > 8u) break;
                 for (dd = 0; dd < L; dd++)
-                    for (r = 0; r < R; r++) {
-                        int16_t v = (int16_t)ro_elem(ra + (u64)r * q->b_s1 + 2ull * dd, 0u);
-                        memcpy(d + (q->b_s2 == 2u * R ? (size_t)dd * 2u * R : (size_t)dd * q->b_s2) + 2u * r, &v, 2);
-                    }
-                if (q->b_s2 == 2u * R) {           /* one run: the tail lanes zero */
-                    size_t bytes = (size_t)L * 2u * R, i;
+                    for (r = 0; r < R; r++)
+                        memcpy(d + (q->b_s2 == eb * R ? (size_t)dd * eb * R : (size_t)dd * q->b_s2) + eb * r,
+                               (const void *)(uintptr_t)(ra + (u64)r * q->b_s1 + (u64)eb * dd), eb);
+                if (q->b_s2 == eb * R) {           /* one run: the tail lanes zero */
+                    size_t bytes = (size_t)L * eb * R, i;
                     for (i = bytes; i % 16u; i++) d[i] = 0;
                 }
             }

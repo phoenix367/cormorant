@@ -1973,6 +1973,21 @@ whole flow:
     average with shift −1);
   - Lp and an int8 MaxPool changing the exponent refused.
 
+**Step 2.5, RowOpsKernel8's int8 outputs (2026-11-25).**  The row-ops unit's int8 uses
+are the LLM attention prep's (step 3), so this step builds the general part:
+- **An int8 tensor's Transpose is the byte TRANSPOSE** (A = C = `K_I8`):
+  - the transpose of the last axis, in tiles of 8 rows, its row strides 16-byte
+    aligned (the K image's shape);
+  - any other int8 transpose is refused: the unit's COPY reads no int8, and the host op
+    knows no int8 storage.  So is a change of exponent.
+- **`host_emu`'s row-ops model has the int8 kind:**
+  - one-byte elements and rows;
+  - `sat8` on the stream ops and ROPE;
+  - TRANSPOSE in bytes, its destination at any byte.
+- **Tests:** `test_rowops8.py`: three byte transposes (granules apart or contiguous; 3-D
+  and 2-D) on `host_emu`, and the refusals.
+- **Step 3 brings the rest:** the attention prep's ROPE / COPY into int8 caches.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

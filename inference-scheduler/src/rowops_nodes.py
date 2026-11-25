@@ -278,7 +278,10 @@ class TransposeRoNode(RowOpsNode):
         stride M, ``rows = M / 8`` tiles, ``blocks = B``.
 
     Everything else (odd strides, a last dim not a multiple of 8, other
-    element sizes) stays the host op."""
+    element sizes) stays the host op.  On the 8-bit platform an int8 tensor's
+    Transpose (``dma: "i8"``) is the TRANSPOSE in bytes (RowOpsKernel8's K_I8,
+    INT8_PLAN §10.10): the unit's COPY reads int16 / int32 only, and the host op
+    does not know int8 storage, so any other int8 transpose is refused."""
     kind: str = "copy"            # "copy" | "xpose"
     n: int = 0                    # copy: elements per row; xpose: L
     rows: int = 0
@@ -287,9 +290,12 @@ class TransposeRoNode(RowOpsNode):
     strides: tuple = (0, 0, 0, 0, 0, 0)       # a_s1, a_s2, b_s1, b_s2, c_s1, c_s2 (bytes)
     perm: list = field(default_factory=list)
     pz: object = field(default=None, repr=False)
+    k8: bool = False              # int8 tensors (the 8-bit platform): a byte TRANSPOSE (A = C = K_I8)
 
     @property
     def opword(self) -> int:
+        if self.k8:
+            return rs.opword(rs.OP_XPOSE, rs.K_I8, rs.K_I16, rs.K_I8)
         return rs.opword(rs.OP_COPY, p_bcast=True) if self.kind == "copy" else rs.opword(rs.OP_XPOSE)
 
     @property
@@ -328,10 +334,12 @@ def transpose_job(dims: list, sstr: list, elem_bytes: int = 2):
     5 dims left-padded with 1s and their source strides), or None where the
     unit cannot do it.  Returns (kind, n, rows, blocks, strides)."""
     d = [(int(a), int(b)) for a, b in zip(dims, sstr, strict=True) if a != 1]
-    if elem_bytes != 2 or not d or len(d) > 3:
+    if elem_bytes not in (1, 2) or not d or len(d) > 3:
         return None
     al = 16 // elem_bytes
     if d[-1][1] == 1:                                  # the rows are kept: a COPY
+        if elem_bytes == 1:
+            return None                                # the unit's COPY reads no int8
         if len(d) == 1:
             return None                                # a plain copy: a Reshape, not a transpose
         if len(d) == 2:
@@ -357,6 +365,8 @@ def from_onnx_transpose(node, tensors, index: int, align_elems: int, ctx: HostCo
     from .host_nodes import TransposeNode
     host = TransposeNode.from_onnx_node(node, tensors, index, align_elems, ctx)
     x, y = host.inputs[0], host.output
+    if x.dma == "i8" or y.dma == "i8":
+        return _transpose_i8(node, tensors, index, align_elems, ctx, host)
     if not enabled() or dtype.bytes_per_elem != 2 or x.is_host or y.is_host or x.dma or y.dma \
             or x.is_state or y.is_state or host.offset % align_elems:
         return host
@@ -368,6 +378,30 @@ def from_onnx_transpose(node, tensors, index: int, align_elems: int, ctx: HostCo
                            output=y, index=index, align_elems=align_elems, F=ctx.frac_bits, kind=kind, n=n,
                            rows=rows, blocks=blocks, a_off=host.offset * dtype.bytes_per_elem, strides=strides,
                            perm=list(host.perm), pz=zero_param_tensor(tensors))
+
+
+def _transpose_i8(node, tensors, index: int, align_elems: int, ctx: HostContext, host):
+    """An int8 tensor's Transpose on the 8-bit platform: one byte TRANSPOSE."""
+    from . import platform_config
+    x, y = host.inputs[0], host.output
+    label = node.name or y.onnx_name
+    if not (platform_config.kernel_flag("rowops", "i8", False) and enabled()):
+        raise SchedulerError(f"Transpose '{label}': int8 tensors need the 8-bit row-ops unit "
+                             f"(kernels.rowops.i8)")
+    if x.dma != "i8" or y.dma != "i8" or x.is_state or y.is_state or host.offset % 16:
+        raise SchedulerError(f"Transpose '{label}': an int8 transpose reads and writes int8 DMA tensors "
+                             f"(16-byte aligned)")
+    if x.exp is None or y.exp is None or np.ndim(x.exp) or np.ndim(y.exp) or int(x.exp) != int(y.exp):
+        raise SchedulerError(f"Transpose '{label}': an int8 transpose keeps one exponent")
+    job = transpose_job(host.dims, host.sstr, 1)
+    if job is None or job[0] != "xpose":
+        raise SchedulerError(f"Transpose '{label}': the unit's byte TRANSPOSE cannot do this one "
+                             f"(an int8 transpose of the last axis, rows multiple of {QIMAGE_R}, 16-byte strides)")
+    kind, n, rows, blocks, strides = job
+    return TransposeRoNode(onnx_node=node, inputs=[x, zero_param_tensor(tensors), tables_tensor(tensors)],
+                           output=y, index=index, align_elems=align_elems, F=ctx.frac_bits, kind=kind, n=n,
+                           rows=rows, blocks=blocks, a_off=host.offset, strides=strides,
+                           perm=list(host.perm), pz=zero_param_tensor(tensors), k8=True)
 
 
 # ------------------------------------------------------------------ #
