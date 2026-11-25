@@ -21,7 +21,8 @@ node simulates as MatmulKernel8 does (matmul8.simulate); the features' shifts mu
 lie within 7 of each other (else the MatMul stays on MatmulKernel8).
 
 Enabled where the platform's ConvKernel8 has the int16-weight mode
-(``kernels.conv.w16``; ``AXI_CONV_W16=0`` / ``1`` overrides).
+(``kernels.conv.w16``: the 8-bit bitstreams from 9bba6431cc33 on; ``AXI_CONV_W16=0`` /
+``1`` overrides).
 """
 
 from __future__ import annotations

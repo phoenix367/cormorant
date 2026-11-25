@@ -3,7 +3,7 @@
 
 """P4: MatMuls on ConvKernel8 with int16 conv weights (src/matmul_conv8.py,
 doc/plans/INT8_PLAN.md §11.5) — the 8-bit platform's prefill linears in swapped roles,
-with ``AXI_CONV_W16=1`` (the platform's ``kernels.conv.w16`` waits for a bitstream).
+with ``AXI_CONV_W16=1`` (also the platform's ``kernels.conv.w16`` since bitstream 9bba6431cc33).
 
 Gates: a lowered MatMul's simulation equals int8_spec's W8A16 (the operand rule
 ``w16_operand``, rne per column at the output's exponents) — the arithmetic

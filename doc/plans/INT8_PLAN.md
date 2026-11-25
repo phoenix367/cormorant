@@ -2295,6 +2295,31 @@ The maintainer's choice after §11.4's pricing: implement P4 (§10.9).
     / v / gate / up / down; their δ leave 0–4 bits to spare); the sessions of `factual` and
     `code` (three chunks, then 8 decode steps) equal the study bit for bit.
 
+**Sub-step 4: on the board (2026-11-25).**
+- **The bitstream:** the 8-bit block design rebuilt with P4's ConvKernel8 and the
+  operand rule's MatmulKernel8 (the scratch build of §10.11, its IPs at core revision
+  100 so the block design's upgrade swaps them).
+  - id `9bba6431cc33`, archived in `/mnt/data/bitstreams/kv260_250_i8_9bba6431cc33`;
+  - 250 MHz, WNS +0.093 ns (the worst path PoolingKernel8's, as before), 92.6 k LUT
+    (+0.6 k), 118.5 BRAM tiles, 59 URAM, 619 DSP;
+  - `kernels.conv.w16` is true on the 8-bit platform since this bitstream.
+- **SmolLM2-135M's library with P4** (180 prefill linears on ConvKernel8, one copy of
+  every weight): **the logits bit-exact with the simulation** (`llm_board.py`: every gate
+  prompt 33/33, a re-open identical).
+
+| SmolLM2-135M | P1 (`a342f1f47f5a`) | **P4 (`9bba6431cc33`)** | int16 (production) |
+|---|---:|---:|---:|
+| prefill 16 tokens | 77 ms | **61 ms** (−21 %) | ≈ 83 ms |
+| prefill 64 tokens | 288 ms | **167 ms** (−42 %) | ≈ 100 ms |
+| prefill 256 tokens | 1185 ms | **725 ms** (−39 %) | ≈ 400 ms |
+| decode | 28.3 ms/token | 29.1 ms/token | ≤ 48.5 ms/token |
+| CMA used | 167.9 MB | 169.5 MB | ≈ 300 MB |
+
+- The 256-token prefill is where §11.4's pricing put it (about 0.72 s).
+- The prefill is still 1.6–1.8× the int16 design's from 64 tokens on: its ConvKernel
+  multiplies the linears at 512 MAC/cycle, P4 at 256.
+- Decode is 1.7× faster than int16's; its 0.8 ms over P1's is the GEMVs' kw = 4 image.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·
