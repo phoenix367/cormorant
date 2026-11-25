@@ -641,6 +641,13 @@ class _SimulateMixin:
                              shape=sn.output.shape)
                 continue
 
+            if isinstance(sn, ConvNode) and sn.fmt8:
+                # ConvKernel8 (the 8-bit platform): int8_spec's W8A16 convolution
+                from ..conv8 import simulate as _cv8
+                arrays[sn.output.onnx_name] = _cv8(sn, arrays[sn.inputs[0].onnx_name]).reshape(
+                    sn.output.shape)
+                continue
+
             if isinstance(sn, ConvNode) and any(
                     t.exp is not None or t.wexp is not None or t.chexp is not None
                     for t in (sn.inputs[0], sn.inputs[1], sn.output)):
@@ -885,6 +892,10 @@ class _SimulateMixin:
             encoded = dtype.int_to_storage(flat.astype(np.float64))   # raw integers
         elif t is not None and t.exp is not None:
             encoded = dtype.exp_to_storage(flat, t.exp_full(dtype.frac_bits).reshape(-1))
+        elif t is not None and t.chexp is not None:
+            # one exponent per channel (axis 1) of a 4-D Conv tensor
+            e = np.broadcast_to(np.asarray(t.chexp, np.int64)[None, :, None, None], tuple(t.shape))
+            encoded = dtype.exp_to_storage(flat, e.reshape(-1))
         else:
             encoded = dtype.float_to_storage(flat.astype(np.float64))
 

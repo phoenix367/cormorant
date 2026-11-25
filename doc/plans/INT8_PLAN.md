@@ -1890,6 +1890,30 @@ LLMs:
 - **Not yet:** int8 A (static, blocked with its δ plane) and int8 C, the CNN path's
   (step 4); constant Bs with batch dimensions; a bias.
 
+**Step 2.2a, ConvKernel8: the W8A16 convolution (2026-11-25).**  `src/conv8.py`:
+- **The arithmetic:** an int16 x at one exponent, int8 weights at a per-output-channel
+  exponent, int16 y at its per-channel exponents (`chexp`).  The conv's bias is rounded
+  to the accumulator's grid (`int8_spec.bias_raw`).  The records `{bias, shift}` take
+  the bias tensor's place.
+- **The weights** in ConvKernel8's layout (`[M][ceil(C/16)][kh][kw][16]`, depthwise
+  `[M][roundup(kh·kw, 16)]`) as int8 bytes.
+- **No depthwise channel slices on the 8-bit platform yet.**
+- **The generated C:** `run_conv8` on the `xconvkernel8` driver.
+- **The simulator** follows ConvKernel8's fixtures: im2col, then `int8_spec`.
+- **`host_emu`:** a ConvKernel8 model ported from `cv8_ref.h`.  It covers int8 and int16
+  x, xpad, the y channel pattern and int8 / int16 y; blocked y is not modelled yet.
+- **A general fix:** the expected outputs of a tensor with per-channel exponents (`chexp`)
+  are now encoded at those exponents.
+- **Tests:** `test_conv8.py` (under `AXI_PLATFORM=kv260_i8`):
+  - the simulation equals `int8_spec` (an independent im2col and `matmul_w8a16`);
+  - the weight image equals ConvKernel8's fixture generator's;
+  - the records and the error cases;
+  - the generated C on `host_emu` equals the simulation: 3 × 3 with a bias, a channel
+    tail, depthwise stride 2, 1 × 1, dilation 2 with a batch of 2.
+- **Next, 2.2b:** the int8 storage kind end to end (the simulator's values, the test
+  harness's inputs and outputs), then int8 x (static, offset, blocked) and int8 /
+  blocked y on ConvKernel8 and int8 A / C on MatmulKernel8.
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

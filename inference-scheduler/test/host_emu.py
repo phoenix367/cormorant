@@ -443,6 +443,103 @@ static inline void XMatmulkernel8_Start(XMatmulkernel8 *t)
 }
 """
 
+# ConvKernel8 (the 8-bit platform, src/conv8.py): the testbench oracle
+# kernels/conv_i8_rtl/tb/verilator/cv8_ref.h behind the 8-bit driver's API (bit-exact
+# with int8_spec): x int8 (x 2^(7 - δ)) or int16, xpad for a tap outside the input,
+# int8 weights in their layout, the channel records, acc wrapped at 40 bits,
+# y = sat(rne(acc / 2^s)) int16 or int8 through the y channel pattern.  Blocked y
+# (fmt b3 / b4) is not modelled: the scheduler does not emit it yet.
+_CV8 = r"""
+#include "emu_common.h"
+#include <stdlib.h>
+typedef struct { u64 Ctrl_BaseAddress; u64 x, weight, bias, y, d, dy;
+                 uint32_t batch, in_ch, in_h, in_w, out_ch, out_h, out_w, kh, kw, stride_h, stride_w,
+                 dilation_h, dilation_w, pad_top, pad_left, has_bias, is_depthwise, y_cs, y_cn, y_gs,
+                 fmt, xpad; } XConvkernel8;
+static inline int XConvkernel8_Initialize(XConvkernel8 *p, const char *n)
+{ (void)n; memset(p, 0, sizeof *p); return 0; }
+#define CV8_SET64(f) static inline void XConvkernel8_Set_##f(XConvkernel8 *p, u64 v) { p->f = v; }
+#define CV8_SET(f) static inline void XConvkernel8_Set_##f(XConvkernel8 *p, u64 v) { p->f = (uint32_t)v; }
+CV8_SET64(x) CV8_SET64(weight) CV8_SET64(bias) CV8_SET64(y) CV8_SET64(d) CV8_SET64(dy)
+CV8_SET(batch) CV8_SET(in_ch) CV8_SET(in_h) CV8_SET(in_w) CV8_SET(out_ch) CV8_SET(out_h) CV8_SET(out_w)
+CV8_SET(kh) CV8_SET(kw) CV8_SET(stride_h) CV8_SET(stride_w) CV8_SET(dilation_h) CV8_SET(dilation_w)
+CV8_SET(pad_top) CV8_SET(pad_left) CV8_SET(has_bias) CV8_SET(is_depthwise) CV8_SET(y_cs) CV8_SET(y_cn)
+CV8_SET(y_gs) CV8_SET(fmt) CV8_SET(xpad)
+static inline int XConvkernel8_IsDone(XConvkernel8 *p) { (void)p; return 1; }
+static inline int XConvkernel8_Release(XConvkernel8 *p) { (void)p; return 0; }
+static inline int64_t emu_cv8_wrap40(int64_t v)
+{ const int64_t M = (int64_t)1 << 40; v &= M - 1; return v >= (M >> 1) ? v - M : v; }
+static inline int64_t emu_cv8_rne_shr(int64_t v, int s)
+{
+    int64_t fl, rem, half;
+    if (s == 0) return v;
+    fl = v >> s; rem = v - (fl << s); half = (int64_t)1 << (s - 1);
+    return (rem > half || (rem == half && (fl & 1))) ? fl + 1 : fl;
+}
+static inline void XConvkernel8_Start(XConvkernel8 *t)
+{
+    const int xf = (t->fmt & 3u) == 3u ? 2 : (int)(t->fmt & 3u);
+    const int y16 = (t->fmt & 4u) != 0;
+    const uint64_t hw = (uint64_t)t->in_h * t->in_w, ohw = (uint64_t)t->out_h * t->out_w;
+    const uint64_t dws = ((uint64_t)t->kh * t->kw + 15u) / 16u * 16u;
+    const uint64_t per_m = (uint64_t)t->kh * t->kw * ((t->in_ch + 15u) / 16u) * 16u;
+    const int64_t xpad = (int16_t)(t->xpad & 0xFFFFu);
+    const int64_t lo = y16 ? -32768 : -128, hi = y16 ? 32767 : 127;
+    uint32_t ni, c, m, oy, ox, khi, kwi;
+    uint64_t pp, e;
+    int64_t *xs;
+    if (!y16 && (t->fmt & 24u)) abort();                     /* blocked y: not modelled */
+    xs = (int64_t *)malloc(sizeof(int64_t) * ((size_t)t->batch * t->in_ch * hw + 1u));
+    for (ni = 0; ni < t->batch; ni++)
+        for (c = 0; c < t->in_ch; c++)
+            for (pp = 0; pp < hw; pp++) {
+                e = ((uint64_t)ni * t->in_ch + c) * hw + pp;
+                if (xf == 2) {
+                    const uint8_t *b = (const uint8_t *)(uintptr_t)t->x + 2u * e;
+                    xs[e] = (int16_t)(b[0] | (b[1] << 8));
+                } else {
+                    int dl = xf == 1 ? (((const uint8_t *)(uintptr_t)t->d)
+                                        [((uint64_t)ni * ((t->in_ch + 31u) / 32u) + c / 32u) * hw + pp] & 7) : 0;
+                    xs[e] = (int64_t)((const int8_t *)(uintptr_t)t->x)[e] * ((int64_t)1 << (7 - dl));
+                }
+            }
+    for (ni = 0; ni < t->batch; ni++)
+        for (m = 0; m < t->out_ch; m++) {
+            const uint8_t *pr = (const uint8_t *)(uintptr_t)t->bias + 8u * (size_t)m;
+            const int64_t bias = (int32_t)((uint32_t)pr[0] | ((uint32_t)pr[1] << 8) | ((uint32_t)pr[2] << 16)
+                                           | ((uint32_t)pr[3] << 24));
+            int s = pr[4] & 63;
+            const uint32_t c0 = t->is_depthwise ? m : 0u, c1 = t->is_depthwise ? m + 1u : t->in_ch;
+            const uint64_t cs = t->y_cs ? t->y_cs : ohw;
+            const uint64_t yb = (uint64_t)ni * t->out_ch * ohw
+                + (t->y_cn ? (uint64_t)(m % t->y_cn) * cs + (uint64_t)(m / t->y_cn) * t->y_gs : (uint64_t)m * cs);
+            if (s > 40) s = 40;
+            for (oy = 0; oy < t->out_h; oy++)
+                for (ox = 0; ox < t->out_w; ox++) {
+                    int64_t acc = bias, v;
+                    for (c = c0; c < c1; c++)
+                        for (khi = 0; khi < t->kh; khi++)
+                            for (kwi = 0; kwi < t->kw; kwi++) {
+                                const int64_t ih = (int64_t)oy * t->stride_h - t->pad_top + (int64_t)khi * t->dilation_h;
+                                const int64_t iw = (int64_t)ox * t->stride_w - t->pad_left + (int64_t)kwi * t->dilation_w;
+                                const int64_t xv = (ih < 0 || ih >= t->in_h || iw < 0 || iw >= t->in_w) ? xpad
+                                    : xs[((uint64_t)ni * t->in_ch + c) * hw + (uint64_t)ih * t->in_w + (uint64_t)iw];
+                                const uint64_t wi = t->is_depthwise ? (uint64_t)m * dws + khi * t->kw + kwi
+                                    : (uint64_t)m * per_m + (uint64_t)(c / 16u) * t->kh * t->kw * 16u
+                                      + ((uint64_t)khi * t->kw + kwi) * 16u + c % 16u;
+                                acc += xv * (int64_t)((const int8_t *)(uintptr_t)t->weight)[wi];
+                            }
+                    v = emu_cv8_rne_shr(emu_cv8_wrap40(acc), s);
+                    v = v < lo ? lo : v > hi ? hi : v;
+                    pp = yb + (uint64_t)oy * t->out_w + ox;
+                    if (y16) { int16_t w16 = (int16_t)v; memcpy((uint8_t *)(uintptr_t)t->y + 2u * pp, &w16, 2); }
+                    else ((int8_t *)(uintptr_t)t->y)[pp] = (int8_t)v;
+                }
+        }
+    free(xs);
+}
+"""
+
 _CONV = r"""
 #include "emu_common.h"
 #include <stdlib.h>
@@ -855,7 +952,7 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     for kd in cg._active_kernels:
         if kd.name not in ("VectorOPKernel", "MatmulKernel", "ConvKernel", "RowOpsKernel"):
             raise RuntimeError(f"host emulation has no model of {kd.name}")
-        if kd.driver_prefix.endswith("8") and kd.name != "MatmulKernel":
+        if kd.driver_prefix.endswith("8") and kd.name not in ("MatmulKernel", "ConvKernel"):
             raise RuntimeError(f"host emulation has no model of the 8-bit {kd.name} yet")
     inc, src, tst, emu = (os.path.join(workdir, d) for d in ("include", "src", "test", "emu"))
     for d in (inc, src, tst, emu):
@@ -873,6 +970,7 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
     w(os.path.join(emu, "xvectoropkernel.h"), vop_source())
     w(os.path.join(emu, "xmatmulkernel.h"), _MM)
     w(os.path.join(emu, "xmatmulkernel8.h"), _MM8)
+    w(os.path.join(emu, "xconvkernel8.h"), _CV8)
     w(os.path.join(emu, "xconvkernel.h"), _CONV)
     w(os.path.join(emu, "xrowopskernel.h"), _ROWOPS)
     shutil.copy(os.path.join(_ROOT, "runtime", "inference_prof.h"), inc)

@@ -278,6 +278,8 @@ def encode_conv_weights(nodes, dtype) -> Dict[str, int]:
     bits unchanged; ``wexp`` records the exponent (the simulator's value is
     data * 2^(F - wexp)).  The packed images are rebuilt.  Returns
     {weight / bias name: saturated count}."""
+    if platform_config.is_i8():                  # src/conv8.py encodes ConvKernel8's weights
+        return {}
     from .nodes import ConvNode, _pack_conv_weight, _pad_conv_bias
     F = dtype.frac_bits
     lo, hi = dtype.raw_range

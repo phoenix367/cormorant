@@ -58,6 +58,7 @@ from . import rowops_nodes
 from . import smx_nodes
 from .matmul_gemv import choose_gemv
 from . import matmul8
+from . import conv8
 from . import fc_conv as fc_conv_mod
 
 _ALL_SUPPORTED_OP_TYPES: frozenset = (
@@ -891,11 +892,15 @@ class OnnxGraph:
             is_ap_fixed_16_8=(_dtype.name == AP_FIXED_16_8.name),
             graph_io=self._input_names + self._output_names,
             kw_hint=matmul_gemv_kw, perf_model=perf_model, plan_log=self.plan_log)
-        self.dw_slice_stats = self._choose_dw_slices(dw_slice)
+        # (no channel slices on ConvKernel8 yet: src/conv8.py)
+        self.dw_slice_stats = self._choose_dw_slices("off" if conv8.enabled() else dw_slice)
         self._pack_matmul_weights()
         if matmul8.enabled():
             # MatmulKernel8: int8 weights in the chosen layouts, the column records
             self.weights_saturated.update(matmul8.finalize(self._nodes, self._tensors))
+        if conv8.enabled():
+            # ConvKernel8: int8 weights in its layout, the channel records
+            self.weights_saturated.update(conv8.finalize(self._nodes, self._tensors))
         self._choose_slice_views()
         self.order_log = None
         if self.plan.enabled:

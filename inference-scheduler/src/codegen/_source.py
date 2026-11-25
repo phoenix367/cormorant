@@ -108,6 +108,34 @@ def _run_matmul8_helpers(mm_var: str, plain: bool, at: bool) -> str:
             + "}\n")
     return "".join(out)
 
+
+def _run_conv8_helper(cv_var: str) -> str:
+    """run_conv8(): ConvKernel8 (the 8-bit platform, src/conv8.py,
+    doc/kernels/CONV_I8_RTL_KERNEL.md).  p: the channel records {int32 bias, u8
+    shift} (always read; has_bias ignored); fmt: b1:0 x, b2 y int16; xpad: a tap
+    outside the input as the accumulator sees it; y dense (no channel pattern), no
+    δ planes."""
+    regs = [("x", "inference_buf_phys(x)"), ("weight", "inference_buf_phys(w)"),
+            ("bias", "inference_buf_phys(p)"), ("y", "inference_buf_phys(y)")]
+    regs += [(r, r) for r in ("batch", "in_ch", "in_h", "in_w", "out_ch", "out_h", "out_w", "kh", "kw",
+                              "stride_h", "stride_w", "dilation_h", "dilation_w", "pad_top", "pad_left",
+                              "is_depthwise", "fmt", "xpad")]
+    regs += [("has_bias", "1u"), ("y_cs", "0u"), ("y_cn", "0u"), ("y_gs", "0u"),
+             ("d", "(uint64_t)0"), ("dy", "(uint64_t)0")]
+    body = "".join(f"    XConvkernel8_Set_{r}(&{cv_var}, {v});\n" for r, v in regs)
+    return ("/*\n"
+            " * run_conv8() — program XConvkernel8 (ConvKernel8) and start; NON-BLOCKING,\n"
+            " * as run_conv().  w: the int8 weight image; p: the channel records.\n"
+            " */\n"
+            "static void run_conv8(\n"
+            "    inference_buf_t *x, inference_buf_t *w, inference_buf_t *p, inference_buf_t *y,\n"
+            "    uint32_t batch, uint32_t in_ch, uint32_t in_h, uint32_t in_w,\n"
+            "    uint32_t out_ch, uint32_t out_h, uint32_t out_w,\n"
+            "    uint32_t kh, uint32_t kw, uint32_t stride_h, uint32_t stride_w,\n"
+            "    uint32_t dilation_h, uint32_t dilation_w, uint32_t pad_top, uint32_t pad_left,\n"
+            "    uint32_t is_depthwise, uint32_t fmt, uint32_t xpad)\n"
+            "{\n" + body + f"    XConvkernel8_Start(&{cv_var});\n}}\n")
+
 class _SourceMixin:
     """Generates src/inference.c."""
 
@@ -1068,9 +1096,11 @@ class _SourceMixin:
         need_run_conv = self._has_conv_nodes and any(
             not (isinstance(sn, MatmulConvNode) and sn.calls > 1)
             and not isinstance(sn, LlmAttnConvNode)
-            and not (isinstance(sn, ConvNode) and sn.sliced)
+            and not (isinstance(sn, ConvNode) and (sn.sliced or sn.fmt8))
             for sn in nodes if sn.kernel_name == "ConvKernel"
         )
+        # run_conv8: ConvKernel8 (the 8-bit platform, src/conv8.py)
+        need_run_conv8 = any(isinstance(sn, ConvNode) and sn.fmt8 for sn in nodes)
         # run_conv_dw_at: depthwise Convs issued as channel-slice calls
         need_run_conv_dw = any(isinstance(sn, ConvNode) and sn.sliced for sn in nodes)
         need_run_conv_at = any(
@@ -1106,6 +1136,8 @@ class _SourceMixin:
         if conv_helpers:
             titles.append(" / ".join(conv_helpers) + " — ConvKernel dispatch helper"
                           + ("s" if len(conv_helpers) > 1 else ""))
+        if need_run_conv8:
+            titles.append("run_conv8() — ConvKernel8 dispatch helper")
         if need_run_pool:
             titles.append("run_pool() — PoolingKernel dispatch helper")
         if need_run_rowops:
@@ -1463,6 +1495,9 @@ class _SourceMixin:
                 f"    kernel_wait(KERNEL_MATMUL);\n"
                 "}\n"
             )
+
+        if need_run_conv8:
+            parts.append(_run_conv8_helper(conv_var))
 
         if need_run_conv:
             parts.append(

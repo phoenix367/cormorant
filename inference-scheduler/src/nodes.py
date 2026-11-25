@@ -1248,6 +1248,13 @@ class ConvNode:
     # Depthwise channel slices (OnnxGraph(dw_slice=...), cost_model.dw_slice):
     # channels per ConvKernel call; 0 = one call over every channel.
     dw_slice:    int = 0
+    # ConvKernel8 (the 8-bit platform, src/conv8.py): its fmt register (0 = the int16
+    # ConvKernel's call); inputs then [x, w, P] (P the channel records), the channels'
+    # shifts and biases at the accumulator's grid, x's exponent (the simulator's)
+    fmt8:        int = 0
+    cv8_shift:   Optional[np.ndarray] = field(default=None, repr=False)
+    cv8_bias:    Optional[np.ndarray] = field(default=None, repr=False)
+    cv8_xexp:    int = 0
 
     # Compatibility shims — never set by callers.
     outer_count:        int  = field(default=1,    init=False)
@@ -1566,6 +1573,16 @@ class ConvNode:
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         x      = self.inputs[0].c_name
         weight = self.inputs[1].c_name
+        if self.fmt8:
+            # ConvKernel8 (src/conv8.py): the records P in place of the bias, fmt, xpad 0
+            return (
+                f"    run_conv8({x}, {weight}, {self.inputs[2].c_name}, {self.output.c_name},\n"
+                f"              {self.batch}u, {self.in_ch}u, {self.in_h}u, {self.in_w}u,\n"
+                f"              {self.out_ch}u, {self.out_h}u, {self.out_w}u,\n"
+                f"              {self.kh}u, {self.kw}u, {self.stride_h}u, {self.stride_w}u,\n"
+                f"              {self.dilation_h}u, {self.dilation_w}u, {self.pad_top}u, {self.pad_left}u,"
+                f" {int(self.is_depthwise)}u, {self.fmt8}u, 0u);"
+            )
         bias   = self.inputs[2].c_name if self.has_bias else "NULL"
         y      = self.output.c_name
         hb     = "1u" if self.has_bias else "0u"
