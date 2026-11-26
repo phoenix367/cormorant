@@ -2608,7 +2608,10 @@ design without MatmulKernel8 and its bitstream.
     `host_emu`'s model, `test_matmul8.py`, the int8 prefill merge `AttnMerge8RoNode`, and
     the MatmulKernel8 benchmarks (`perf_config_i8.json.example`: 32 cases).
 - **The study:** `i8o16`, P·V into int16 at the `pv` class's coarsest exponent.
-  `llm_project.I8_FLAGS` and the tiny Llama's policy carry it.
+  `llm_project.I8_FLAGS` and the tiny Llama's policy carry it.  SmolLM2-135M on the 12
+  windows of step 2's table (float 18.151): `…+i8a16+i8r1+i8p16+i8o16` ppl **18.252
+  (+0.56 %)**, top-1 held-out 0.950, KL 0.0078, 3/12 identical answers — against 18.256
+  (+0.58 %), 0.941, 0.010 with the int8 o input.
 - **Gates:**
   - the tiny Llama's session equals the study and `host_emu` (decode and prefill);
   - the CNN and YOLO tests' classifiers are convs;
@@ -2674,6 +2677,102 @@ No `Synth 8-4767`; the PS ports 128-bit; the board shows four kernel UIO devices
 - MobileNet v2: 78.60 % (77.40 %), 94.0 %;
 - YOLOv5n (`i8+a16+in16`, COCO128): mAP@0.5:0.95 **0.3421** (int16 0.3429, float 0.349).
   No channel-block writer is needed.
+
+### 11.10 ConvKernel8 faster (2026-11-26)
+
+**The maintainer's decision:** both steps, the GEMV path first, the RTL by a background
+agent:
+1. **A few-row GEMV path.**  The decode linears and the LM head in P4's roles: out_ch =
+   the A rows (1 in decode), the int16 A as conv weights (two instants a tap), the weight
+   image as x.  They run at 12.4 MAC/cycle with ideal memory.  The issue, not the memory,
+   caps them near 16: one of the 16 output columns works and each tap takes two instants.
+   - The aim is ~32 MAC/cycle, one weight byte a cycle per pixel lane: the idle columns
+     (for instance the hi and lo planes on two of them) and the weight image through two
+     read ports (gmem1 idles in these jobs).
+   - The target is SmolLM2-135M's decode back toward MatmulKernel8's 29 ms/token, from
+     74.7.
+2. **1024 MAC/cycle by 32 input lanes.**  More pixels or output channels would double
+   the accumulators' UltraRAM, and 59 of the 64 are used.  The reduction dimension
+   touches the accumulators once a window.
+   - Two 16-DSP chains per pixel and channel pair, summed in the accumulating stage: the
+     packed pair's 19-bit fields hold 16-term sums only.
+   - A 32-lane weight cache and patch in block RAM, about +256 DSP (775 free).
+   - For CNN 3 × 3 convs (~505 of 512 MAC/cycle today: about 13 of ResNet-18's 21.8 ms)
+     and P4's prefill (~240), up to 2×.
+
+**Step 1 done (2026-11-26, the RTL; `doc/kernels/CONV_I8_RTL_KERNEL.md` §The x stream
+and the paired planes).**  Measured, the premise above was half right: the x path bound
+the GEMVs, not the issue.
+- **The bound:** int8 conv weights (one instant a tap) took the same 73 k cycles as int16
+  ones for 576 → 1536.  The x loader kept one input row in flight against the read
+  latency, about 12 bytes a cycle.
+- **The x stream:** a 1 × kw GEMV-shaped job's x bypasses the line buffer, its channels
+  split over gmem0 and gmem1 (32 bytes a cycle, 16/17 of it with a blocked x's δ words).
+- **The paired planes:** int16 weights with ≤ 8 output channels take a tap's two planes in
+  one instant, on a packed pair's two fields.
+- **The interface:** chosen from the job's registers, so the register map, the layouts and
+  the scheduler are unchanged.  gmem1's outstanding reads go 8 → 16.
+- **Cycles,** testbench, ideal memory / the bench's random timing:
+
+  | job (out_ch 1) | before | after | random timing |
+  |---|---:|---:|---:|
+  | 576 → 1536 | 73 111 | 31 232 (2.34×) | 2.10× |
+  | 1536 → 576 | 72 123 | 30 365 (2.38×) | 2.11× |
+  | LM head 576 → 49 152 | 2 285 353 | 945 237 (2.42×, 30 MAC/cycle) | 2.20× |
+  | P4 prefill 256 tokens | 335 694 | 335 694 | unchanged |
+
+- **Verification:** 53 fixtures (15 new), random jobs over 14 seeds, five mutations
+  caught, and ConvI8RtlDsp.
+- **Out of context at 300 MHz:** WNS +0.038 ns; 20.9 k LUT (+2.4 k), 32.9 k FF; BRAM, URAM
+  and DSP unchanged.
+- **For step 2:** the GEMVs are now bound by their weight bytes (two ports × 16 B), so 32
+  input lanes will not speed them up; step 2 is for the MAC-bound jobs.
+
+**On the board (2026-11-26).**
+- **The first bitstream, `c032ed5fd4fa`** (gmem1 on HPC1 as before): bit-exact, the six
+  CNNs and SmolLM2-135M 33 / 33, but decode only 74.7 → 66.8 ms/token.
+- **The GEMVs depended on where the channel planes sit.**  One-row P4 GEMVs (`bench_conv8`,
+  in_ch 144, kw 4) by plane stride S = in_h · in_w:
+  - at 4–24 KB multiples of 4 KB: 6.6–7.3 GB/s, the testbench's ~28 MAC/cycle;
+  - otherwise 1.9–3.6 GB/s, the further from a 4 KB multiple the slower (2 KB: 2.4,
+    6 KB: 2.1).  SmolLM2's planes are 2 304 and 6 144 bytes, so its decode GEMVs ran at
+    the old path's rate (576 → 1536: 0.348 → 0.445 ms).
+  - The row count and width don't matter (16 × 256, 32 × 128 and 64 × 64 are identical),
+    nor do the δ words, and the old loader is flat at 2.6–2.7 GB/s.
+  - The DDR controller's map (ADDRMAP, read on the board) is plain: byte bit 6 the bank
+    group, 3–5 and 7–13 the column, 14–15 the bank, 16+ the row.  It does not explain a
+    2 KB stride being slow.
+- **The cause was gmem1's path through the CCI (HPC1).**  The bitstream **`5fe32857de1e`**
+  moves ConvKernel8's gmem1 (the weights, half of a GEMV's x) to its own interconnect on
+  **S_AXI_HP3_FPD** (DDRC port 5; scratch `hw8/w_hp3.tcl`; WNS +0.067 ns):
+  - every stride runs at 6.6–7.4 GB/s, except a multiple of 32 KB, where the 16 channels
+    sit in one or two DRAM banks (32 KB 4.7, 64 KB 2.5);
+  - the GEMVs: 576 → 576 0.130 → 0.053 ms, 576 → 1536 0.348 → 0.131 ms (MatmulKernel8 0.145),
+    1536 → 576 0.335 → 0.127 ms; the LM head 25.0 → 12.2 ms (its planes are 6 × 32 KB);
+  - the weight loader off the CCI speeds the rest up too: the 256-token 1536 → 576 linear
+    4.23 → 3.58 ms, the decode q·Kᵀ 0.037 → 0.031 ms.
+
+  | | `5fe32857de1e` | `ee5114712427` | int16 production |
+  |---|---:|---:|---:|
+  | SmolLM2-135M decode (ms/token) | **37.0** | 74.7 | ≤ 48.5 |
+  | prefill 16 / 64 / 256 (ms) | **52.5 / 151.6 / 594.7** | 77 / 164 / 639 | ~83 / 100 / 400 |
+  | ResNet-18 (ms) | **19.24** | 21.76 | 19.97 |
+  | MobileNet v1 / v2 (ms) | **18.17 / 12.55** | 19.76 / 14.03 | 20.52 / 17.58 |
+  | YOLOv5n (ms) | 45.10 | 45.48 | 44.77 |
+  | mnist-8 / LeNet (ms) | 0.097 / 1.131 | 0.098 / 1.148 | 0.116 / 1.238 |
+
+  Every gate bit-exact: the six CNNs (`run_remote_tests.py`), SmolLM2-135M 33 / 33.
+- **The LM head's banks (the scheduler):** a one-row P4 MatMul whose planes are a multiple of
+  32 KB runs as column chunks (`matmul_conv8.col_chunks`, the image chunk after chunk, a
+  call and a δ plane per chunk).  SmolLM2's LM head is 4 chunks of 12 288 columns (planes of
+  48 KB): 12.2 → 4.1 ms (6.9 GB/s).
+- **SmolLM2-135M with the chunked LM head on `5fe32857de1e`:** logits bit-exact 33 / 33,
+  decode **29.0 ms/token** (MatmulKernel8 29.1, int16 ≤ 48.5); prefill 16 / 64 / 256
+  tokens 45 / 144 / 587 ms.
+  - The decode profile: the linears 18.9 ms (5.6 GB/s), the LM head 4.1, attention 4.2
+    (the host softmax 1.55), other 2.1.
+  - The 8-bit benchmarks' baseline: `kv260_i8-5fe32857de1e.json` (37 cases, the one-row
+    P4 GEMVs among them).
 
 ## Sources
 

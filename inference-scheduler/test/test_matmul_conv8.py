@@ -152,8 +152,57 @@ class TestP4(unittest.TestCase):
         self.assertEqual([n for n in names if "@" in n], [])
 
 
+@mock.patch.dict(os.environ, {"AXI_CONV_W16": "1"})
+class TestP4ColumnChunks(unittest.TestCase):
+    """A one-row MatMul whose image planes (M·kw bytes) are a multiple of 32 KB (the LM
+    head's) runs as column chunks (matmul_conv8.col_chunks, INT8_PLAN §11.10): the chunked
+    image, a call and a δ plane per chunk, the simulation W8A16 and the C on the software
+    kernels equal to it."""
+    N, K, M, EA = 1, 64, 8192, 10
+
+    def _graph(self):
+        from src.graph import OnnxGraph
+        fo = _fo(self.K, self.M, self.EA, 7)
+        return OnnxGraph(_model(self.N, self.K, self.M, self.EA, fo)), fo
+
+    def test_chunks(self):
+        from src.matmul_conv8 import col_chunks
+        self.assertEqual(col_chunks(1, 49152, 4, 32), 4)              # SmolLM2's LM head: 12 288 columns
+        self.assertEqual(col_chunks(1, 1536, 4, 32), 1)
+        self.assertEqual(col_chunks(16, 49152, 4, 32), 1)             # one row only
+        self.assertEqual(col_chunks(1, 8192, 4, 32), 2)
+
+    def test_simulation_and_host_emulation(self):
+        from src.codegen import CodeGenerator
+        from src.nodes import MatmulConvNode
+        g, fo = self._graph()
+        sn, = [s for s in g.nodes if isinstance(s, MatmulConvNode)]
+        self.assertTrue(sn.k8 and sn.kw == 4)
+        self.assertEqual((sn.calls, sn.out_h * sn.out_w), (2, 4096))
+        self.assertEqual(len(sn.inputs), 5)                           # A, B, records, two δ planes
+        rng = np.random.default_rng(5)
+        a16 = rng.integers(-32768, 32768, (self.N, self.K))
+        got = CodeGenerator(g, model_path="t.onnx").simulate({"A": a16 / 2.0 ** self.EA})["Y"]
+        b = sn.inputs[1]
+        fw = np.asarray(b.wexp8, np.int64)
+        wq = np.rint(np.asarray(b.data, np.float64).reshape(self.K, self.M) * 2.0 ** fw)
+        acc, gg = s8.matmul_w8a16(a16, self.EA, wq.astype(np.int64), fw, clamp=True)
+        want = s8.requant(acc, gg[None, :], fo[None, :], -32768, 32767) / 2.0 ** fo[None, :]
+        np.testing.assert_array_equal(np.asarray(got).reshape(self.N, self.M), want)
+        if not host_emu.which_cc():
+            self.skipTest("C compiler not available on host")
+        cg = CodeGenerator(g, model_path="p4c.onnx")
+        src = cg.generate_source()
+        self.assertEqual(src.count("run_conv8_at(" + b.c_name), 2)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("test_inference PASSED", out)
+
+
 if not ON_I8:
     del TestP4
+    del TestP4ColumnChunks
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -164,7 +213,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("4 passed", r.stdout)
+        self.assertIn("6 passed", r.stdout)
 
 
 if __name__ == "__main__":

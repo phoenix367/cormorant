@@ -43,11 +43,17 @@ def bytes_as_data(img: bytes) -> np.ndarray:
     return (np.frombuffer(b, "<i2").astype(np.float64) / 256.0).astype(np.float32)
 
 
-def b_index(kk: np.ndarray, j: np.ndarray, k: int, m: int, packed: bool, kw: int) -> np.ndarray:
+def b_index(kk: np.ndarray, j: np.ndarray, k: int, m: int, packed: bool, kw: int,
+            mc: int = 0) -> np.ndarray:
     """Byte offset of B[kk][j] in the int8 weight images: the image of kernel width kw
     (kw >= 1; 1 = row-major; P4's x, src/matmul_conv8.py), tiles of 64 columns (MatmulKernel8's
-    packed B, kernels/matmul_i8_rtl), or row-major."""
+    packed B, kernels/matmul_i8_rtl), or row-major.  ``mc`` (kw >= 1, a divisor of m): the
+    image of every chunk of mc columns after the other, each the kw image of its columns
+    (P4's column chunks, ``matmul_conv8.col_chunks``)."""
     if kw >= 1:
+        if mc and mc != m:
+            g, jl = j // mc, j % mc
+            return g * (k * mc) + b_index(kk, jl, k, mc, packed, kw)
         if kw == 1:
             return kk * m + j
         c = (kk // (16 * kw)) * 16 + kk % 16
@@ -57,13 +63,13 @@ def b_index(kk: np.ndarray, j: np.ndarray, k: int, m: int, packed: bool, kw: int
     return kk * m + j
 
 
-def b_image(wq: np.ndarray, packed: bool, kw: int) -> bytes:
-    """The int8 weights [k][m] as the image's bytes."""
+def b_image(wq: np.ndarray, packed: bool, kw: int, mc: int = 0) -> bytes:
+    """The int8 weights [k][m] as the image's bytes (``mc``: b_index's column chunks)."""
     k, m = wq.shape
     size = k * (-(-m // TILE) * TILE) if (kw == 0 and packed) else k * m
     out = np.zeros(size, np.int8)
     kk, j = np.meshgrid(np.arange(k, dtype=np.int64), np.arange(m, dtype=np.int64), indexing="ij")
-    out[b_index(kk, j, k, m, packed, kw)] = wq.astype(np.int8)
+    out[b_index(kk, j, k, m, packed, kw, mc)] = wq.astype(np.int8)
     return out.tobytes()
 
 
@@ -79,8 +85,9 @@ def records(bias: np.ndarray, shift: np.ndarray) -> bytes:
 
 def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
     """A constant B's int8 weights (int8_spec.encode_weights, per output column) in the
-    layout ``(packed, kw)``: sets b.packed_data (the image), b.wexp8 and the exact b.data
-    once; a second reader must read the same layout.  Returns (wq, fw).  The MatMuls on
+    layout ``(packed, kw)`` or ``(packed, kw, mc)`` (b_index's column chunks): sets
+    b.packed_data (the image), b.wexp8 and the exact b.data once; a second reader must read
+    the same layout.  Returns (wq, fw).  The MatMuls on
     ConvKernel8 (src/matmul_conv8.py) read the kw image as x."""
     if getattr(b, "mm8_layout", None) is not None:
         if b.mm8_layout != layout:
@@ -101,7 +108,8 @@ def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
     b.data = (wq * np.power(2.0, -fw)[None, :]).astype(np.float32).reshape(b.shape)
     b.packed_data = bytes_as_data(b_image(wq, *layout))
     b.packed_note = (f"int8 weights [{k}][{m}], "
-                     + (f"image kw={layout[1]}" if layout[1] else
+                     + (f"image kw={layout[1]}" + (f", chunks of {layout[2]} columns" if len(layout) > 2 else "")
+                        if layout[1] else
                         "tiles of 64 columns" if layout[0] else "row-major"))
     b.wexp8 = fw
     b.mm8_layout = layout

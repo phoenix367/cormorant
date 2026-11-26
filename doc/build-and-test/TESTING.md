@@ -451,7 +451,7 @@ $EDITOR perf_config.json   # set ssh.host; the example's remote.uio_devices are 
 
 The copy (`perf_config*.json`, like the other per-user configs) is not
 tracked.  The 8-bit configuration's kernels have their own example,
-`perf_config_i8.json.example` (32 cases with each kernel's `fmt`, the 8-bit
+`perf_config_i8.json.example` (37 cases with each kernel's `fmt`, the 8-bit
 drivers, run on the 8-bit bitstream; [INT8_PLAN](../plans/INT8_PLAN.md) §11.5).
 
 **Config file:** `perf_config.json` — extends the same SSH schema as

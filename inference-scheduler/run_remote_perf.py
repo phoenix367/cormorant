@@ -20,7 +20,7 @@ Test cases cover:
 The 8-bit configuration's kernels (doc/plans/INT8_PLAN.md) have their own sections —
 VectorOPKernel8, ConvKernel8, PoolingKernel8, RowOpsKernel8 (no MatmulKernel8: INT8_PLAN §11.9), each case with
 the kernel's fmt register — and benchmarks (bench_src/bench_<k>8.c) over the 8-bit drivers:
-perf_config_i8.json.example, 32 cases, on the 8-bit bitstream.
+perf_config_i8.json.example, 37 cases, on the 8-bit bitstream.
 
 Usage:
   python run_remote_perf.py --config remote_config.json

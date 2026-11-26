@@ -15,6 +15,12 @@ constant B, one ConvKernel8 call (``nodes.MatmulConvNode`` with ``k8``):
     records       per output channel (token): {0, S}, S = max_j sh_j
     y             C int16 row-major [N][M] at the output's exponents f_out[j]
 
+A one-row MatMul whose image planes (M·kw bytes a channel) are a multiple of 32 KB runs as
+column chunks (``col_chunks``): the 16 channels a beat reads would sit in one or two DRAM
+banks (the LM head: 576 → 49 152 at 12.2 ms, 4 chunks of 12 288 columns ~4 ms on the board,
+INT8_PLAN §11.10).  The image is then chunk after chunk, each the kw image of its columns;
+one call a chunk, at its x and y offsets, with its own δ plane.
+
 with sh_j = e + f_w[j] - f_out[j].  The kernel's rne(sum A' w 2^(7 - δ_j) / 2^S) is the
 W8A16 rne(sum A' w / 2^sh_j) exactly (``simulate``: int8_spec.matmul_w8a16 with the operand
 rule); the features' shifts must lie within 7 of each other.  Every MatMul with constant
@@ -42,6 +48,7 @@ KWS = (4, 2, 1)                 # the kernel widths, preferred first (Verilator:
 MIN_ROWS = 1                    # every row count: no MatmulKernel8 on the 8-bit platform (INT8_PLAN §11.9)
 MAX_IN_CH, MAX_OUT_CH = 1024, 1280      # ConvKernel8's bounds (kernels.conv)
 SHIFT_MAX = 39
+BANK_PERIOD = 32 * 1024         # plane strides at a multiple of this share DRAM banks (INT8_PLAN §11.10)
 FMT_X_BLOCKED = 1               # fmt b1:0: x int8 blocked (the δ plane)
 FMT_Y16 = 4                     # fmt b2: y int16
 FMT_W16 = 32                    # fmt b5: conv weights int16 (P4)
@@ -76,6 +83,18 @@ def _out_w(m: int) -> int:
     for d in range(min(32, m), 0, -1):
         if m % d == 0:
             return d
+    return 1
+
+
+def col_chunks(n: int, m: int, kw: int, ow: int) -> int:
+    """The column chunks of a P4 MatMul: 1, or for one row with M·kw a multiple of
+    BANK_PERIOD the fewest chunks whose planes are not (each a multiple of out_w columns)."""
+    if n != 1 or (m * kw) % BANK_PERIOD:
+        return 1
+    for c in range(2, m // ow + 1):
+        mc = m // c
+        if m % c == 0 and mc % ow == 0 and (mc * kw) % BANK_PERIOD:
+            return c
     return 1
 
 
@@ -124,9 +143,10 @@ def lower(nodes: list, kw_hint: Optional[Dict[str, int]] = None) -> Dict[str, in
             continue
         kw, _sh = p
         ow = _out_w(sn.m)
+        nc = col_chunks(sn.n, sn.m, kw, ow)
         cn = MatmulConvNode(onnx_node=sn.onnx_node, inputs=list(sn.inputs), output=sn.output, index=sn.index,
                             align_elems=sn.align_elems, n=sn.n, k=sn.k, m=sn.m, batch=1,
-                            kw=kw, out_h=sn.m // ow, out_w=ow, conv_n=sn.n, conv_batch=1, calls=1,
+                            kw=kw, out_h=sn.m // nc // ow, out_w=ow, conv_n=sn.n, conv_batch=1, calls=nc,
                             b_relayout=False, k8=True)
         nodes[i] = cn
         stats["lowered"] += 1
@@ -134,8 +154,9 @@ def lower(nodes: list, kw_hint: Optional[Dict[str, int]] = None) -> Dict[str, in
 
 
 def finalize(nodes: list, tensors: dict) -> int:
-    """The P4 nodes' operands: B's int8 image (shared with the GEMV: matmul8.encode_b),
-    the δ plane, the records, fmt.  Returns their count."""
+    """The P4 nodes' operands: B's int8 image (shared with the GEMV: matmul8.encode_b;
+    column chunks: chunk after chunk), the records, a δ plane per call, fmt.  Returns their
+    count."""
     from .nodes import MatmulConvNode, SchedulerError
     from .tensor import TensorInfo
     from .matmul8 import bytes_as_data
@@ -145,7 +166,8 @@ def finalize(nodes: list, tensors: dict) -> int:
             continue
         a, b, c = sn.inputs[0], sn.inputs[1], sn.output
         name = sn.onnx_node.name or c.onnx_name
-        _wq, fw = encode_b(b, sn.k, sn.m, (False, sn.kw), name)
+        mc = sn.m // sn.calls
+        _wq, fw = encode_b(b, sn.k, sn.m, (False, sn.kw) if sn.calls == 1 else (False, sn.kw, mc), name)
         e = _one_exp(a)
         sh = e + fw - c.exp_channels(8).astype(np.int64)
         S = int(sh.max())
@@ -153,16 +175,19 @@ def finalize(nodes: list, tensors: dict) -> int:
             raise SchedulerError(f"MatMul '{name}': the shifts' spread {S - int(sh.min())} > 7 after encoding")
         delta = (7 - (S - sh)).astype(np.uint8)                 # per feature (output pixel)
         cin = sn.k // sn.kw
-        q = np.arange(sn.in_h * sn.in_w)
+        q = np.arange(sn.in_h * sn.in_w)                               # one call's x (a chunk)
         feat = (q // sn.in_w) * sn.out_w + (q % sn.in_w) // sn.kw     # x pixel -> its feature
-        plane = np.tile(delta[feat], -(-cin // 32))                    # [ceil(C/32)][in_h][in_w]
         rec = TensorInfo(onnx_name=f"{c.onnx_name}__p4_p", shape=[sn.conv_n * 4], dtype="float32",
                          data=bytes_as_data(records(np.zeros(sn.conv_n, np.int64), np.full(sn.conv_n, S))))
-        dpl = TensorInfo(onnx_name=f"{c.onnx_name}__p4_d", shape=[(plane.size + 1) // 2], dtype="float32",
-                         data=bytes_as_data(plane.tobytes()))
         tensors[rec.onnx_name] = rec
-        tensors[dpl.onnx_name] = dpl
-        sn.inputs = [a, b, rec, dpl]
+        dpls = []
+        for g in range(sn.calls):
+            plane = np.tile(delta[g * mc + feat], -(-cin // 32))        # [ceil(C/32)][in_h][in_w]
+            dpl = TensorInfo(onnx_name=f"{c.onnx_name}__p4_d" + (str(g) if sn.calls > 1 else ""),
+                             shape=[(plane.size + 1) // 2], dtype="float32", data=bytes_as_data(plane.tobytes()))
+            tensors[dpl.onnx_name] = dpl
+            dpls.append(dpl)
+        sn.inputs = [a, b, rec] + dpls
         sn.mm8_aexp = e
         sn.p4_shift = S
         sn.p4_delta = delta
@@ -172,12 +197,19 @@ def finalize(nodes: list, tensors: dict) -> int:
 
 
 def emit_call(sn) -> str:
-    """run_conv8_at(): x = B's image, the conv weights = A, the δ plane, fmt."""
-    a, b, rec, dpl = sn.inputs[:4]
-    return (f"    run_conv8_at({b.c_name}, 0u, {a.c_name}, 0u, {rec.c_name}, {sn.output.c_name}, 0u,"
-            f" {dpl.c_name},\n"
-            f"                 1u, {sn.in_ch}u, {sn.in_h}u, {sn.in_w}u, {sn.conv_n}u, {sn.out_h}u, {sn.out_w}u,\n"
-            f"                 1u, {sn.kw}u, 1u, {sn.kw}u, 1u, 1u, 0u, 0u, 0u, {sn.fmt8}u, 0u, 0u, 0u, 0u);")
+    """run_conv8_at(): x = B's image, the conv weights = A, the δ plane, fmt; a call per
+    column chunk (one row: y's chunk at its column), each after the previous one."""
+    a, b, rec = sn.inputs[:3]
+    mc = sn.m // sn.calls
+    out = []
+    for g, dpl in enumerate(sn.inputs[3:3 + sn.calls]):
+        if g:
+            out.append("    kernel_wait(KERNEL_CONV);   /* the next column chunk */")
+        out.append(f"    run_conv8_at({b.c_name}, {g * sn.k * mc}u, {a.c_name}, 0u, {rec.c_name}, {sn.output.c_name},"
+                   f" {g * mc * 2}u, {dpl.c_name},\n"
+                   f"                 1u, {sn.in_ch}u, {sn.in_h}u, {sn.in_w}u, {sn.conv_n}u, {sn.out_h}u, {sn.out_w}u,\n"
+                   f"                 1u, {sn.kw}u, 1u, {sn.kw}u, 1u, 1u, 0u, 0u, 0u, {sn.fmt8}u, 0u, 0u, 0u, 0u);")
+    return "\n".join(out)
 
 
 def simulate(sn, a: np.ndarray) -> np.ndarray:
@@ -197,5 +229,5 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     return (r / np.power(2.0, fo)[None, :]).reshape(x.shape[:-1] + (sn.m,))
 
 
-__all__ = ("enabled", "kw_for", "plan", "lower", "finalize", "emit_call", "simulate", "KWS", "MIN_ROWS",
-           "FMT_W16")
+__all__ = ("enabled", "kw_for", "col_chunks", "plan", "lower", "finalize", "emit_call", "simulate", "KWS",
+           "MIN_ROWS", "FMT_W16", "BANK_PERIOD")
