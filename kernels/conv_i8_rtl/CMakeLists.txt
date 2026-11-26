@@ -11,7 +11,7 @@ enable_testing()
 
 # ---------------------------------------------------------------------------
 # ConvKernel8 — the 8-bit ConvKernel of the 8-bit configuration
-# (doc/plans/INT8_PLAN.md §10.3): a fork of kernels/conv_rtl at 512 MAC/cycle
+# (doc/plans/INT8_PLAN.md §10.3): a fork of kernels/conv_rtl at 1024 MAC/cycle (§11.10)
 # with int8 weights (or int16 ones as two int8 planes, §11.5), int8 (static or
 # blocked) or int16 x widened as it loads,
 # 40-bit accumulators, per-channel {bias, shift} records, int8 or int16 y.

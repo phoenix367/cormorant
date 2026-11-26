@@ -63,9 +63,10 @@ The board's id is what gets measured; always pass it (`--bitstream-id
 $BID`).  **The 8-bit bitstreams** (INT8_PLAN §11.5–§11.10) have their own
 suite and baselines: `run_remote_perf.py --config perf_config_i8.json` (a local
 copy of `perf_config_i8.json.example`, 37 cases over the 8-bit drivers) and
-`$CMP ... --platform kv260_i8` (`baselines/kv260_i8-5fe32857de1e.json`: no
-MatmulKernel8, ConvKernel8's GEMV path, its gmem1 on HP3;
-`kv260_i8-9bba6431cc33.json`: with MatmulKernel8, 45 cases then); their
+`$CMP ... --platform kv260_i8` (`baselines/kv260_i8-c22ce46493a5.json`: no
+MatmulKernel8, ConvKernel8 with 32 input lanes and the GEMV path, its gmem1 on HP3;
+`kv260_i8-5fe32857de1e.json`: 16 input lanes; `kv260_i8-9bba6431cc33.json`: with
+MatmulKernel8, 45 cases then); their
 int16 drivers are absent, so the 72-case suite does not run there.  A local id that differs means the board runs another bitstream
 than `bitstream_config_kv260.json` names — say so.  No
 `baselines/kv260-$BID.json` → nothing to compare against; run anyway,

@@ -158,7 +158,7 @@ class TestP4ColumnChunks(unittest.TestCase):
     head's) runs as column chunks (matmul_conv8.col_chunks, INT8_PLAN §11.10): the chunked
     image, a call and a δ plane per chunk, the simulation W8A16 and the C on the software
     kernels equal to it."""
-    N, K, M, EA = 1, 64, 8192, 10
+    N, K, M, EA = 1, 128, 8192, 10
 
     def _graph(self):
         from src.graph import OnnxGraph
@@ -167,7 +167,8 @@ class TestP4ColumnChunks(unittest.TestCase):
 
     def test_chunks(self):
         from src.matmul_conv8 import col_chunks
-        self.assertEqual(col_chunks(1, 49152, 4, 32), 4)              # SmolLM2's LM head: 12 288 columns
+        self.assertEqual(col_chunks(1, 49152, 2, 32), 2)              # SmolLM2's LM head (kw 2): 24 576 columns
+        self.assertEqual(col_chunks(1, 49152, 4, 32), 4)
         self.assertEqual(col_chunks(1, 1536, 4, 32), 1)
         self.assertEqual(col_chunks(16, 49152, 4, 32), 1)             # one row only
         self.assertEqual(col_chunks(1, 8192, 4, 32), 2)

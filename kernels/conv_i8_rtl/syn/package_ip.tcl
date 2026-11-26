@@ -71,11 +71,12 @@ foreach g {GMEM0 GMEM1 GMEM2 GMEM3} {
 foreach bi {s_axi_ctrl m_axi_gmem0 m_axi_gmem1 m_axi_gmem2 m_axi_gmem3} {
   ipx::associate_bus_interfaces -busif $bi -clock ap_clk $core
 }
-# m_axi properties, the HLS export's values (cv8_pkg *_BURST / *_OUTS): the block
+# m_axi properties, the HLS export's values (cv8_pkg *_BURST / *_OUTS; gmem1's
+# G1_OUTS: since the x stream it also carries half of a GEMV's x): the block
 # design sizes each crossbar slot's acceptance from the outstanding counts and
 # leaves out the unused direction.  Without them a port is taken as read-write
 # with 2 outstanding bursts, which throttles reads.
-foreach {g mode ro wo rb wb} {gmem0 READ_ONLY 16 16 16 16   gmem1 READ_ONLY 8 16 128 16
+foreach {g mode ro wo rb wb} {gmem0 READ_ONLY 16 16 16 16   gmem1 READ_ONLY 16 16 128 16
                                gmem2 READ_ONLY 2 16 256 16  gmem3 WRITE_ONLY 16 8 16 64} {
   set bi [ipx::get_bus_interfaces m_axi_$g -of_objects $core]
   foreach {n v} [list NUM_READ_OUTSTANDING $ro NUM_WRITE_OUTSTANDING $wo \

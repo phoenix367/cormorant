@@ -2774,6 +2774,48 @@ the GEMVs, not the issue.
   - The 8-bit benchmarks' baseline: `kv260_i8-5fe32857de1e.json` (37 cases, the one-row
     P4 GEMVs among them).
 
+**Step 2 done (2026-11-26): 32 input lanes, 1 024 MAC/cycle**
+(`doc/kernels/CONV_I8_RTL_KERNEL.md` §32 input lanes).
+- **The grid:** 2 pixels × 16 output × 32 input channels.
+  - A sweep takes a lane tile of two layout tiles; `tile_ic` stays 16.
+  - Chain B (lanes 16–31) runs a cycle ahead of chain A and hands its sum over on PCOUT.
+  - The weight cache's block-RAM half is in RAMB36.
+  - The GEMV path is kept: the x stream sends a 64-byte beat every other cycle.
+- **The interface:** registers, layouts, m_axi and the scheduler unchanged.
+- **Verification:** 68 fixtures (15 new lane-split cases), random jobs over many seeds,
+  six mutations caught, ConvI8RtlDsp on the chain pair.
+- **Out of context:** WNS +0.014 ns at 300 MHz; 27.1 k LUT (+6.1 k), 71.5 BRAM tiles
+  (+19), 50 URAM, 582 DSP (+288).
+- **The int16-weight prefill** is capped at 512 MAC/cycle by its two planes.  K = 576 at
+  kw 4 is 4.5 lane tiles, so `matmul_conv8.kw_for` now prefers a kw whose K / kw is whole
+  lane tiles: K = 576 takes kw 2.
+- **The bitstream `c22ce46493a5`** (core revision 103, gmem1 on HP3): WNS +0.063 ns;
+  80.9 k LUT (69 %), 119.5 BRAM tiles (83 %), 59 URAM, 761 DSP (61 %).
+- **The 8-bit benchmarks** against `kv260_i8-5fe32857de1e`: no regression (the new
+  baseline `kv260_i8-c22ce46493a5.json`).
+  - The convs from 32 input channels 1.73–1.90×: 3 × 3 64 ch 56² 0.915 → 0.482 ms.
+  - P4 prefill 1.65–1.80×: 1536 → 576 over 256 tokens 3.58 → 1.99 ms.
+  - Decode q·Kᵀ 1.47×.
+  - The depthwise and few-channel convs and the GEMVs as before.
+
+  | `c22ce46493a5` | latency | FPS | `5fe32857de1e` | int16 production |
+  |---|---:|---:|---:|---:|
+  | ResNet-18 | **12.55 ms** | 80 | 19.24 | 19.97 |
+  | MobileNet v1 | **12.96 ms** | 77 | 18.17 | 20.52 |
+  | MobileNet v2 | **10.51 ms** | 95 | 12.55 | 17.58 |
+  | YOLOv5n | **36.63 ms** | 27 | 45.10 | 44.77 |
+  | LeNet | 1.099 ms | 910 | 1.131 | 1.238 |
+  | mnist-8 | 0.0965 ms | 10 400 | 0.097 | 0.116 |
+  | SmolLM2-135M decode (kw 2) | **28.0 ms/token** | | 29.0 | ≤ 48.5 |
+  | prefill 16 / 64 / 256 (kw 2) | **33 / 90 / 370 ms** | | 45 / 144 / 587 | ~83 / 100 / 400 |
+
+  - **Gates:** every gate bit-exact: the six CNNs, SmolLM2-135M 33 / 33 at kw 4 and kw 2.
+  - **kw 4 against kw 2:** decode 28.2 against 28.0 ms/token; prefill 34 / 95 / 391
+    against 33 / 90 / 370 ms.
+  - **The 8-bit configuration's prefill** now beats the int16 one at 256 tokens.
+  - **The 135M decode profile:** the linears 18.5 ms, the LM head 3.9, attention 4.0 (the
+    host softmax 1.5).
+
 ## Sources
 
 [1] https://docs.amd.com/v/u/en-US/wp486-deep-learning-int8 ·

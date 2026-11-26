@@ -11,11 +11,16 @@
 //
 // `count` is the number of accepted entries not yet popped, including the
 // ones in the BRAM read pipeline (usable for credit schemes).
+//
+// RREG = 1: in_ready (and, in distributed RAM, out_valid) comes from a
+// register set from the next count — the same values cycle for cycle, without
+// the count's compares on the paths that use them.
 // ---------------------------------------------------------------------------
 module cv8_fifo #(
   parameter int W    = 32,
   parameter int D    = 16,          // power of two
-  parameter bit BRAM = 1'b0
+  parameter bit BRAM = 1'b0,
+  parameter bit RREG = 1'b0         // registered in_ready (BRAM = 0: and out_valid)
 ) (
   input  logic         clk,
   input  logic         rst,
@@ -36,19 +41,37 @@ module cv8_fifo #(
   logic [AW:0]   cnt;          // entries in the RAM array
   logic          in_fire;
 
-  assign in_ready = (cnt != D[AW:0]);
   assign in_fire  = in_valid && in_ready;
 
   if (!BRAM) begin : g_lut
     (* ram_style = "distributed" *) logic [W-1:0] mem [D];
     logic out_fire;
+    logic [AW:0] cnt_n;
 
     always_ff @(posedge clk) if (in_fire) mem[wptr] <= in_data;
 
-    assign out_valid = (cnt != '0);
     assign out_data  = mem[rptr];
     assign out_fire  = out_valid && out_ready;
     assign count     = cnt;
+    assign cnt_n     = cnt + (AW+1)'(in_fire) - (AW+1)'(out_fire);
+
+    if (RREG) begin : g_rreg
+      logic rdy_q, val_q;
+      always_ff @(posedge clk) begin
+        if (rst) begin
+          rdy_q <= 1'b1;
+          val_q <= 1'b0;
+        end else begin
+          rdy_q <= (cnt_n != D[AW:0]);
+          val_q <= (cnt_n != '0);
+        end
+      end
+      assign in_ready  = rdy_q;
+      assign out_valid = val_q;
+    end else begin : g_comb
+      assign in_ready  = (cnt != D[AW:0]);
+      assign out_valid = (cnt != '0);
+    end
 
     always_ff @(posedge clk) begin
       if (rst) begin
@@ -56,7 +79,7 @@ module cv8_fifo #(
       end else begin
         if (in_fire)  wptr <= wptr + 1'b1;
         if (out_fire) rptr <= rptr + 1'b1;
-        cnt <= cnt + (AW+1)'(in_fire) - (AW+1)'(out_fire);
+        cnt <= cnt_n;
       end
     end
   end else begin : g_bram
@@ -68,6 +91,15 @@ module cv8_fifo #(
     // head — 128-bit words cost ~80 LUTs here against three registers and
     // their input muxes (doc/plans/AREA_PLAN.md).
     (* ram_style = "distributed" *) logic [W-1:0] q [4];
+    logic [AW:0]  cnt_n;
+    assign cnt_n = cnt + (AW+1)'(in_fire) - (AW+1)'(rd_issue);
+    if (RREG) begin : g_rreg
+      logic rdy_q;
+      always_ff @(posedge clk) rdy_q <= rst || (cnt_n != D[AW:0]);
+      assign in_ready = rdy_q;
+    end else begin : g_comb
+      assign in_ready = (cnt != D[AW:0]);
+    end
     logic [1:0]   qw, qr;      // ring write / read pointers
     logic [1:0]   qn;          // entries in the skid stage (0..3)
     logic         out_fire;
@@ -97,7 +129,7 @@ module cv8_fifo #(
       end else begin
         if (in_fire)  wptr <= wptr + 1'b1;
         if (rd_issue) rptr <= rptr + 1'b1;
-        cnt      <= cnt + (AW+1)'(in_fire) - (AW+1)'(rd_issue);
+        cnt      <= cnt_n;
         inflight <= rd_issue;
         if (inflight) qw <= qw + 2'd1;
         if (out_fire) qr <= qr + 2'd1;

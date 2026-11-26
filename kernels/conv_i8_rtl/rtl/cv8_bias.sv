@@ -10,6 +10,9 @@
 //   * the biases (TM x 32 bits), which the engine reads as its seeds;
 //   * the shifts (TM x 6 bits), which the drain reads per m-tile.
 // The records are always read (the kernel's has_bias register is ignored).
+// With int16 weights paired (j.pr: at most 8 output channels, a tap's planes on
+// a DSP's two fields, the low one in lane 2m) the bias of record m goes to lane
+// 2m and lane 2m + 1 holds 0; the shifts stay in lane m.
 // ---------------------------------------------------------------------------
 module cv8_bias
   import cv8_pkg::*;
@@ -40,6 +43,7 @@ module cv8_bias
   logic [9:0]  nw, issued, got;            // nw: ceil(out_ch / 2), latched at the start
   logic [WA-1:0] waddr;
   logic        loading;
+  logic        jpr;                        // the paired lanes (latched at the start)
   logic [OW-1:0] outs;
 
   if (B_BURST < 256 || MAXMT <= 64 || MAXMT > 96) begin : g_check
@@ -63,6 +67,7 @@ module cv8_bias
       // j changes when the next job is configured, while this unit may still
       // hold the last one's state: everything it needs is latched here
       loading <= start;
+      jpr     <= j.w16 && j.pr;
       waddr   <= j.b_w;
       nw      <= 10'((j.out_ch + 32'd1) >> 1);
       arvalid <= 1'b0;
@@ -95,17 +100,24 @@ module cv8_bias
   // at the earliest two cycles after ok (a sweep starts the cycle after it,
   // its first read address is registered), the last word lands one cycle
   // after ok; the drain reads only after a chunk's sweeps.
-  logic [7:0]      w_q;                    // the beat's lane pair, one-hot
+  // Paired, beat b (b < 4) is lane pairs 2b (record 2b in its low lane) and
+  // 2b + 1 (record 2b + 1 in its low lane), the high lanes 0.
+  logic [7:0]      w_q;                    // the beat's lane pair, one-hot (the shifts)
+  logic [7:0]      w_qb;                   // the bias lane pairs it writes
   logic            w_b1;                   // bank 1
   (* max_fanout = 64 *) logic [5:0] w_addr;
-  logic [63:0]     w_bias;
+  logic [63:0]     w_bias, w_bias1;        // the even / odd lane pairs' words
   logic [11:0]     w_sh;
   always_ff @(posedge clk) begin
-    for (int q = 0; q < 8; q++) w_q[q] <= rvalid && !rst && (got[2:0] == 3'(q));
-    w_b1   <= got[9];
-    w_addr <= got[8:3];
-    w_bias <= {rdata[64 +: 32], rdata[0 +: 32]};
-    w_sh   <= {rdata[96 +: 6], rdata[32 +: 6]};
+    for (int q = 0; q < 8; q++) begin
+      w_q[q]  <= rvalid && !rst && (got[2:0] == 3'(q));
+      w_qb[q] <= rvalid && !rst && (jpr ? (got[1:0] == 2'(q / 2)) : (got[2:0] == 3'(q)));
+    end
+    w_b1    <= got[9];
+    w_addr  <= got[8:3];
+    w_bias  <= jpr ? {32'd0, rdata[0 +: 32]}  : {rdata[64 +: 32], rdata[0 +: 32]};
+    w_bias1 <= jpr ? {32'd0, rdata[64 +: 32]} : {rdata[64 +: 32], rdata[0 +: 32]};
+    w_sh    <= {rdata[96 +: 6], rdata[32 +: 6]};
   end
 
   (* max_fanout = 64 *) logic [6:0] s_tile_q;
@@ -116,7 +128,7 @@ module cv8_bias
     logic [63:0] bq;
     logic [11:0] s0, s1;
     always_ff @(posedge clk) begin
-      if (w_q[q]) bmem[{w_b1, w_addr}] <= w_bias;
+      if (w_qb[q]) bmem[{w_b1, w_addr}] <= (q % 2 == 1) ? w_bias1 : w_bias;
       bq <= bmem[tile];
     end
     cv8_lutram #(.W(12), .D(64)) u_s0 (

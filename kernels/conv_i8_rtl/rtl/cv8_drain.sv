@@ -43,6 +43,9 @@
 // pixel (the δ plane [N][ceil(C/32)][H][W], ConvKernel8's x layout).  Two pm
 // banks alternate by segment; a scan waits until its bank's δ run is out.  The
 // contract: y int8 and dense (no y pattern), every shift >= 8.
+//
+// With int16 weights paired (j.pr, at most 8 output channels) the engine stores
+// channel m's sum in lane 2m: the read register takes it into lane m.
 // ---------------------------------------------------------------------------
 module cv8_drain
   import cv8_pkg::*;
@@ -90,11 +93,12 @@ module cv8_drain
     logic [31:0] dyo;                      // its byte offset in the dy plane
   } seg_t;
 
-  logic jy16, jyb, jyc;                    // the job's y is int16 / blocked along pixels / channels
-  always_ff @(posedge clk) begin           // (stable while the drain runs)
+  logic jy16, jyb, jyc, jpr;               // the job's y is int16 / blocked along pixels / channels;
+  always_ff @(posedge clk) begin           // its sums in the even lanes (stable while the drain runs)
     jy16 <= j.y16;
     jyb  <= j.yblk;
     jyc  <= j.ycblk;
+    jpr  <= j.w16 && j.pr;
   end
 
   // ---- fill ---------------------------------------------------------------------------
@@ -325,7 +329,8 @@ module cv8_drain
     if (fr_d[4].v) bd_hold <= bd4;
   end
   always_ff @(posedge clk) begin
-    d_rq <= d_rdata;
+    for (int m = 0; m < TM; m++)
+      d_rq[m * ACW +: ACW] <= (jpr && m < TM / 2) ? d_rdata[2 * m * ACW +: ACW] : d_rdata[m * ACW +: ACW];
     if (fr_d[4].v) begin
       d_hold  <= d_rq;
       sh_hold <= sh_d[4];

@@ -130,6 +130,17 @@ static bool in_contract(const Case& t) {
          cv8_w16_ok(t);                                     // int16 weights: int8 x, standard, <= 32 taps
 }
 
+// The kernel's own paths (cv8_core, for the coverage line): the x stream — the
+// GEMV geometry past the line buffer — and the paired planes of int16 weights.
+static bool xs_path(const Case& t) {
+  const uint32_t mt = (t.oc + 15) / 16;
+  return in_contract(t) && !t.dwm && t.kh == 1 && (t.kw == 1 || t.kw == 2 || t.kw == 4) && t.sw == t.kw &&
+         (t.kw == 1 || t.dw == 1) && t.pt == 0 && t.pl == 0 && t.sh == 1 && t.w % 16 == 0 &&
+         (uint64_t)t.ow * t.kw <= t.w && t.oh <= t.h && cv8_xfmt(t) != 2 &&
+         (mt == 1 || (mt == 2 && t.kw != 1 && !cv8_w16(t)));
+}
+static bool pr_path(const Case& t) { return in_contract(t) && cv8_w16(t) && t.oc <= 8; }
+
 // ---------------------------------------------------------------------------
 // Simulation harness
 // ---------------------------------------------------------------------------
@@ -172,7 +183,7 @@ struct Tb {
           &mem, &tim, &rng};
     // the outstanding bursts the IP declares (cv8_pkg *_OUTS, package_ip.tcl;
     // fact rtl.axi_masters)
-    rx.outs_limit = 16;  rw.outs_limit = 8;  rb.outs_limit = 2;  wy.outs_limit = 8;
+    rx.outs_limit = 16;  rw.outs_limit = 16;  rb.outs_limit = 2;  wy.outs_limit = 8;
     lite.awvalid = &T->s_axi_ctrl_AWVALID; lite.awready = &T->s_axi_ctrl_AWREADY;
     lite.awaddr  = &T->s_axi_ctrl_AWADDR;  lite.wvalid  = &T->s_axi_ctrl_WVALID;
     lite.wready  = &T->s_axi_ctrl_WREADY;  lite.wstrb   = &T->s_axi_ctrl_WSTRB;
@@ -481,9 +492,12 @@ static uint32_t out_dim(uint32_t in, uint32_t pad0, uint32_t pad1, uint32_t k, u
 
 // A random job inside the contract — standard, depthwise, MatMul-on-ConvKernel
 // shapes, chunked, m-grouped, ow-tiled — sometimes outside it or of zero size.
+// A third are GEMVs in P4's roles (1 x kw at stride kw, few output channels):
+// the x stream and the paired planes of int16 weights, and their edges.
 static Case random_case(std::mt19937& rng) {
   auto U = [&](uint32_t lo, uint32_t hi) { return std::uniform_int_distribution<uint32_t>(lo, hi)(rng); };
   Case t;
+  bool gemv = false;
   for (int tries = 0; tries < 10000; tries++) {
     t = Case();
     const uint32_t kind = U(0, 39);
@@ -491,8 +505,24 @@ static Case random_case(std::mt19937& rng) {
     // a quarter of the jobs aim at a blocked y: out_w a multiple of 32 (the
     // attention's P.V as a MatMul on ConvKernel, or a 'same' conv 32k wide)
     const bool want_blk = (U(0, 3) == 0);
+    gemv = (U(0, 2) == 0);
     const uint32_t shape = want_blk ? (U(0, 2) == 0 ? 2 + U(2, 9) : 0) : U(0, 11);
-    if (shape == 0) {                                    // MatMul on ConvKernel: 1 x kw, stride (1, kw)
+    if (gemv) {
+      // kw 1 / 2 / 4 (kw 3: the line buffer's path); out_w mostly whole words of
+      // the input row (16 / kw pixels), at times not (the line buffer's path), at
+      // times past XS_ROW bytes (several ow-tiles); now and then a wider input
+      // or fewer output rows than input rows (still the stream)
+      static const uint32_t kws[] = {1, 2, 4, 4, 4, 3};
+      t.kh = 1; t.kw = kws[U(0, 5)]; t.sh = 1; t.sw = t.kw;
+      t.ic = (U(0, 2) == 0) ? U(1, 40) : 16 * U(1, 8);
+      t.oc = (U(0, 3) == 0) ? U(9, 40) : U(1, 8);
+      const uint32_t q = (t.kw == 3) ? 1 : 16 / t.kw;
+      const uint32_t v = U(0, 9);
+      t.ow = (v == 0) ? U(1, 70) : (v == 1) ? q * U(9, 20) : q * U(1, 8);
+      t.w  = t.kw * t.ow + ((U(0, 7) == 0) ? 16 * U(1, 2) : 0);
+      t.h  = (v == 1) ? U(1, 3) : U(1, 20);
+      t.oh = (U(0, 7) == 0) ? U(1, t.h) : t.h;
+    } else if (shape == 0) {                             // MatMul on ConvKernel: 1 x kw, stride (1, kw)
       t.kh = 1; t.kw = U(1, 4); t.sh = 1; t.sw = t.kw;
       t.ic = 16 * U(1, 6) / t.kw; if (t.ic == 0) t.ic = 1;
       t.oc = U(2, 90);
@@ -526,7 +556,7 @@ static Case random_case(std::mt19937& rng) {
       t.oh = out_dim(t.h, t.pt, pb, t.kh, t.dh, t.sh);
       t.ow = out_dim(t.w, t.pl, pr, t.kw, t.dw, t.sw);
     }
-    if (shape <= 1) { t.oh = t.h; t.ow = t.w / t.kw; }
+    if (shape <= 1 && !gemv) { t.oh = t.h; t.ow = t.w / t.kw; }
     if (t.oh == 0 || t.ow == 0) continue;
     if (kind == 0) {                                     // outside the contract
       switch (U(0, 3)) {
@@ -571,8 +601,9 @@ static Case random_case(std::mt19937& rng) {
   t.data_mode = (int)U(0, 2);
   // the formats: x int8 static / blocked / int16, y int8 / int16; the padding
   // value: 0, the offset tensors' -128 * 2^7, or any value the format holds
-  // (an int8 x's byte * 2^7, any 16-bit value for an int16 x)
-  t.fmt = U(0, 2) | (U(0, 1) << 2);
+  // (an int8 x's byte * 2^7, any 16-bit value for an int16 x).  A GEMV's x is
+  // mostly int8 (the stream's)
+  t.fmt = (gemv ? ((U(0, 7) == 0) ? 2 : U(0, 1)) : U(0, 2)) | (U(0, 1) << 2);
   // a blocked y (blocks of 32 pixels): y int8, every plane's start and every
   // chunk's first pixel on a block — out_w a multiple of 32, the y pattern's
   // strides too
@@ -584,9 +615,10 @@ static Case random_case(std::mt19937& rng) {
   else if (!t.no_oracle && (!y_pattern(t) ? U(0, 3) == 0 : U(0, 15) == 0))
     t.fmt = t.fmt | 16;                                // with b2 (y int16): an int16 y, unblocked
   // int16 conv weights (fmt b5): a quarter of the standard jobs with an int8
-  // x; a few outside the contract (an int16 x, depthwise, more than 32 taps)
+  // x, half the GEMVs; a few outside the contract (an int16 x, depthwise, more
+  // than 32 taps)
   if (!t.no_oracle) {
-    if (!t.dwm && (t.fmt & 3) != 2 && t.kh * t.kw <= 32 ? U(0, 3) == 0 : U(0, 19) == 0)
+    if (!t.dwm && (t.fmt & 3) != 2 && t.kh * t.kw <= 32 ? U(0, gemv ? 1 : 3) == 0 : U(0, 19) == 0)
       t.fmt |= 32;
   }
   switch (U(0, 5)) {
@@ -595,8 +627,9 @@ static Case random_case(std::mt19937& rng) {
     default: t.xpad = 0;
   }
   char buf[128];
-  std::snprintf(buf, sizeof buf, "rand_%s%s%ux%ux%ux%u_%u_k%ux%u_s%ux%u_f%u", t.dwm ? "dw" : "",
-                y_pattern(t) ? "yp" : "", t.n, t.ic, t.h, t.w, t.oc, t.kh, t.kw, t.sh, t.sw, t.fmt);
+  std::snprintf(buf, sizeof buf, "rand_%s%s%s%ux%ux%ux%u_%u_k%ux%u_s%ux%u_f%u", gemv ? "gv" : "",
+                t.dwm ? "dw" : "", y_pattern(t) ? "yp" : "", t.n, t.ic, t.h, t.w, t.oc, t.kh, t.kw,
+                t.sh, t.sw, t.fmt);
   t.label = buf;
   return t;
 }
@@ -771,16 +804,20 @@ int main(int argc, char** argv) {
     cases.swap(sel);
   }
 
-  int pass = 0, fail = 0;
+  int pass = 0, fail = 0, n_xs = 0, n_pr = 0;
   for (auto& t : cases) {
     set_timing(perf ? "fast" : timing);
     place(t, crng);
     tb.mem.clear();
     if (tb.run(t)) pass++;
     else fail++;
+    if (!t.no_oracle) {
+      n_xs += xs_path(t);
+      n_pr += pr_path(t);
+    }
   }
-  std::printf("\n%d passed, %d failed  (%llu cycles simulated)\n", pass, fail,
-              (unsigned long long)g_cycle);
+  std::printf("\n%d passed, %d failed  (%llu cycles simulated; %d jobs on the x stream, %d with paired "
+              "int16 weights)\n", pass, fail, (unsigned long long)g_cycle, n_xs, n_pr);
 #if VM_TRACE
   if (tb.tfp) tb.tfp->close();
 #endif

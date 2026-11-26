@@ -4,16 +4,22 @@
 // ---------------------------------------------------------------------------
 // cv8_core — ConvKernel8, the 8-bit ConvKernel (doc/plans/INT8_PLAN.md §10.3):
 // a fork of the RTL ConvKernel (kernels/conv_rtl) with its ports and register
-// map plus fmt / xpad / d; int8 weights, two output channels per DSP; int8
+// map plus fmt / xpad / d; 1024 MAC/cycle: 2 pixels x 16 output x 32 input
+// channels (a sweep's lane tile is two of the layout's 16-channel tiles,
+// §11.10 step 2); int8 weights, two output channels per DSP; int8
 // (static or blocked) x, each pixel's 16-term sums shifted by its block's
 // 7 - δ, or an int16 x as two sweeps per channel tile (its high, then its low
 // bytes; §10.6); or int16 weights (fmt b5, §11.5: P4) as two int8 planes per
-// tap, each tap two instants of the window (the high plane at 15 - δ);
+// tap, each tap two instants of the window (the high plane at 15 - δ), or with
+// at most 8 output channels both planes in one instant on a DSP's two fields;
 // 40-bit accumulators, per-channel {bias, shift} records, int8 or int16 y —
-// bit-exact with int8_spec.  ConvKernel8.v is the Verilog-2001
-// IP top level around it.
+// bit-exact with int8_spec.  GEMV-shaped jobs (1 x kw at stride kw, P4's LLM
+// linears and the LM head) read x through both read ports past the line
+// buffer: the x stream (j.xs).  ConvKernel8.v is the Verilog-2001 IP top level
+// around it.
 //
 //   ctrl ─► config ─► sweep sequencer ─┬► x loader (gmem0) ─► column FIFO ─► patch producer ─┐
+//                                      │   └ x stream (gmem0 + gmem1) ─► beats ─► patch FIFO ┤
 //                                      ├► weight loader (gmem1) ─────────────────────────────┤
 //                                      ├► engine: weight cache, MAC grid, accumulators ◄──────┘ ◄─ bias (gmem2)
 //                                      └► (fill / issue)        └► drain ─► y writer (gmem3)
@@ -352,8 +358,9 @@ module cv8_core
   logic [31:0] q_rpl, q_iwe0, q_iwl, q_inw1;
   logic [12:0] per;                        // output rows per chunk
   logic [16:0] geo_p;                      // per before the line-buffer cap
-  logic [6:0]  owpt;                       // output columns per ow-tile
+  logic [8:0]  owpt;                       // output columns per ow-tile (the x stream's up to 256)
   logic [6:0]  m_tiles, ic_tiles;
+  logic [5:0]  lt_tiles;                   // lane tiles: ceil(in_ch / LN)
   logic [2:0]  mtpg;                       // m-tiles per group
   logic        job_start, start_q, urst, seq_done, all_idle;
 
@@ -362,6 +369,7 @@ module cv8_core
   always_ff @(posedge clk) begin
     m_tiles   <= 7'((q_out_ch + 32'd15) >> 4);
     ic_tiles  <= 7'((q_in_ch + 32'd15) >> 4);
+    lt_tiles  <= 6'((q_in_ch + 32'(LN - 1)) >> $clog2(LN));
     mtpg      <= (m_tiles > 7'(MPG)) ? 3'(MPG) : m_tiles[2:0];
   end
 
@@ -373,6 +381,36 @@ module cv8_core
   always_ff @(posedge clk) begin
     rw_big <= (reach_w >= 32'(LBC) - 32'd1);
     ow_cap <= (q_out_w < 32'd128) ? 7'(q_out_w) : 7'd127;
+  end
+
+  // The x stream (xs: x read through both ports past the line buffer, every
+  // column used once) and the paired planes (pr), from the latched registers —
+  // registered in steps, valid from T_PA's fourth cycle (m_tiles is a cycle
+  // behind the q_* registers), used from T_GEO on:
+  //   xs: standard, 1 x kw with kw in {1, 2, 4} at stride (1, kw), dilation 1, no
+  //       padding, every row of whole words (in_w a multiple of 16, so with x and
+  //       d word addresses every row run starts on a word), the output inside the
+  //       input, an int8 x, and the engine taking a beat at least every second
+  //       instant: one m-tile, or two with int8 weights and kw > 1 (a beat serves
+  //       g_n m-tiles, two instants with unpaired int16 weights or kw = 1; where
+  //       it serves more the line buffer keeps up, and the weight slabs would
+  //       share gmem1 with x for nothing);
+  //   pr: int16 weights with at most 8 output channels (one m-tile of 8 pairs).
+  // Its ow-tile is the whole output row, or XS_ROW bytes of the input row.
+  logic       q_xs, q_pr, xs_kw, xs_geo, xs_win;
+  logic [1:0] q_kwl;
+  logic [8:0] xs_cap;
+  always_ff @(posedge clk) begin
+    q_kwl  <= (q_kw == 3'd4) ? 2'd2 : (q_kw == 3'd2) ? 2'd1 : 2'd0;
+    xs_kw  <= (q_kw == 3'd1) || (q_kw == 3'd2) || (q_kw == 3'd4);
+    xs_geo <= !q_dwm && (q_kh == 3'd1) && (q_sw == {29'b0, q_kw}) && ((q_kw == 3'd1) || (q_dw == 32'd1)) &&
+              (q_pt == '0) && (q_pl == '0) && (q_sh == 32'd1) && (q_in_w[3:0] == 4'd0) &&
+              (q_out_h <= q_in_h) && (q_xfmt != 2'd2);
+    xs_win <= ((q_out_w << q_kwl) <= q_in_w);
+    q_xs   <= xs_kw && xs_geo && xs_win &&
+              ((m_tiles == 7'd1) || (m_tiles == 7'd2 && q_kw != 3'd1 && !q_w16));
+    q_pr   <= q_w16 && (q_out_ch <= 32'd8);
+    xs_cap <= (q_out_w < (32'(XS_ROW) >> q_kwl)) ? 9'(q_out_w) : 9'(XS_ROW >> q_kwl);
   end
 
   always_ff @(posedge clk) begin
@@ -407,8 +445,8 @@ module cv8_core
       T_PC: case (ci)
         4'd0: begin ma = {19'b0, per};             mb = q_sh;                 end
         4'd1: begin ma = {19'b0, per};             mb = q_out_w;              end
-        4'd2: begin ma = {25'b0, owpt};            mb = q_sw;                 end
-        4'd3: begin ma = {25'b0, owpt};            mb = {25'b0, m_tiles};     end
+        4'd2: begin ma = {23'b0, owpt};            mb = q_sw;                 end
+        4'd3: begin ma = {23'b0, owpt};            mb = {25'b0, m_tiles};     end
         4'd4: begin ma = {29'b0, mtpg};            mb = pmw;                  end
         default: ;
       endcase
@@ -566,11 +604,12 @@ module cv8_core
           p = (dv0_q == '0) ? 17'd1 : dv0_q;
           if (32'(p) > q_out_h) p = 17'(q_out_h);
           geo_p <= p;
-          // ow-tile: (LBC - window_w) / stride_w + 1, even, at most out_w
+          // ow-tile: (LBC - window_w) / stride_w + 1, even, at most out_w; the x
+          // stream's: the output row, or XS_ROW / kw (even)
           w = rw_big ? 7'd1 : dv1_q + 7'd1;
           if (w > 7'd1) w = w & ~7'd1;
           if (w > ow_cap) w = ow_cap;
-          owpt   <= w;
+          owpt   <= q_xs ? xs_cap : {2'b0, w};
           tstate <= T_GEO2;
         end
         T_GEO2: begin
@@ -624,12 +663,19 @@ module cv8_core
   logic [6:0]  j_n_win, j_wpos;
   logic [3:0]  j_dw_words;
   logic [31:0] j_y_cs, j_y_cs16;
+  logic        j_xs, j_pr;
+  logic [1:0]  j_kwl;
   always_ff @(posedge clk) j_ld <= (tstate == T_PC) && (ci == 4'd7);
   always_ff @(posedge clk) begin
     if (j_ld) begin
-      // int16 weights: each tap's two planes are two instants of the window
-      j_n_win    <= q_w16 ? {n_pos[5:0], 1'b0} : ((n_pos[5:0] < 6'd2) ? 7'd2 : {1'b0, n_pos[5:0]});
+      // int16 weights: each tap's two planes are two instants of the window, or
+      // (paired) one instant on a DSP's two fields
+      j_n_win    <= (q_w16 && !q_pr) ? {n_pos[5:0], 1'b0}
+                                     : ((n_pos[5:0] < 6'd2) ? 7'd2 : {1'b0, n_pos[5:0]});
       j_wpos     <= q_w16 ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};
+      j_xs       <= q_xs;
+      j_pr       <= q_pr;
+      j_kwl      <= q_kwl;
       j_dw_words <= 4'((7'(n_pos[5:0]) + 7'd15) >> 4);   // 7 bits: 49 + 15 overflows 6
       j_y_cs     <= (q_ycs != '0) ? q_ycs : out_hw;
       j_y_cs16   <= {((q_ycs != '0) ? q_ycs[27:0] : out_hw[27:0]), 4'b0};
@@ -638,6 +684,7 @@ module cv8_core
   always_comb begin
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
     j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;  j.w16 = q_w16;
+    j.pr = j_pr;  j.xs = j_xs;  j.kwl = j_kwl;
     j.d_img = d_img;
     j.yblk = q_yblk;  j.ycblk = q_ycblk;  j.dy_w = q_dy;  j.dy_img = dy_img;
     j.batch = q_batch;  j.in_ch = q_in_ch;  j.in_h = q_in_h;  j.in_w = q_in_w;
@@ -651,6 +698,7 @@ module cv8_core
     j.ch_out      = ch_out;
     j.m_tiles     = m_tiles;
     j.ic_tiles    = ic_tiles;
+    j.lt_tiles    = lt_tiles;
     j.n_pos       = n_pos[5:0];
     j.n_win       = j_n_win;
     j.wpos        = j_wpos;
@@ -724,7 +772,7 @@ module cv8_core
       s_lo     <= 1'b0;
       s_chrem  <= CHB'(q_dwm ? q_out_ch : q_in_ch);
       s_ow     <= '0;
-      s_owe    <= {6'b0, owpt};
+      s_owe    <= {4'b0, owpt};
       s_iws    <= 32'd0 - q_pl;
       s_iwe    <= q_iwe0;
       s_mtb    <= '0;
@@ -751,7 +799,9 @@ module cv8_core
           k.lo          <= s_lo;
           k.x_cbase     <= s_xn + s_xct;
           k.d_cbase     <= s_dn + s_dct;
-          k.ch_valid    <= (s_chrem >= CHB'(TIC)) ? 5'(TIC) : s_chrem[4:0];
+          // a lane tile: LN channels (two of the layout's tiles), depthwise an m-tile's TIC
+          k.ch_valid    <= j.dwm ? ((s_chrem >= CHB'(TIC)) ? 6'(TIC) : s_chrem[5:0])
+                                 : ((s_chrem >= CHB'(LN))  ? 6'(LN)  : s_chrem[5:0]);
           k.ih0         <= s_ih0;
           k.ow_start    <= s_ow;
           k.pair_base   <= {s_ow[12:1], 1'b0};
@@ -762,7 +812,7 @@ module cv8_core
           k.y_cbase     <= s_yn + s_yoh;
           k.dy_cbase    <= s_dyn + s_yoh;
           k_last_mg     <= j.dwm || (s_mtb + {4'b0, mtpg} >= j.m_tiles);
-          k_last_ct     <= (j.dwm ? (s_ct + 7'd1 == j.m_tiles) : (s_ct + 7'd1 == j.ic_tiles)) &&
+          k_last_ct     <= (j.dwm ? (s_ct + 7'd1 == j.m_tiles) : (s_ct + 7'd1 == {1'b0, j.lt_tiles})) &&
                            (!j.x16 || s_lo);
           k.chunk_first <= (s_ct == '0) && !s_lo && (s_ow == '0) && (j.dwm || s_mtb == '0);
           qs            <= Q_K2;
@@ -791,14 +841,14 @@ module cv8_core
             s_mtb <= '0;
             s_mgw <= '0;
             if (!k_last_owt) begin
-              s_ow  <= s_ow + {6'b0, owpt};
-              s_owe <= s_owe + {6'b0, owpt};
+              s_ow  <= s_ow + {4'b0, owpt};
+              s_owe <= s_owe + {4'b0, owpt};
               s_iws <= s_iws + owpt_sw;
               s_iwe <= s_iwe + owpt_sw;
               s_owm <= s_owm + owpt_mt;
             end else begin
               s_ow  <= '0;
-              s_owe <= {6'b0, owpt};
+              s_owe <= {4'b0, owpt};
               s_iws <= 32'd0 - j.pl;
               s_iwe <= q_iwe0;
               s_owm <= '0;
@@ -807,10 +857,12 @@ module cv8_core
               end else if (!k_last_ct) begin
                 s_lo    <= 1'b0;
                 s_ct    <= s_ct + 7'd1;
-                s_xct   <= s_xct + {j.in_hw[27:0], 4'b0};
-                if (s_ct[0]) s_dct <= s_dct + j.in_hw;   // two tiles to a δ block
-                s_cwo   <= s_cwo + (j.dwm ? {24'b0, j.dw_words, 4'b0} : {25'b0, j.wpos});
-                s_chrem <= s_chrem - CHB'(TIC);
+                // standard: a lane tile of two tiles (LN channels, its δ block,
+                // the two tiles' weight words); depthwise: an m-tile of TIC
+                s_xct   <= s_xct + (j.dwm ? {j.in_hw[27:0], 4'b0} : {j.in_hw[26:0], 5'b0});
+                if (!j.dwm || s_ct[0]) s_dct <= s_dct + j.in_hw;   // a δ block is 32 channels
+                s_cwo   <= s_cwo + (j.dwm ? {24'b0, j.dw_words, 4'b0} : {24'b0, j.wpos, 1'b0});
+                s_chrem <= s_chrem - (j.dwm ? CHB'(TIC) : CHB'(LN));
               end else begin
                 s_lo    <= 1'b0;
                 s_ct    <= '0;
@@ -906,6 +958,54 @@ module cv8_core
     b_rd <= m_axi_gmem2_RDATA;
   end
 
+  // gmem1: the weight loader's reads and, with the x stream, the x loader's
+  // runs of the odd channels.  Without it the weight loader drives the port as
+  // before.  With it one AR register takes the weight loader's request first,
+  // then the x loader's, with at most G1_OUTS bursts in flight on the port (its
+  // declared count; the weight loader's own at most W_OUTS); one ID, so the R
+  // beats come back in AR order, and a FIFO of the bursts' owners routes them.
+  logic          wl_arvalid, wl_arready, x1_arvalid, x1_arready;
+  logic [63:0]   wl_araddr, x1_araddr;
+  logic [7:0]    wl_arlen, x1_arlen;
+  logic          wl_rv, x1_rv;
+  logic          jxs1;                       // the job streams x (stable while it runs)
+  logic          a1_v, a1_acc, g1_w, g1_x, o1_head, o1_v, o1_in_ready;
+  logic [63:0]   a1_addr;
+  logic [7:0]    a1_len;
+  logic [$clog2(G1_OUTS):0] o1_n, o1_fn;     // bursts granted and not yet complete
+  always_ff @(posedge clk) jxs1 <= j.xs;
+  assign a1_acc = !a1_v || m_axi_gmem1_ARREADY;
+  assign g1_w   = jxs1 && a1_acc && wl_arvalid && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
+  assign g1_x   = jxs1 && a1_acc && !wl_arvalid && x1_arvalid && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
+  always_ff @(posedge clk) begin
+    if (urst) begin
+      a1_v <= 1'b0;
+      o1_n <= '0;
+    end else begin
+      if (a1_v && m_axi_gmem1_ARREADY) a1_v <= 1'b0;
+      if (g1_w || g1_x) a1_v <= 1'b1;
+      o1_n <= o1_n + (($clog2(G1_OUTS)+1)'(g1_w || g1_x)) - (($clog2(G1_OUTS)+1)'(jxs1 && w_rv && w_rl));
+    end
+    if (g1_w || g1_x) begin
+      a1_addr <= g1_x ? x1_araddr : wl_araddr;
+      a1_len  <= g1_x ? x1_arlen : wl_arlen;
+    end
+  end
+  assign wl_arready          = jxs1 ? g1_w : m_axi_gmem1_ARREADY;
+  assign x1_arready          = g1_x;
+  assign m_axi_gmem1_ARVALID = jxs1 ? a1_v : wl_arvalid;
+  assign m_axi_gmem1_ARADDR  = jxs1 ? a1_addr : wl_araddr;
+  assign m_axi_gmem1_ARLEN   = jxs1 ? a1_len : wl_arlen;
+  cv8_fifo #(.W(1), .D(G1_OUTS), .BRAM(1'b0)) u_o1 (
+    .clk, .rst (urst), .in_valid (g1_w || g1_x), .in_ready (o1_in_ready), .in_data (g1_x),
+    .out_valid (o1_v), .out_ready (jxs1 && w_rv && w_rl), .out_data (o1_head), .count (o1_fn)
+  );
+  assign wl_rv = w_rv && (!jxs1 || !o1_head);
+  assign x1_rv = w_rv && jxs1 && o1_head;
+
+  logic                 bt_v, bt_r;          // the x stream's beats, into the patch FIFO
+  logic [PATCH_W-1:0]   bt_d;
+
   cv8_xload u_xl (
     .clk, .rst (urst_x), .j,
     .xq_valid (xq_v), .xq_ready (xq_r), .xq,
@@ -913,12 +1013,15 @@ module cv8_core
     .araddr  (m_axi_gmem0_ARADDR),  .arlen   (m_axi_gmem0_ARLEN),
     .rvalid  (x_rv),  .rready  (m_axi_gmem0_RREADY),
     .rdata   (x_rd),  .rlast   (x_rl),
+    .arvalid1 (x1_arvalid), .arready1 (x1_arready), .araddr1 (x1_araddr), .arlen1 (x1_arlen),
+    .rvalid1  (x1_rv), .rdata1 (w_rd), .rlast1 (w_rl),
     .col_valid (col_v), .col_ready (col_r), .col_data (col_d),
+    .bt_valid (bt_v), .bt_ready (bt_r), .bt_data (bt_d),
     .idle (xl_idle)
   );
 
   // the column FIFO: the loader runs up to 4 rows ahead of the producer
-  cv8_fifo #(.W(COLW), .D(256), .BRAM(1'b1)) u_colq (
+  cv8_fifo #(.W(COLW), .D(256), .BRAM(1'b1), .RREG(1'b1)) u_colq (   // in_ready: the x loader's emitter
     .clk, .rst (urst_x), .in_valid (col_v), .in_ready (col_r), .in_data (col_d),
     .out_valid (colq_v), .out_ready (colq_r), .out_data (colq_d), .count (colq_n)
   );
@@ -927,6 +1030,7 @@ module cv8_core
     .clk, .rst (urst_p), .j,
     .pq_valid (pq_v), .pq_ready (pq_r), .pq,
     .col_valid (colq_v), .col_ready (colq_r), .col_data (colq_d),
+    .bt_valid (bt_v), .bt_ready (bt_r), .bt_data (bt_d),
     .pt_valid (pt_v), .pt_ready (pt_r), .pt_data (pt_d),
     .idle (pa_idle)
   );
@@ -934,9 +1038,9 @@ module cv8_core
   cv8_wload u_wl (
     .clk, .rst (urst_w), .j,
     .wq_valid (wq_v), .wq_ready (wq_r), .wq,
-    .arvalid (m_axi_gmem1_ARVALID), .arready (m_axi_gmem1_ARREADY),
-    .araddr  (m_axi_gmem1_ARADDR),  .arlen   (m_axi_gmem1_ARLEN),
-    .rvalid  (w_rv),  .rready  (m_axi_gmem1_RREADY),
+    .arvalid (wl_arvalid), .arready (wl_arready),
+    .araddr  (wl_araddr),  .arlen   (wl_arlen),
+    .rvalid  (wl_rv),  .rready  (m_axi_gmem1_RREADY),
     .rdata   (w_rd),  .rlast   (w_rl),
     .wv_valid (wv_v), .wv_ready (wv_r), .wv_data (wv_d),
     .idle (wl_idle)
@@ -1114,6 +1218,6 @@ module cv8_core
                         m_axi_gmem2_BRESP, m_axi_gmem2_BID, m_axi_gmem2_BUSER, m_axi_gmem3_ARREADY,
                         m_axi_gmem3_RVALID, m_axi_gmem3_RDATA, m_axi_gmem3_RLAST, m_axi_gmem3_RID,
                         m_axi_gmem3_RUSER, m_axi_gmem3_RRESP, m_axi_gmem3_BRESP, m_axi_gmem3_BID,
-                        m_axi_gmem3_BUSER, xq_n, pq_n, wq_n, fq_n, eq_n, colq_n};
+                        m_axi_gmem3_BUSER, xq_n, pq_n, wq_n, fq_n, eq_n, colq_n, o1_v, o1_fn, o1_in_ready};
 
 endmodule

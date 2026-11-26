@@ -5,8 +5,9 @@
 // cv8_wload — the weight reader (gmem1, the HLS stream_load_weights).
 //
 // Per sweep, one run per output channel of the slab (the m-group's channels,
-// in order): standard, the channel's n_pos kernel positions of the input
-// tile (one 16-lane int8 beat per position); depthwise, the channel's
+// in order): standard, the channel's n_pos kernel positions of the lane tile's
+// tiles (one 16-lane int8 beat per position; the two tiles of a lane tile are
+// adjacent in the layout, so a run is 2 n_pos beats); depthwise, the channel's
 // dw_words beats of 16 positions.  Each run is one burst (two where
 // it crosses 4 KiB); at most W_OUTS bursts await their data and a run is only
 // requested when the vector FIFO has room for all of it, so RREADY stays
@@ -51,10 +52,10 @@ module cv8_wload
   localparam int FW = $clog2(FD) + 1;
   localparam int OW = $clog2(W_OUTS) + 1;
 
-  // a standard run (one beat per kernel position, two with int16 weights) is
-  // one burst unless it crosses 4 KiB
-  if (W_BURST < MAXK * MAXK || W_BURST < MAXWIN) begin : g_burst_check
-    $error("cv8_wload: W_BURST must hold a run of MAXK * MAXK (2 * W16_MAXPOS) words");
+  // a standard run (one beat per kernel position, two with int16 weights, for
+  // each of a lane tile's two tiles) is one burst unless it crosses 4 KiB
+  if (W_BURST < 2 * MAXK * MAXK || W_BURST < 2 * MAXWIN) begin : g_burst_check
+    $error("cv8_wload: W_BURST must hold a run of 2 * MAXK * MAXK (4 * W16_MAXPOS) words");
   end
 
   // ---- runs -------------------------------------------------------------------------
@@ -62,7 +63,7 @@ module cv8_wload
   logic [10:0] s_nruns, s_r;               // runs of the sweep (<= MPG * TM), run index
   logic [WA-1:0] s_waddr;                    // word address of run s_r
   logic [12:0] s_stride;                   // words between consecutive channels
-  logic [7:0]  s_len;                      // beats per run (<= MAXK * MAXK) = FIFO entries
+  logic [7:0]  s_len;                      // beats per run (<= 2 * MAXWIN) = FIFO entries
   logic        s_second;                   // the run's second burst (4 KiB split) is next
   logic [FW-1:0] credit;                   // FIFO entries not reserved
   logic [OW-1:0] outs;
@@ -116,7 +117,7 @@ module cv8_wload
         s_nruns  <= (nrem >= CHB'({sq.g_n, 4'b0})) ? {4'b0, sq.g_n, 4'b0} : 11'(nrem);
         s_waddr  <= j.w_w + WA'(sq.w_off);
         s_stride <= j.dwm ? {9'b0, j.dw_words} : j.per_m_words;
-        s_len    <= j.dwm ? {4'b0, j.dw_words} : {1'b0, j.wpos};
+        s_len    <= j.dwm ? {4'b0, j.dw_words} : (sq.ch_valid > 6'(TIC)) ? {j.wpos, 1'b0} : {1'b0, j.wpos};
       end
       if (issue) begin
         arvalid  <= 1'b1;

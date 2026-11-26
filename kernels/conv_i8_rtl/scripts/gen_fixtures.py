@@ -192,14 +192,18 @@ def conv_spec(c):
 
 def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, dwm=False,
                xfmt=XI8B, y16=False, unsigned=False, ypat=None, raw=False, yblk=False,
-               ycblk=False, w16=False, corners=0.03, xpad=None):
+               ycblk=False, w16=False, corners=0.03, xpad=None, ow=None):
     kh, kw = (k, k) if isinstance(k, int) else k
     sh, sw = (s, s) if isinstance(s, int) else s
     dh, dw = (d, d) if isinstance(d, int) else d
     if p is None:
         p = ((kh - 1) * dh // 2, (kw - 1) * dw // 2)
     pt, pl = (p, p) if isinstance(p, int) else p
-    oh, ow = out_dim(h, pt, pt, kh, dh, sh), out_dim(w, pl, pl, kw, dw, sw)
+    oh, owd = out_dim(h, pt, pt, kh, dh, sh), out_dim(w, pl, pl, kw, dw, sw)
+    if ow is None:
+        ow = owd
+    elif not 1 <= ow <= owd:                   # fewer output columns than the input row holds
+        raise ValueError(f"{label}: out_w {ow} beyond {owd}")
     if dwm:
         ic = oc
     c = dict(label=label, n=n, ic=ic, h=h, w=w, oc=oc, kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw,
@@ -367,6 +371,64 @@ def build(rng):
                  y16=True, raw=True, w16=True, corners=0.1))
     a(build_case(rng, "raw_shifts_i8_w16", ic=32, oc=40, h=3, w=4, k=1, xfmt=XI8, raw=True, w16=True,
                  corners=0.1))
+    # GEMVs in P4's roles (the decode linears, the LM head, P.V in decode): one to eight
+    # output channels, 1 x kw at stride (1, kw), rows of whole words — the x stream
+    # past the line buffer, int16 weights with their planes paired — M (= the output
+    # plane) not a multiple of 32, a short last tile channel, a short last ow-tile, an
+    # odd output row, varied δ (blocked x), the y modes
+    a(build_case(rng, "gv_1x4_i8b_w16_y16_oc1_m120", ic=48, oc=1, h=3, w=4 * 40, k=(1, 4), s=(1, 4),
+                 p=0, y16=True, w16=True))
+    a(build_case(rng, "gv_1x4_i8_w16_y16_oc2_flat256", ic=64, oc=2, h=2, w=4 * 64, k=(1, 4), s=(1, 4),
+                 p=0, xfmt=XI8, y16=True, w16=True))
+    a(build_case(rng, "gv_1x2_i8b_w16_y8_oc4_ic40", ic=40, oc=4, h=5, w=2 * 24, k=(1, 2), s=(1, 2), p=0,
+                 w16=True))
+    a(build_case(rng, "gv_1x1_i8b_w16_y16_oc8", ic=32, oc=8, h=4, w=48, k=1, p=0, y16=True, w16=True))
+    a(build_case(rng, "gv_1x4_i8b_w8_y16_oc1_m144", ic=48, oc=1, h=4, w=4 * 36, k=(1, 4), s=(1, 4), p=0,
+                 y16=True))
+    a(build_case(rng, "gv_1x4_i8_w8_y8_oc3", ic=32, oc=3, h=3, w=4 * 32, k=(1, 4), s=(1, 4), p=0,
+                 xfmt=XI8))
+    a(build_case(rng, "gv_1x4_i8b_w16_y16_oc4_owtiles", ic=16, oc=4, h=2, w=4 * 100, k=(1, 4),
+                 s=(1, 4), p=0, y16=True, w16=True))
+    a(build_case(rng, "gv_1x4_i8b_w16_y16_oc5_odd_row", ic=24, oc=5, h=3, w=48, k=(1, 4), s=(1, 4), p=0,
+                 y16=True, w16=True, ow=11))
+    a(build_case(rng, "gv_batch2_1x2_i8b_w16_y16_oc2", n=2, ic=32, oc=2, h=2, w=2 * 40, k=(1, 2),
+                 s=(1, 2), p=0, y16=True, w16=True))
+    a(build_case(rng, "gv_pv_1x1_i8_w16_y16_oc3_ypat", ic=64, oc=3, h=2, w=32, k=1, p=0, xfmt=XI8,
+                 y16=True, w16=True, ypat=(80, 0, 0)))
+    a(build_case(rng, "gv_1x2_i8b_w16_yblk_oc2", ic=32, oc=2, h=2, w=2 * 32, k=(1, 2), s=(1, 2), p=0,
+                 yblk=True, w16=True))
+    a(build_case(rng, "gv_1x4_i8b_w16_ycblk_oc8", ic=32, oc=8, h=2, w=4 * 24, k=(1, 4), s=(1, 4), p=0,
+                 ycblk=True, w16=True))
+    a(build_case(rng, "gv_raw_1x4_i8b_w16_y16_oc6", ic=40, oc=6, h=2, w=4 * 16, k=(1, 4), s=(1, 4), p=0,
+                 y16=True, raw=True, w16=True, corners=0.1))
+    a(build_case(rng, "gv_1x4_i8b_w8_y16_oc24_mtiles2", ic=32, oc=24, h=2, w=4 * 32, k=(1, 4),
+                 s=(1, 4), p=0, y16=True))
+    a(build_case(rng, "gv_1x4_i8_w16_y16_oc12_unpaired", ic=32, oc=12, h=2, w=4 * 32, k=(1, 4),
+                 s=(1, 4), p=0, xfmt=XI8, y16=True, w16=True))
+    # 32 input lanes (§11.10 step 2): a sweep takes a lane tile of two of the layout's
+    # tiles — in_ch not a multiple of 32, a 16-channel (or shorter) last lane tile, an odd
+    # tile count, a batch, the y pattern, an int16 x's two sweeps per lane tile, m-groups,
+    # int16 weights paired and not, and GEMVs on the x stream with 33 runs a piece
+    a(build_case(rng, "lt_3x3_i8b_48_32", ic=48, oc=32, h=8, w=8))
+    a(build_case(rng, "lt_3x3_i8_unsigned_80_24_tiles5", ic=80, oc=24, h=7, w=9, xfmt=XI8,
+                 unsigned=True))
+    a(build_case(rng, "lt_1x1_i8b_96_40", ic=96, oc=40, h=5, w=6, k=1))
+    a(build_case(rng, "lt_3x3s2_i8b_33_20", ic=33, oc=20, h=9, w=11, s=2))
+    a(build_case(rng, "lt_batch2_3x3_i8b_56_20", n=2, ic=56, oc=20, h=6, w=7))
+    a(build_case(rng, "lt_ypat_1x1_i8_y16_72", ic=72, oc=32, h=1, w=20, k=1, xfmt=XI8, y16=True,
+                 ypat=(64, 16, 24)))
+    a(build_case(rng, "lt_3x3_i16x_40_16", ic=40, oc=16, h=8, w=8, xfmt=XI16))
+    a(build_case(rng, "lt_3x3_i8b_ycblk_40_48", ic=40, oc=48, h=6, w=6, ycblk=True))
+    a(build_case(rng, "lt_mgroups_1x1_i8b_40_80", ic=40, oc=80, h=3, w=5, k=1))
+    a(build_case(rng, "lt_3x3_i8b_w16_48_20", ic=48, oc=20, h=7, w=8, w16=True))
+    a(build_case(rng, "lt_5x5_i8b_w16_y16_36_8_paired", ic=36, oc=8, h=8, w=9, k=5, y16=True, w16=True))
+    a(build_case(rng, "lt_raw_shifts_i8b_48", ic=48, oc=40, h=3, w=4, k=1, raw=True))
+    a(build_case(rng, "lt_gv_1x4_i8b_w16_y16_oc3_ic80", ic=80, oc=3, h=3, w=4 * 40, k=(1, 4), s=(1, 4),
+                 p=0, y16=True, w16=True))
+    a(build_case(rng, "lt_gv_1x2_i8b_w16_yblk_oc4_ic64", ic=64, oc=4, h=2, w=2 * 32, k=(1, 2),
+                 s=(1, 2), p=0, yblk=True, w16=True))
+    a(build_case(rng, "lt_gv_1x4_i8_w8_y16_oc1_ic100_owtiles", ic=100, oc=1, h=2, w=4 * 80, k=(1, 4),
+                 s=(1, 4), p=0, xfmt=XI8, y16=True))
     return cs
 
 

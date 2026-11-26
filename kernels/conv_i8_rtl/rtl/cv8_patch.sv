@@ -5,8 +5,8 @@
 // cv8_patch — the line buffer and the patch producer (the HLS
 // input_patch_producer).
 //
-// Line buffer: TIC channel banks of LBR rows x LBC columns (block RAM, row
-// ih mod LBR, column iw mod LBC), two copies per bank so that loads and
+// Line buffer: LN / 2 banks of two lanes (c, c + LH), LBR rows x LBC columns
+// (block RAM, row ih mod LBR, column iw mod LBC), two copies per bank so that loads and
 // window reads never share a port: each copy is written through its port A
 // (one column of all channels per cycle from the x loader) and read through
 // its port B (copy 0 for pixel 0 of a pair, copy 1 for pixel 1).
@@ -14,19 +14,24 @@
 // Two sequencers walk the sweep's output rows.  The writer loads, per
 // output row, the input rows the window still lacks (a loading sweep only);
 // the emitter reads, per pixel pair and window position, one beat of the two
-// pixels' TIC-lane columns, once the writer has finished that output row.
+// pixels' LN-lane columns, once the writer has finished that output row.
 // The writer may run one output row ahead of the emitter when the rows it
 // then writes cannot alias the rows the emitter reads (stride_h + reach_h
 // < LBR: the loads of output row e + 1 overlap the emission of row e —
 // DEPTHWISE_PLAN option B3); otherwise it waits, as the HLS producer did.
 // The line buffer holds the x loader's 9-bit lanes (an int8 x, or the
 // sweep's byte half of an int16 x) and, beside lane 0, the column's δ.  A
-// beat carries per pixel its TIC lanes and its shift code: the power of two
+// beat carries per pixel its LN lanes and its shift code: the power of two
 // its block sum enters the accumulator at (7 - δ for an int8 x, 8 / 0 for
 // the high / low bytes of an int16 x; doc/plans/INT8_PLAN.md §10.6).  Lanes
 // of a tap outside the input take xpad (as the sweep's lanes: an int8 x's
 // xpad / 2^7, or the int16 xpad's byte half), with code 7 for an int8 x;
-// lanes past the tile's channels or of a pixel outside the ow-tile are zero.
+// lanes past the lane tile's channels (written as zeros) or of a pixel outside
+// the ow-tile are zero.
+//
+// The x stream (j.xs, the GEMV geometry: every column used once) bypasses the
+// line buffer: the x loader makes the beats, a pixel pair's a cycle, and the
+// patch FIFO takes them in place of the emitter's; the sweeps pass through.
 // ---------------------------------------------------------------------------
 module cv8_patch
   import cv8_pkg::*;
@@ -42,6 +47,10 @@ module cv8_patch
   input  logic          col_valid,
   output logic          col_ready,
   input  logic [COLW-1:0] col_data,
+
+  input  logic          bt_valid,          // the x stream's beats (j.xs)
+  output logic          bt_ready,
+  input  logic [PATCH_W-1:0] bt_data,
 
   output logic          pt_valid,
   input  logic          pt_ready,
@@ -62,10 +71,11 @@ module cv8_patch
   // q * 2^7 (q its byte: bits 14:7, bits 15 and 6:0 ignored), an int16 x's
   // splits into bytes as the x loader's lanes do (x = 256 * hi + lo,
   // lo = sext(x[7:0]), hi = x[15:8] + x[7])
-  logic          jx16;
+  logic          jx16, jxs;
   logic [XW-1:0] xp8, xph, xpl;
   always_ff @(posedge clk) begin
     jx16 <= j.x16;
+    jxs  <= j.xs;
     xp8  <= {j.xpad[14], j.xpad[14:7]};     // a byte: an out-of-contract xpad cannot break the field bound
     xpl  <= {j.xpad[7], j.xpad[7:0]};
     xph  <= {j.xpad[15], j.xpad[15:8]} + XW'(j.xpad[7]);
@@ -87,7 +97,7 @@ module cv8_patch
   logic [31:0] e_ih, e_iwb, e_iw0;        // pixel 0's: pair base, current column
   logic [31:0] e_iwb1, e_iw1;              // pixel 1's (+ stride_w)
 
-  assign pq_ready = (ws == W_IDLE) && (es == E_IDLE);
+  assign pq_ready = jxs || ((ws == W_IDLE) && (es == E_IDLE));   // the x stream: no line buffer
 
   // The window of output row w_oh decides about: input rows [ls, le] =
   // [max(last + 1, ihmin, 0), min(ihmin + reach_h, in_h - 1)].  Two
@@ -118,7 +128,7 @@ module cv8_patch
                        (e_pair + 13'd1 == sd.n_pairs);
 
   logic accept;
-  assign accept = pq_valid && (ws == W_IDLE) && (es == E_IDLE);
+  assign accept = pq_valid && !jxs && (ws == W_IDLE) && (es == E_IDLE);
 
   // ---- the writer ------------------------------------------------------------------
   always_ff @(posedge clk) begin
@@ -277,22 +287,25 @@ module cv8_patch
     pw_wd <= col_data;
   end
 
-  // The beat mask (channel c < ch_valid, the pixel's ok) zeroes the words in the
-  // RAMs' output registers: their synchronous reset, registered one stage ahead
-  // (rz_*[c] at the second cycle after the read, applied at the third) — no
-  // 512-bit AND after the registers (doc/plans/AREA_PLAN.md).
-  // Bank c holds lane c (9 bits); bank 0 also the column's δ (12 bits).
-  logic [TIC*XW-1:0] rd_a, rd_b;
+  // The beat mask (the pixel's ok) zeroes the words in the RAMs' output
+  // registers: their synchronous reset, registered one stage ahead (rz_*[c] at
+  // the second cycle after the read, applied at the third) — no 512-bit AND
+  // after the registers (doc/plans/AREA_PLAN.md).  The lanes past the lane
+  // tile's channels need no mask: the x loader writes them as zeros.
+  // Bank c holds lanes c and c + LH (18 bits: a RAMB18); bank 0 also the
+  // column's δ (21 bits).
+  localparam int NBK = LN / 2;
+  logic [LN*XW-1:0]  rd_a, rd_b;
   logic [2:0]        dl_a, dl_b;           // the columns' δ (0 when zeroed)
-  (* keep = "true" *) logic [TIC-1:0] rz_a, rz_b;
-  for (genvar c = 0; c < TIC; c++) begin : g_lb
+  (* keep = "true" *) logic [NBK-1:0] rz_a, rz_b;
+  for (genvar c = 0; c < NBK; c++) begin : g_lb
     localparam int G  = c / LBG;
-    localparam int LW = (c == 0) ? XW + 3 : XW;
+    localparam int LW = (c == 0) ? 2 * XW + 3 : 2 * XW;
     logic [LW-1:0] wd;
     if (c == 0) begin : g_d
-      assign wd = {pw_wd[TIC * XW +: 3], pw_wd[0 +: XW]};
+      assign wd = {pw_wd[LN * XW +: 3], pw_wd[(c + LH) * XW +: XW], pw_wd[c * XW +: XW]};
     end else begin : g_x
-      assign wd = pw_wd[c * XW +: XW];
+      assign wd = {pw_wd[(c + LH) * XW +: XW], pw_wd[c * XW +: XW]};
     end
     (* ram_style = "block" *) logic [LW-1:0] mem0 [LBR * LBC];   // read by pixel 0
     (* ram_style = "block" *) logic [LW-1:0] mem1 [LBR * LBC];   // read by pixel 1
@@ -311,11 +324,13 @@ module cv8_patch
       if (rz_b[c]) rb1 <= '0;
       else         rb1 <= rb0;
     end
-    assign rd_a[c * XW +: XW] = ra1[XW-1:0];
-    assign rd_b[c * XW +: XW] = rb1[XW-1:0];
+    assign rd_a[c * XW +: XW]        = ra1[XW-1:0];
+    assign rd_a[(c + LH) * XW +: XW] = ra1[XW +: XW];
+    assign rd_b[c * XW +: XW]        = rb1[XW-1:0];
+    assign rd_b[(c + LH) * XW +: XW] = rb1[XW +: XW];
     if (c == 0) begin : g_dl
-      assign dl_a = ra1[XW +: 3];
-      assign dl_b = rb1[XW +: 3];
+      assign dl_a = ra1[2 * XW +: 3];
+      assign dl_b = rb1[2 * XW +: 3];
     end
   end
 
@@ -323,9 +338,9 @@ module cv8_patch
   // the second cycle, applied with the RAM word at the third; the beat is pushed
   logic        r_v1, r_v2, r_v, r_ok0, r_ok1, r_pd0, r_pd1;
   logic        r_lo1, r_lo2, r_lo;         // the beat's sweep takes an int16 x's low bytes
-  logic [4:0]  r_chv1;
-  logic [TIC-1:0] rp_a, rp_b;             // lanes that take xpad: the second cycle ...
-  logic [TIC-1:0] rq_a, rq_b;             // ... and the third, with the RAM word
+  logic [5:0]  r_chv1;
+  logic [LN-1:0]  rp_a, rp_b;             // lanes that take xpad: the second cycle ...
+  logic [LN-1:0]  rq_a, rq_b;             // ... and the third, with the RAM word
   always_ff @(posedge clk) begin
     if (rst) {r_v1, r_v2, r_v} <= '0;
     else     {r_v1, r_v2, r_v} <= {e_go, r_v1, r_v2};
@@ -337,11 +352,13 @@ module cv8_patch
     r_pd0  <= in0 && !ok0;                 // a tap of the pixel outside the input
     r_pd1  <= in1 && !ok1;
     r_chv1 <= sd.ch_valid;
-    for (int c = 0; c < TIC; c++) begin
-      rz_a[c] <= !((5'(c) < r_chv1) && r_ok0);
-      rz_b[c] <= !((5'(c) < r_chv1) && r_ok1);
-      rp_a[c] <= (5'(c) < r_chv1) && r_pd0;
-      rp_b[c] <= (5'(c) < r_chv1) && r_pd1;
+    for (int c = 0; c < NBK; c++) begin
+      rz_a[c] <= !r_ok0;
+      rz_b[c] <= !r_ok1;
+    end
+    for (int c = 0; c < LN; c++) begin
+      rp_a[c] <= (6'(c) < r_chv1) && r_pd0;
+      rp_b[c] <= (6'(c) < r_chv1) && r_pd1;
     end
     rq_a <= rp_a;
     rq_b <= rp_b;
@@ -355,23 +372,27 @@ module cv8_patch
 
   logic [PATCH_W-1:0] beat;
   always_comb begin
-    for (int c = 0; c < TIC; c++) begin
+    for (int c = 0; c < LN; c++) begin
       beat[c * XW +: XW]       = rq_a[c] ? xp : rd_a[c * XW +: XW];
       beat[PXW + c * XW +: XW] = rq_b[c] ? xp : rd_b[c * XW +: XW];
     end
-    beat[TIC * XW +: SCW]       = jx16 ? scode : SCW'(3'd7 - dl_a);
-    beat[PXW + TIC * XW +: SCW] = jx16 ? scode : SCW'(3'd7 - dl_b);
+    beat[LN * XW +: SCW]       = jx16 ? scode : SCW'(3'd7 - dl_a);
+    beat[PXW + LN * XW +: SCW] = jx16 ? scode : SCW'(3'd7 - dl_b);
   end
 
+  // the FIFO takes the emitter's beats, or the x stream's (j.xs: the emitter is
+  // idle, the loader holds a beat until the FIFO has room)
   logic pf_in_ready;
-  cv8_fifo #(.W(PATCH_W), .D(PD), .BRAM(1'b0)) u_pf (
-    .clk, .rst, .in_valid (r_v), .in_ready (pf_in_ready), .in_data (beat),
+  cv8_fifo #(.W(PATCH_W), .D(PD), .BRAM(1'b0), .RREG(1'b1)) u_pf (   // in_ready: the x loader's emitter
+    .clk, .rst, .in_valid (jxs ? bt_valid : r_v), .in_ready (pf_in_ready),
+    .in_data (jxs ? bt_data : beat),
     .out_valid (pt_valid), .out_ready (pt_ready), .out_data (pt_data), .count (pf_n)
   );
+  assign bt_ready = jxs && pf_in_ready;
 
   assign idle = (ws == W_IDLE) && (es == E_IDLE) && !r_v1 && !r_v2 && !r_v && !pt_valid;
 
   logic unused;
-  assign unused = pf_in_ready ^ ^j ^ ^sd;
+  assign unused = ^j ^ ^sd;
 
 endmodule

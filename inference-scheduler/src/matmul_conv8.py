@@ -47,6 +47,7 @@ from .matmul8 import encode_b, records
 KWS = (4, 2, 1)                 # the kernel widths, preferred first (Verilator: 1 x 4 ~2x 1 x 1)
 MIN_ROWS = 1                    # every row count: no MatmulKernel8 on the 8-bit platform (INT8_PLAN §11.9)
 MAX_IN_CH, MAX_OUT_CH = 1024, 1280      # ConvKernel8's bounds (kernels.conv)
+LANE_TILE = 32                  # the input channels a sweep takes (CONV_I8_RTL_KERNEL.md §32 input lanes)
 SHIFT_MAX = 39
 BANK_PERIOD = 32 * 1024         # plane strides at a multiple of this share DRAM banks (INT8_PLAN §11.10)
 FMT_X_BLOCKED = 1               # fmt b1:0: x int8 blocked (the δ plane)
@@ -64,12 +65,15 @@ def enabled() -> bool:
 
 
 def kw_for(k: int) -> Optional[int]:
-    """The image's kernel width for K: the first of KWS with K % (16 kw) == 0 and
-    K / kw within ConvKernel8's in_ch bound (None: none fits)."""
-    for kw in KWS:
-        if k % (16 * kw) == 0 and k // kw <= MAX_IN_CH:
+    """The image's kernel width for K: of KWS with K % (16 kw) == 0 and K / kw within
+    ConvKernel8's in_ch bound, the first whose K / kw is whole lane tiles (LANE_TILE: a
+    sweep takes 32 input channels, so 144 channels would leave half a tile idle — K = 576
+    takes kw 2), else the first (None: none fits)."""
+    fits = [kw for kw in KWS if k % (16 * kw) == 0 and k // kw <= MAX_IN_CH]
+    for kw in fits:
+        if (k // kw) % LANE_TILE == 0:
             return kw
-    return None
+    return fits[0] if fits else None
 
 
 def _one_exp(t) -> Optional[int]:
