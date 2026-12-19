@@ -45,6 +45,13 @@ Decoder (one token per step):
   head     yf = LN(h); logits = yf . E^T (tied, kernel GEMV); argmax
 Audio longer than MAX_FRAMES encoder frames (24.6 s) is split at quiet points and
 transcribed part by part (chunks, transcribe_long).
+
+The 8-bit configuration (doc/plans/INT8_PLAN.md): the study's i8 policy (kmm8, attention8:
+blocked int8 activations), and W8A16 — what the 8-bit platform's kernels compute
+(i8 + i8_a16 + i8_r1 + i8_p16 + i8_o16, asr_study.W16_POLICY; kmm8w, attention8w; its
+formats i8_calibrator(w16) + i8_formats_w16): int8 weights per output channel, every
+linear's and stem conv's int16 input at one exponent, q / k / V and the cross caches int8
+per head, P int16 at 2^-14, P.V's output int16 at one exponent.
 """
 
 from __future__ import annotations
@@ -243,6 +250,14 @@ class QM:
         self.accmax = defaultdict(float)
         self.wsat = 0
         self.i8 = self.q and bool(self.pol.get("i8"))     # the 8-bit kernels (doc/plans/INT8_PLAN.md §9.8)
+        # W8A16 (llm_study's i8a16 + i8r1 + i8p16 + i8o16; INT8_PLAN §11.4 - §11.10): what the 8-bit
+        # platform's kernels compute — every linear and stem conv on ConvKernel8 with its int16 input
+        # at one exponent, the attention as src/attn8.py runs it (kmm8w, attention8w)
+        w16 = [bool(self.pol.get(f)) for f in ("i8_a16", "i8_r1", "i8_p16", "i8_o16")]
+        if any(w16) and (not all(w16) or (self.q and not self.pol.get("i8"))):
+            raise ValueError("W8A16 is i8 with i8_a16, i8_r1, i8_p16 and i8_o16 together "
+                             "(the 8-bit platform's one dataflow)")
+        self.i8w = self.i8 and all(w16)
         self.i8cal = None                                  # an llm_study.I8Sse: the 8-bit calibration's pass 2
         d = cfg["hidden_size"]
         self.d = d
@@ -409,6 +424,8 @@ class QM:
         inputs static int8 at P.V's pv8 / cpv8 (a head of 36 / 52 channels: blocks of 32 would
         straddle the heads ConvKernel writes one by one); the 16-bit audio through the W8A16
         mode (conv1); the bias in the accumulator; rne + saturation to int16 at co."""
+        if self.i8w and ci != "pcm":
+            return self.kmm8w(x, key, ci, co, scope, bias)
         s8 = ls.i8spec()
         wq, fw = self.w[key]
         K = wq.shape[0]
@@ -428,6 +445,31 @@ class QM:
                     wq = np.pad(wq, ((0, pad), (0, 0)))
                 xq, xd = s8.block_round(A, e16 - f8)
             acc, g = s8.matmul(xq, f8, xd, wq, fw, acc_bits=63)
+        if bias is not None:
+            acc = acc + s8.bias_raw(bias, g)[None, :]
+        return self.out16(acc, g, co, scope)
+
+    def w16_exp(self, ci, scope):
+        """The one exponent of a W8A16 input class (P.V's output: its class pv16 / cpv16)."""
+        e = np.asarray(self.E(ci + "16" if ci in ("pv", "cpv") else ci, scope), np.int64)
+        if e.size != 1 and not (e == e.reshape(-1)[0]).all():
+            raise ValueError(f"W8A16 input {ci}@{scope}: one exponent, not {sorted(set(e.reshape(-1).tolist()))}")
+        return int(e.reshape(-1)[0])
+
+    def kmm8w(self, x, key, ci, co, scope, bias=None):
+        """W8A16 on ConvKernel8 (INT8_PLAN §11.5, §11.9): the producer wrote x as int16 at one
+        exponent e (w16_exp) and the kernel reads it as it is — a linear in P4's swapped roles
+        (x the int16 conv weights, read by the operand rule int8_spec.w16_operand), a stem conv
+        in the int16-x mode (the full int16 range); int8 weights per output channel; a conv's
+        bias rounded to the accumulator's grid (int8_spec.bias_raw); the 40-bit accumulator,
+        rne + saturation to int16 at co's exponents (src/matmul_conv8.simulate, src/conv8.simulate)."""
+        s8 = ls.i8spec()
+        wq, fw = self.w[key]
+        e = self.w16_exp(ci, scope)
+        x16 = rne(x * 2.0 ** e)
+        if not np.array_equal(x16, x * 2.0 ** e):        # the producer writes at e: no second rounding
+            raise ValueError(f"W8A16 input {ci}@{scope} is not on its 2^-{e} grid")
+        acc, g = s8.matmul_w8a16(x16.astype(np.int64), e, wq, fw, acc_bits=63, clamp=key[0] != "s")
         if bias is not None:
             acc = acc + s8.bias_raw(bias, g)[None, :]
         return self.out16(acc, g, co, scope)
@@ -548,11 +590,14 @@ class QM:
             return self.host(y, cls, scope)
         pm = self.perm
         fx = self.E(cls_in, scope, H * self.hd).reshape(H, self.hd)[:, pm]
-        fo = self.E(cls, scope, H)
+        # W8A16 (i8r1): RowOpsKernel8's ROPE into int8 (K_I8) at q8 / k8, one rounding, sat8
+        fo = self.E(cls + "8" if self.i8w else cls, scope, H)
         xr = np.rint(x.reshape(T, H, self.hd)[:, :, pm] * p2(fx)[None]).astype(np.int64)
         c, s = rope_raw_tables(self.cfg, H, positions)
         self._rec(cls, scope, mn.rope(x, H, mn.rope_tables(self.cfg, H, positions)))
         y = ls.rowops().rope(xr, fx, c, s, fo)
+        if self.i8w:
+            y = ls.rowops().sat8(y)
         self._count(cls, y)
         out = np.empty((T, H, self.hd))
         out[:, :, pm] = y / p2(fo)[None, :, None]
@@ -583,6 +628,8 @@ class QM:
 
     def attention(self, q, k, v, cls_q, cls_k, cls_v, cls_s, cls_p, cls_pv, scope, H):
         hd = self.hd
+        if self.i8w:
+            return self.attention8w(q, k, v, cls_q, cls_k, cls_v, cls_s, cls_p, cls_pv, scope, H)
         if self.i8:
             return self.attention8(q, k, v, cls_q, cls_k, cls_v, cls_s, cls_p, cls_pv, scope, H)
         if self.i8cal is not None:
@@ -602,7 +649,7 @@ class QM:
             out[:, sl] = self.amm(p, fp, v[:, sl], fv[sl], cls_pv, scope, fpv[sl])
         if not self.q:
             self._rec(cls_pv, scope, out)
-        if self.i8cal is not None:
+        if self.i8cal is not None and (cls_pv + "8",) + tuple(scope) in self.i8cal.f8max:
             self.i8cal.add_key((cls_pv + "8",) + tuple(scope), out.reshape(T, 1, H * hd))
         return out
 
@@ -636,6 +683,41 @@ class QM:
             v8 = np.clip(rne(v[:, sl] * p2(fv)), s8.W8_LO, s8.W8_HI).astype(np.int64)
             acc, g = s8.matmul(P8, self.P8_BASE, Pd, np.pad(v8, ((0, pad), (0, 0))), np.full(hd, fv), acc_bits=63)
             r = s8.requant(s8.wrap(acc), g, fo)
+            self._count(cls_pv, r)
+            out[:, sl] = r / p2(fo)
+        return out
+
+    def attention8w(self, q, k, v, cls_q, cls_k, cls_v, cls_s, cls_p, cls_pv, scope, H):
+        """W8A16's attention, as src/attn8.py runs it on the 8-bit platform (llm_study.Model.attn8_head
+        with i8r1 + i8p16 + i8o16): q, K, V int8 in [-127, 127] at one exponent per head (q8 / k8
+        / vc8; the cross attention's cq8 / ck8 / cv8) — the row-ops unit's K_I8 outputs, each
+        rounded once from its int16 producer (q / k by ROPE: already int8 here; v, the cross q
+        and the cross K / V by a COPY: rounded here); the scores rne(sum q8 k8 2^7 / 2^sh) int16
+        at f_s (ConvKernel8, sh = f_q8 + 7 + f_k8 - f_s); P int16 at 2^-14 (P8_SRC) from the
+        softmax (the encoder's on VectorOPKernel's unit, a decode step's on the host); P.V W8A16
+        (P the int16 conv weights, read by w16_operand; the int8 V cache rows the x) into int16
+        at the o input's one exponent (pv16 / cpv16)."""
+        s8 = ls.i8spec()
+        hd = self.hd
+        f8 = {c: self.E(c + "8", scope, H) for c in (cls_q, cls_k, cls_v)}
+        fs = self.E(cls_s, scope, H)
+        fo = self.w16_exp(cls_pv, scope)
+        S = k.shape[0]
+        out = np.empty((q.shape[0], H * hd))
+        lo, hi = s8.W8_LO, s8.W8_HI                       # sat8: the unit's int8 outputs are symmetric
+        for h in range(H):
+            sl = slice(h * hd, (h + 1) * hd)
+            fq, fk, fv = int(f8[cls_q][h]), int(f8[cls_k][h]), int(f8[cls_v][h])
+            q8 = np.clip(rne(q[:, sl] * p2(fq)), lo, hi).astype(np.int64)
+            k8 = np.clip(rne(k[:, sl] * p2(fk)), lo, hi).astype(np.int64)
+            acc, g = s8.matmul(q8, fq, 0, k8.T, np.full(S, fk), acc_bits=63)
+            r = s8.requant(s8.wrap(acc), g, int(fs[h]), I16_LO, I16_HI)
+            self._count(cls_s, r)
+            p = self.softmax(r / p2(fs[h]), fs[h], cls_p, scope, fp=self.P8_SRC)
+            P16 = rne(p * 2.0 ** self.P8_SRC).astype(np.int64)
+            v8 = np.clip(rne(v[:, sl] * p2(fv)), lo, hi).astype(np.int64)
+            acc, g = s8.matmul_w8a16(P16, self.P8_SRC, v8, np.full(hd, fv), acc_bits=63, clamp=True)
+            r = s8.requant(s8.wrap(acc), g, fo, I16_LO, I16_HI)
             self._count(cls_pv, r)
             out[:, sl] = r / p2(fo)
         return out
@@ -679,7 +761,8 @@ class QM:
             q = self.rope(self.kmm(xa, ("e", l, "q"), "x", "q0", sc), pos, self.H, "q0", "q", sc)
             k = self.rope(self.kmm(xa, ("e", l, "k"), "x", "k0", sc), pos, self.H, "k0", "k", sc)
             v = self.kmm(xa, ("e", l, "v"), "x", "v", sc)
-            v = self.host(v, "vc", sc) if self.q and not np.array_equal(self.E("vc", sc, d), self.E("v", sc, d)) else v
+            if self.q and not self.i8w and not np.array_equal(self.E("vc", sc, d), self.E("v", sc, d)):
+                v = self.host(v, "vc", sc)     # (W8A16: the unit's COPY rounds v once, into int8 at vc8)
             att = self.attention(q, k, v, "q", "k", "vc", "s", "p", "pv", sc, self.H)
             h = self.res(h + self.kmm(att, ("e", l, "o"), "pv", "o", sc))
             x2 = self.ln(h, W[p + "post_attention_layernorm.weight"], "x2", sc)
@@ -708,7 +791,8 @@ class QM:
             q = self.rope(self.kmm(y, ("d", l, "q"), "y", "q0", sc), pos, self.Hd, "q0", "q", sc)
             k = self.rope(self.kmm(y, ("d", l, "k"), "y", "k0", sc), pos, self.Hd, "k0", "k", sc)
             v = self.kmm(y, ("d", l, "v"), "y", "v", sc)
-            v = self.host(v, "vc", sc) if self.q and not np.array_equal(self.E("vc", sc, d), self.E("v", sc, d)) else v
+            if self.q and not self.i8w and not np.array_equal(self.E("vc", sc, d), self.E("v", sc, d)):
+                v = self.host(v, "vc", sc)     # (W8A16: the unit's COPY rounds v once, into int8 at vc8)
             self.kc[l] = np.concatenate([self.kc[l], k])
             self.vc[l] = np.concatenate([self.vc[l], v])
             att = self.attention(q, self.kc[l], self.vc[l], "q", "k", "vc", "s", "p", "pv", sc, self.Hd)
@@ -857,17 +941,22 @@ I8_STATIC = (("q", "q", -128), ("k", "k", -127), ("vc", "v", -127), ("pv", "pv",
 I8_CROSS = (("cq", "cq", -128), ("ck", "ck", -127), ("cv", "cv", -127), ("cpv", "cpv", -128))
 
 
-def i8_calibrator(m, ch):
+def i8_calibrator(m, ch, w16=False):
     """The 8-bit calibration's pass 2 (llm_study.I8Sse) for a float QM: groups from the float
-    maxima ch; QM.attention adds the data when ``m.i8cal`` is set."""
+    maxima ch; QM.attention adds the data when ``m.i8cal`` is set.  ``w16`` (the W8A16 policy):
+    every int8 operand in [-127, 127] (the row-ops unit's sat8), no P.V group (P.V writes
+    int16, i8_formats_w16)."""
     sse = ls.I8Sse()
     for part, n_l in (("e", m.L), ("d", m.Ld)):
         nh = m.nheads((part, 0))
         for l in range(n_l):
             sc = (part, l)
             for cls, src, lo in I8_STATIC + (I8_CROSS if part == "d" else ()):
+                if w16 and cls in ("pv", "cpv"):
+                    continue
                 n = 1 if cls in ("pv", "cpv") else nh
-                sse.group((cls + "8",) + sc, np.asarray(ch[(src,) + sc], np.float64).reshape(n, -1).max(1), lo, 127)
+                sse.group((cls + "8",) + sc, np.asarray(ch[(src,) + sc], np.float64).reshape(n, -1).max(1),
+                          -127 if w16 else lo, 127)
     return sse
 
 
@@ -881,6 +970,55 @@ def i8_formats(m, ch, sse):
         if key in ch:
             fmt[key] = s8.base_exponent(float(np.max(ch[key]))) + 8
     return fmt
+
+
+W16_SPREAD = 7          # ConvKernel8's δ (3 bits): a P4 linear's per-column shifts within 7 of the largest
+W16_SHIFT_MAX = 39      # ConvKernel8's output shift
+
+
+def linear_classes(m):
+    """{(part, layer, name): (input class, output class)} of the constant-weight linears (P4 on
+    the 8-bit platform; not the stem convs)."""
+    names = {"e": LIN_ENC, "d": {**LIN_DEC, **CROSS}, "h": {"lm": (None, "yf", "logits")}}
+    return {key: names[key[0]][key[2]][1:] for key in m.w if key[0] != "s"}
+
+
+def i8_formats_w16(m, ch, sse, fmt16):
+    """The W8A16 policy's formats over the int16 ones ``fmt16`` (make_formats): the static int8
+    operands' least-error exponents (sse: q8 / k8 / vc8, cq8 / ck8 / cv8 per head); every
+    kernel input one int16 exponent E8 + 8, E8 the int8 exponent of its calibration maximum (as
+    llm_study.I8Cal's; the encoder's GELU output stays at 2^-8: VectorOPKernel's activation unit
+    writes Q8.8), P.V's output too (pv16 / cpv16, o's W8A16 input).  Checked: every linear's
+    per-column shifts e + f_w - f_out within W16_SPREAD of each other (P4's δ,
+    src/matmul_conv8.py; an all-zero column aside) and every shift, the stem convs' too, in
+    [0, W16_SHIFT_MAX] — a model outside them needs a weight cap or column groups, which
+    neither Moonshine needs.  ``m``: the float QM (its weights).  Returns the overriding
+    classes."""
+    s8 = ls.i8spec()
+    out = dict(sse.best())
+    for key in kernel_inputs(m):
+        if key in ch:
+            out[key] = 8 if key[:2] == ("a", "e") else s8.base_exponent(float(np.max(ch[key]))) + 8
+    for part, n_l in (("e", m.L), ("d", m.Ld)):
+        for l in range(n_l):
+            for cls in ("pv", "cpv") if part == "d" else ("pv",):
+                out[(cls + "16", part, l)] = s8.base_exponent(float(np.max(ch[(cls, part, l)]))) + 8
+    saved, m.fmt = m.fmt, {**fmt16, **out}
+    try:
+        stem = {("s", 0, "c1"): ("pcm", "c1"), ("s", 0, "c2"): ("gn", "c2"), ("s", 0, "c3"): ("g2", "c3")}
+        for key, (ci, co) in {**linear_classes(m), **stem}.items():
+            Wt = m.w[key]
+            _, fw = s8.encode_weights(Wt, axis=1)
+            sh = m.w16_exp(ci, key[:2]) + fw - np.asarray(m.E(co, key[:2], Wt.shape[1]), np.int64)
+            sh = sh[np.abs(Wt).max(0) > 0]
+            if sh.size and (sh.min() < 0 or sh.max() > W16_SHIFT_MAX
+                            or (key[0] != "s" and sh.max() - sh.min() > W16_SPREAD)):
+                raise ValueError(f"{co}@{key[:2]}: shifts {int(sh.min())} .. {int(sh.max())} — ConvKernel8 takes "
+                                 f"[0, {W16_SHIFT_MAX}]" + ("" if key[0] == "s" else
+                                                            f", within {W16_SPREAD} of each other in P4's roles"))
+    finally:
+        m.fmt = saved
+    return out
 
 
 def balanced(m_float, fmt, ch, ms, keys):

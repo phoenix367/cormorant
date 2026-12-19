@@ -992,3 +992,12 @@ $PY demo/asr/scripts/asr_board.py --project demo/asr/build/moonshine-base_projec
     --remote-dir /root/cmp_chat --weights-dir /root/cmp_moonshine_base_weights --out /tmp/fpga_asr.json
 $PY tools/cpu_baseline/cpu_baseline.py moonshine --fpga /tmp/fpga_asr.json
 ```
+
+## 10. The 8-bit configuration (2026-12-20)
+
+Both models run W8A16 on the 8-bit bitstream (`platforms/kv260_i8.json`,
+`AXI_PLATFORM=kv260_i8`): every token id of the 200 evaluation utterances
+bit-exact with the specification under the study's policy
+`opt+i8a16+i8r1+i8p16+i8o16`, WER tiny 4.60 % / base 3.00 % (int16 4.58 / 2.93 %),
+RTF 0.051 / 0.086 (0.074 / 0.131), a decode step 6.3 / 10.4 ms, the DMA pools
+60.1 / 111.1 MiB.  The design and the numbers: [INT8_PLAN](INT8_PLAN.md) §11.11.

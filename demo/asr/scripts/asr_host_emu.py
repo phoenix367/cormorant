@@ -58,9 +58,7 @@ DEFAULT_PROJECT = os.path.join(REPO, "demo", "asr", "build", "moonshine-tiny_pro
 def _emu_sources(work: str) -> str:
     emu = os.path.join(work, "emu")
     os.makedirs(emu, exist_ok=True)
-    for name, text in (("inference_buf_emu.c", host_emu.buf_emu_source()), ("emu_common.h", host_emu._COMMON),
-                       ("xvectoropkernel.h", host_emu.vop_source()), ("xmatmulkernel.h", host_emu._MM),
-                       ("xconvkernel.h", host_emu._CONV), ("xrowopskernel.h", host_emu._ROWOPS)):
+    for name, text in host_emu.emu_files():           # the int16 and the 8-bit platform's kernels
         with open(os.path.join(emu, name), "w") as f:
             f.write(text)
     return emu

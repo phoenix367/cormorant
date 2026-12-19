@@ -2860,6 +2860,49 @@ kernel shifts blocks on its x side only.
 past the R5 recorder's 60 argument words: its window is now 0x10–0x1FF, compatible with
 the deployed firmware and libraries ([RPU_PLAN](RPU_PLAN.md) §11.3).
 
+**Step 1 done: Moonshine W8A16 (2026-12-20).**  Both models on the 8-bit bitstream
+`74816554c9b2` (285.714 MHz), every token id of the 200 LibriSpeech evaluation utterances
+bit-exact with the specification.
+- **The policy:** the study's `opt+i8a16+i8r1+i8p16+i8o16` (`asr_study.W16_POLICY`;
+  `moonshine_q.QM.kmm8w` / `attention8w`), its calibrated formats
+  `demo/asr/moonshine-<size>_opt_i8a16_i8r1_i8p16_i8o16_formats.json` (`asr_study.py
+  formats`: the 8-bit classes from a second calibration pass over the 40 calibration
+  utterances).  Int8 weights per output channel; every linear's and stem conv's int16
+  input at one exponent; q / k / V and the cross caches int8 per head, rounded once from the
+  int16 projections; P int16 at 2^-14 times the int8 V; P·V's int16 output at one exponent.
+- **The frontend** (`src/moonshine.py` `i8`, chosen by `AXI_PLATFORM=kv260_i8` in
+  `generate_asr_project.py`):
+  - every linear on ConvKernel8 in P4's roles, the stem convs in its int16-x mode;
+  - the attention prep on RowOpsKernel8 (K_I8);
+  - `AsrCrossPrep` and `AsrCrossQ` as K_I8 COPYs, one parameter block per head;
+  - q·Kᵀ and P·V on ConvKernel8 (`src/attn8.py`), the V caches not interleaved;
+  - `matmul_conv8.shift_window`: a padded head's all-zero weight columns (Moonshine's
+    head dim padded to 16) no longer count in the features' 7-step shift window.
+- **The gates:** `test_moonshine8.py` (formats, graph, simulation = specification, the
+  generated C = the simulation, the library on the host emulation = `transcribe_long`,
+  the real tiny's encoder and first decode steps); the host emulation of the tiny library
+  over four utterances; the int16 projects byte-identical (the synthetic model and the
+  real tiny); on the board `asr_board.py`, 200 / 200 utterances for each model.
+
+| | tiny int16 | tiny 8-bit | base int16 | base 8-bit |
+|---|---:|---:|---:|---:|
+| WER (board = specification) | 4.58 % | 4.60 % (204 errors) | 2.93 % | 3.00 % (133 errors) |
+| `encode_128` / `_256` / `_512` / `_1024`, median ms | 60 / 120 / 242 / 578 | 44 / 87 / 174 / 471 | 108 / 206 / 439 / 961 | 79 / 152 / 309 / 835 |
+| a decode step, median | 10.0 ms | 6.3 ms | 18.3 ms | 10.4 ms |
+| per utterance (mean of 200, 8.4 s of audio), RTF | 626 ms, 0.074 | 430 ms, 0.051 | 1098 ms, 0.131 | 722 ms, 0.086 |
+| DMA pool | 94.8 MiB | 60.1 MiB | 185.5 MiB | 111.1 MiB |
+| `asr_open` warm | 0.22 s | 0.21 s | 0.40 s | 0.34 s |
+
+- The int16 columns are ASR_PLAN §6's (bitstream `04259a7af917`, 250 MHz).  The 8-bit
+  study's WERs on the same utterances equal the board's, transcript for transcript (tiny
+  4.60 %, base 3.00 %; float 4.49 / 3.02 %).
+- **The decode step is 37–43 % faster:** its linears are one-row GEMVs bound by the
+  weights' bytes, which are halved, and the clock is 14 % faster.  The encoder is 13–30 %
+  faster per bucket, the largest bucket the least.
+- Not done: the host emulation of the base library (the board's 200 / 200 covers it), the
+  R5 driving (the 8-bit bitstream has no R5 BSP yet), the chat server on the 8-bit
+  bitstream.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

@@ -25,7 +25,9 @@
              -> study/<model>/results.json, transcripts.txt
   ablate     study with one group of tensor classes left float at a time
   formats    a policy's calibrated exponents -> demo/asr/<model>_<policy>_formats.json
-             (src/moonshine.py's formats; provenance alongside)
+             (src/moonshine.py's formats; provenance alongside); the W8A16 policy
+             (W16_POLICY, the 8-bit platform's) with its 8-bit classes, from the
+             8-bit calibration's pass 2 (cached in study/<model>/i8cal_w16.pkl)
   score      the WER of a board run's token ids (asr_board.py's results JSON)
              beside the study's float and policy WER on the same utterances
   window     Whisper with its encoder window cut to the audio, rounded up
@@ -53,7 +55,7 @@ import tarfile
 import time
 import urllib.request
 
-if any(c in sys.argv for c in ("study", "ablate")):     # one BLAS thread per worker process
+if any(c in sys.argv for c in ("study", "ablate", "formats")):     # one BLAS thread per worker process
     for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(_v, "1")
 from collections import defaultdict
@@ -451,6 +453,13 @@ POLICIES = {
     # ... except VectorOP's GELU outputs (Q8.8, so the GELUs stay on the FPGA)
     "unit+bal+vop": {"p_bits": 12, "bal": "novop"},
 }
+# W8A16, what the 8-bit platform's kernels compute (platforms/kv260_i8.json; INT8_PLAN §11; the LLMs'
+# llm_study modifiers): int8 weights per output channel, every linear's and stem conv's int16 input at
+# one exponent (ConvKernel8: P4's roles, the int16-x mode), q / k / V and the cross caches int8 per
+# head (the row-ops unit's K_I8, rounded once), P int16 at 2^-14 times the int8 V (W8A16), P.V's
+# int16 output at one exponent (moonshine_q.QM.kmm8w / attention8w, i8_formats_w16)
+W16_POLICY = "opt+i8a16+i8r1+i8p16+i8o16"
+POLICIES[W16_POLICY] = dict(POLICIES["opt"], i8=True, i8_a16=True, i8_r1=True, i8_p16=True, i8_o16=True)
 ABLATE = [("c1", "t", "gn"), ("c2", "g2", "c3", "g3"), ("x", "x2", "xf"), ("q0", "k0", "q", "k"),
           ("s", "p"), ("v", "vc", "pv", "o"), ("f", "a", "d"), ("y", "y2", "y3", "yf"),
           ("cq", "ck", "cs", "cp", "cv", "cpv", "co"), ("u", "ub", "gb"), ("logits",)]
@@ -512,6 +521,48 @@ def _pool(name, pol, fmt_path, jobs):
     return mp.get_context("fork").Pool(jobs, initializer=_worker_init, initargs=(name, pol, fmt_path))
 
 
+def _i8cal_init(name, cal_path):
+    import pickle
+    import moonshine_np as mn
+    import moonshine_q as mq
+    cfg, W = mn.load(model_dir(ASSETS, name))
+    m = mq.QM(cfg, W)
+    m.i8cal = mq.i8_calibrator(m, pickle.load(open(cal_path, "rb"))["max"], w16=True)
+    _W.update(cfg=cfg, W=W, m=m)
+
+
+def _i8cal_one(pcm):
+    import moonshine_q as mq
+    m = _W["m"]
+    for v in m.i8cal.sse.values():
+        v[...] = 0.0
+    mq.transcribe_long(m, _W["cfg"], pcm)
+    return m.i8cal.sse
+
+
+def i8_w16_calibration(assets, name, mf, ch, jobs, log):
+    """The W8A16 policy's 8-bit calibration pass 2 (moonshine_q.i8_calibrator w16: the static
+    int8 operands' least-error exponents) over the calibration set, float, in ``jobs`` worker
+    processes (the squared errors summed); cached in study/<model>/i8cal_w16.pkl."""
+    import multiprocessing as mp
+    import pickle
+    import moonshine_q as mq
+    path = os.path.join(assets, "study", name, "i8cal_w16.pkl")
+    if os.path.exists(path):
+        return pickle.load(open(path, "rb"))
+    t0 = time.time()
+    sse = mq.i8_calibrator(mf, ch, w16=True)
+    cal = utterances(assets, "calibration")
+    with mp.get_context("fork").Pool(jobs, initializer=_i8cal_init,
+                                     initargs=(name, os.path.join(assets, "study", name, "calib.pkl"))) as p:
+        for part in p.map(_i8cal_one, [pcm for _, _, pcm in cal]):
+            for k, v in part.items():
+                sse.sse[k] += v
+    pickle.dump(sse, open(path, "wb"))
+    log(f"8-bit calibration (W8A16) over {len(cal)} utterances [{time.time() - t0:.0f} s]")
+    return sse
+
+
 def cmd_study(args):
     """Calibrate (dev-clean, float), then every policy on the evaluation set against float."""
     import pickle
@@ -569,7 +620,10 @@ def cmd_study(args):
         fmt_path = None
         if pol is not None and not pol.get("bf16"):
             fmt = mq.make_formats(mf, ch, pol, ms=cal["ms"])
-            if pol.get("i8"):
+            if pol.get("i8_a16"):                          # W8A16: its own 8-bit classes
+                fmt.update(mq.i8_formats_w16(mf, ch, i8_w16_calibration(args.assets, name, mf, ch, args.jobs, log),
+                                             fmt))
+            elif pol.get("i8"):
                 if i8fmt is None:                      # the 8-bit calibration's pass 2 (float, dev-clean)
                     mf.i8cal = mq.i8_calibrator(mf, ch)
                     for _, _, pcm in utterances(args.assets, "calibration"):
@@ -637,7 +691,11 @@ def cmd_formats(args):
     cal = pickle.load(open(cal_path, "rb"))
     pol = POLICIES[args.policy]
     cfg, W = mn.load(model_dir(args.assets, name))
-    fmt = mq.make_formats(mq.QM(cfg, W), cal["max"], pol, ms=cal["ms"])
+    mf = mq.QM(cfg, W)
+    fmt = mq.make_formats(mf, cal["max"], pol, ms=cal["ms"])
+    if pol.get("i8_a16"):                  # the 8-bit formats record the whole W8A16 policy
+        fmt.update(mq.i8_formats_w16(mf, cal["max"], i8_w16_calibration(args.assets, name, mf, cal["max"],
+                                                                        args.jobs, print), fmt))
     exps = {}
     for (cls, part, layer), v in sorted(fmt.items(), key=lambda kv: str(kv[0])):
         exps[f"{cls}@{part}{layer}"] = int(v) if np.ndim(v) == 0 else [int(x) for x in np.asarray(v).reshape(-1)]
@@ -726,6 +784,8 @@ def main():
     p = sub.add_parser("formats")
     p.add_argument("--model", default="moonshine-base")
     p.add_argument("--policy", default="opt")
+    p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1),
+                   help="worker processes of the W8A16 policy's 8-bit calibration")
     p.add_argument("--out", default=None, help="default demo/asr/<model>_<policy>_formats.json")
     p = sub.add_parser("score")
     p.add_argument("--model", default="moonshine-base")

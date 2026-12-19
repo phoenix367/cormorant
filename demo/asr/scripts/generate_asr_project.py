@@ -8,7 +8,9 @@ the KV260 project behind libmoonshine_<size>.so (doc/plans/ASR_PLAN.md §5).
   1. src/moonshine.py: an ``encode_<T>`` entry per bucket (T encoder frames,
      384 T + 511 samples; the audio's valid length a runtime input) and the
      ``decode`` entry (one greedy step), every exponent from the formats of
-     asr_study.py formats
+     asr_study.py formats; with AXI_PLATFORM=kv260_i8 the 8-bit platform's W8A16
+     entries (MoonshineFrontend i8, the W16_POLICY formats; --driver-dirs the
+     8-bit kernels' drivers)
   2. inference-scheduler: OnnxGraph + MultiEntryGenerator -> <out>/ (CMake
      project, weights/*.dat); the largest bucket plans the encoder's MatMul
      weight layouts and the others reuse them, so the project keeps one copy
@@ -40,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, os.path.join(REPO, "inference-scheduler"))
 
+from src import platform_config                         # noqa: E402
 from src.asr_nodes import AsrArgmaxNode                 # noqa: E402
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
@@ -89,8 +92,14 @@ def lib_name(model: str) -> str:
     return model.replace("-", "_").replace(".", "_")
 
 
+W16_POLICY = "opt+i8a16+i8r1+i8p16+i8o16"     # asr_study.W16_POLICY: the 8-bit platform's W8A16
+
+
 def default_formats(model: str) -> str:
-    return os.path.join(REPO, "demo", "asr", f"{model}_opt_formats.json")
+    """demo/asr/<model>_<policy>_formats.json of asr_study.py formats: the opt policy's, or on
+    the 8-bit platform (AXI_PLATFORM=kv260_i8) the W8A16 policy's."""
+    policy = W16_POLICY if platform_config.is_i8() else "opt"
+    return os.path.join(REPO, "demo", "asr", f"{model}_{policy.replace('+', '_')}_formats.json")
 
 
 def load(assets_dir: str, formats: str):
@@ -106,7 +115,7 @@ def entry_graphs(cfg: MoonshineConfig, W: dict, fmt: MoonshineFormats, buckets=B
     bucket (ascending), then ``decode``.  The largest bucket plans the encoder's
     MatMul weight layouts (ConvKernel's kernel widths), the others reuse them (one
     copy of every weight, as src/llm_entries.py); the decoder's weights are its own."""
-    fe = MoonshineFrontend(cfg, W, fmt, name=name)
+    fe = MoonshineFrontend(cfg, W, fmt, name=name, i8=platform_config.is_i8())
     enc, kw = {}, None
     for T in sorted(buckets, reverse=True):
         g = OnnxGraph(fe.encode_entry(T), matmul_conv_kw=kw)
@@ -236,7 +245,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default="moonshine-tiny", help="moonshine-tiny or moonshine-base")
     ap.add_argument("--assets", default=None, help="the checkpoint's directory (default demo/asr/assets/<model>)")
     ap.add_argument("--formats", default=None,
-                    help="the calibrated exponents (default demo/asr/<model>_opt_formats.json)")
+                    help="the calibrated exponents (default demo/asr/<model>_opt_formats.json; on the 8-bit "
+                         "platform, AXI_PLATFORM=kv260_i8, <model>_opt_i8a16_i8r1_i8p16_i8o16_formats.json)")
     ap.add_argument("--buckets", default=",".join(str(b) for b in BUCKETS),
                     help="encoder frames per encode entry: multiples of 64, at most 1024")
     ap.add_argument("--out-dir", default=None, help="default demo/asr/build/<model>_project")

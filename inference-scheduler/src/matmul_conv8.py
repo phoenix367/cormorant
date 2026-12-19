@@ -23,7 +23,9 @@ one call a chunk, at its x and y offsets, with its own δ plane.
 
 with sh_j = e + f_w[j] - f_out[j].  The kernel's rne(sum A' w 2^(7 - δ_j) / 2^S) is the
 W8A16 rne(sum A' w / 2^sh_j) exactly (``simulate``: int8_spec.matmul_w8a16 with the operand
-rule); the features' shifts must lie within 7 of each other.  Every MatMul with constant
+rule); the features' shifts must lie within 7 of each other — an all-zero weight column
+aside where they do not (``shift_window``: a padded head's, Moonshine's; its sums are 0 at
+any δ).  Every MatMul with constant
 weights and an int16 input takes this path on the 8-bit platform, which has no MatmulKernel8
 (INT8_PLAN §11.9: decode's one-row GEMVs and the LM head too); one it cannot take is refused
 (matmul8.refuse).
@@ -102,6 +104,21 @@ def col_chunks(n: int, m: int, kw: int, ow: int) -> int:
     return 1
 
 
+def shift_window(sh: np.ndarray, live: np.ndarray) -> Optional[int]:
+    """The records' shift S of features with shifts ``sh``: max sh when every feature lies within
+    [S - 7, S] and [0, SHIFT_MAX]; else, an all-zero weight column (``live`` False: a padded
+    head's, whose sums are 0 at any δ) aside, the live features' max (their δ in range, the
+    others' clipped into it); None when the live ones do not fit either."""
+    sh = np.asarray(sh, np.int64)
+    for cols in (np.ones(sh.size, bool), np.asarray(live, bool)):
+        if not cols.any():
+            continue
+        s = sh[cols]
+        if int(s.max()) - int(s.min()) <= 7 and int(s.min()) >= 0 and int(s.max()) <= SHIFT_MAX:
+            return int(s.max())
+    return None
+
+
 def plan(sn, kw_hint: Optional[Dict[str, int]] = None):
     """(kw, sh) of MatmulNode ``sn`` on ConvKernel8, or None where P4 does not apply:
     an int16 A at one exponent, a constant [K][M] B, an int16 C, >= MIN_ROWS rows, no
@@ -122,13 +139,14 @@ def plan(sn, kw_hint: Optional[Dict[str, int]] = None):
         return None
     from . import int8_spec as s8
     fw = getattr(b, "wexp8", None)
+    wd = np.asarray(b.data, np.float64).reshape(sn.k, sn.m)
     if fw is None:
-        _wq, fw = s8.encode_weights(np.asarray(b.data, np.float64).reshape(sn.k, sn.m), axis=1)
+        _wq, fw = s8.encode_weights(wd, axis=1)
     fo = c.exp_channels(8).astype(np.int64)
     if fo.size != sn.m:
         return None
     sh = e + np.asarray(fw, np.int64) - fo
-    if int(sh.max()) - int(sh.min()) > 7 or int(sh.min()) < 0 or int(sh.max()) > SHIFT_MAX:
+    if shift_window(sh, np.abs(wd).max(axis=0) > 0) is None:
         return None
     return kw, sh
 
@@ -174,10 +192,11 @@ def finalize(nodes: list, tensors: dict) -> int:
         _wq, fw = encode_b(b, sn.k, sn.m, (False, sn.kw) if sn.calls == 1 else (False, sn.kw, mc), name)
         e = _one_exp(a)
         sh = e + fw - c.exp_channels(8).astype(np.int64)
-        S = int(sh.max())
-        if S - int(sh.min()) > 7:
-            raise SchedulerError(f"MatMul '{name}': the shifts' spread {S - int(sh.min())} > 7 after encoding")
-        delta = (7 - (S - sh)).astype(np.uint8)                 # per feature (output pixel)
+        S = shift_window(sh, np.abs(_wq).max(axis=0) > 0)
+        if S is None:
+            raise SchedulerError(f"MatMul '{name}': the shifts {int(sh.min())} .. {int(sh.max())} after encoding: "
+                                 f"a spread > 7 or outside [0, {SHIFT_MAX}]")
+        delta = np.clip(7 - (S - sh), 0, 7).astype(np.uint8)    # per feature (output pixel)
         cin = sn.k // sn.kw
         q = np.arange(sn.in_h * sn.in_w)                               # one call's x (a chunk)
         feat = (q // sn.in_w) * sn.out_w + (q % sn.in_w) // sn.kw     # x pixel -> its feature

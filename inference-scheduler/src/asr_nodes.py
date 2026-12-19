@@ -34,6 +34,9 @@ Row-ops nodes (the unit's jobs; src/rowops_nodes.py's conventions):
                 copies (the caches carry the projections' exponents)
   AsrCrossQ     q0 [1][D] (a decode step's cross q MatMul) -> the q.K^T x
                 image [H][HD][1] (raw, one copy)
+                (the 8-bit platform: int8 caches and image — RowOpsKernel8's COPY into
+                K_I8 at the heads' int8 exponents, a COPY per head and cache for
+                AsrCrossPrep, rounded once and sat8)
   AsrSwiGLU     u [R][2F] (fc1 without its bias) -> a [R][F]: the halves plus
                 the bias rounded at the staging states' exponents (two COPYs
                 with a bias, rowops_spec.bias_round: x -> ub, gate -> gb), then
@@ -464,12 +467,21 @@ class AsrCrossPrepRoNode(RowOpsNode):
     """k0 / v0 [T][D] -> the cross caches (the output is the K cache, a state
     written in place; the V cache too): one COPY with the heads as blocks into
     the K cache, the V cache likewise (group_kw 1) or per head the TRANSPOSEs of
-    vimage_jobs (group_kw K, T % 16K == 0)."""
+    vimage_jobs (group_kw K, T % 16K == 0).
+
+    ``i8`` (int8 caches, the 8-bit platform; doc/plans/INT8_PLAN.md §11): per head and
+    cache one COPY into the int8 cache rows (RowOpsKernel8's K_I8: the int16 projection
+    rounded once at the head's int8 exponent, sat8) — a head's own parameter block (the
+    unit's parameters index the columns of a row, so heads at different exponents are
+    separate jobs)."""
     T:  int = 1
     H:  int = 1
     HD: int = 16
     C:  int = 16
     K:  int = 1
+    i8: bool = False
+    pk: tuple = ()                    # i8: the heads' parameter blocks (K, then V) and P_BCAST flags
+    pv: tuple = ()
 
     @property
     def D(self) -> int:
@@ -502,6 +514,15 @@ class AsrCrossPrepRoNode(RowOpsNode):
         sk = row_stride_bytes(self.k0, layouts, self.D, 2, nd, al)
         sv = row_stride_bytes(self.v0, layouts, self.D, 2, nd, al)
         T, H, HD, C, K = self.T, self.H, self.HD, self.C, self.K
+        if self.i8:
+            jobs = []
+            for what, a, sa, c, blocks in (("k0", self.k0, sk, self.output, self.pk),
+                                           ("v0", self.v0, sv, self.cv, self.pv)):
+                for h, (p, bc) in enumerate(blocks):
+                    jobs.append((f"{what} head {h} -> its int8 cache rows", a, h * HD * 2, None, 0, c, h * C * HD, p,
+                                 rs.opword(rs.OP_COPY, rs.K_I16, rs.K_I16, rs.K_I8, p_bcast=bc), HD, T, 1, sa, 0,
+                                 0, 0, HD, 0, 0, 0, NO_WINDOW))
+            return jobs
         cp = rs.opword(rs.OP_COPY, p_bcast=True)
         jobs = [("k0 -> the K cache rows (the heads as blocks)", self.k0, 0, None, 0, self.output, 0, self.pz, cp,
                  HD, T, H, sk, HD * 2, 0, 0, HD * 2, C * HD * 2, 0, 0, NO_WINDOW)]
@@ -541,10 +562,21 @@ class AsrCrossPrepRoNode(RowOpsNode):
         T, D = self.T, self.D
         a = {t.onnx_name: x for t, x in zip(self.inputs, ins, strict=True)}
         cv = a[self.cv.onnx_name]
-        cv[:T] = np.asarray(a[self.v0.onnx_name], np.float64).reshape(T, D)
+        k0 = np.asarray(a[self.k0.onnx_name], np.float64).reshape(T, D)
+        v0 = np.asarray(a[self.v0.onnx_name], np.float64).reshape(T, D)
+        if self.i8:                                    # K_I8: rne once at the cache's exponent, sat8
+            k0, v0 = self._to8(k0, self.k0, self.output), self._to8(v0, self.v0, self.cv)
+        cv[:T] = v0
         ck = np.zeros((self.C, D))
-        ck[:T] = np.asarray(a[self.k0.onnx_name], np.float64).reshape(T, D)
+        ck[:T] = k0
         return ck
+
+    def _to8(self, x, src, dst):
+        p2 = lambda e: np.power(2.0, e.astype(np.float64))   # noqa: E731
+        f16, f8 = _exps(src, self.F), _exps(dst, self.F)
+        raw = np.rint(x * p2(f16)[None, :]).astype(np.int64)
+        y = rs.sat8(rs.rne_shr_vec(raw << np.maximum(f8 - f16, 0)[None, :], np.maximum(f16 - f8, 0)[None, :]))
+        return y / p2(f8)[None, :]
 
 
 def from_asr_cross_prep(node, tensors, index, align_elems, ctx: HostContext):
@@ -567,6 +599,26 @@ def from_asr_cross_prep(node, tensors, index, align_elems, ctx: HostContext):
     _require(ck.group_kw == 1, node, "the K cache rows must not be interleaved")
     _require(T <= C and T % 8 == 0 and (K == 1 or T % (16 * K) == 0), node,
              f"rows {T}: <= {C}, % 8 and % the V image's {16 * K}-row blocks")
+    if ck.dma == "i8" or cv.dma == "i8":
+        from . import platform_config
+        _require(platform_config.kernel_flag("rowops", "i8", False), node,
+                 "int8 caches need the 8-bit row-ops unit (kernels.rowops.i8)")
+        _require(ck.dma == "i8" and cv.dma == "i8" and K == 1 and HD % 16 == 0, node,
+                 "int8 caches: both, the V rows not interleaved, head_dim % 16 (whole 16-byte rows)")
+        blocks = []
+        for src, dst, tag in ((k0, ck, "k"), (v0, cv, "v")):
+            f16 = _exps(src, F).reshape(H, HD)
+            f8 = _exps(dst, F).reshape(H, HD)
+            _require((f8 == f8[:, :1]).all(), node, f"the {tag} cache's exponent must be one per head")
+            sa, sc = np.maximum(f8 - f16, 0), np.maximum(f16 - f8, 0)
+            _require((sa <= 63).all() and (sc <= 63).all(), node, "exponents beyond the shifts")
+            blocks.append(tuple(_pblock(tensors, f"{ck.onnx_name}__rowops_p{tag}{h}", 0, 0, sa[h], 0, sc[h], HD)
+                                for h in range(H)))
+        return AsrCrossPrepRoNode(onnx_node=node, inputs=[k0, v0, cv] + [p for p, _ in blocks[0] + blocks[1]]
+                                  + [tables_tensor(tensors)],
+                                  output=ck, index=index, align_elems=align_elems, F=F, T=T, H=H, HD=HD, C=C, K=K,
+                                  i8=True, pk=tuple((p, bc) for p, bc in blocks[0]),
+                                  pv=tuple((p, bc) for p, bc in blocks[1]))
     _require(np.array_equal(_exps(k0, F), _exps(ck, F)) and np.array_equal(_exps(v0, F), _exps(cv, F)), node,
              "the caches must carry the projections' exponents (raw copies)")
     return AsrCrossPrepRoNode(onnx_node=node, inputs=[k0, v0, cv, zero_param_tensor(tensors),
@@ -576,13 +628,27 @@ def from_asr_cross_prep(node, tensors, index, align_elems, ctx: HostContext):
 
 @dataclass
 class AsrCrossQRoNode(RowOpsNode):
-    """q0 [1][D] -> the q.K^T x image [H][HD][1] (raw): one COPY."""
+    """q0 [1][D] -> the q.K^T x image [H][HD][1] (raw): one COPY.  ``q8`` (an int8 image,
+    the 8-bit platform): the COPY into int8 (K_I8) at the heads' exponents ``q_exp``, each
+    column's q0 rounded once, sat8."""
     D: int = 16
+    q8: Optional[np.ndarray] = field(default=None, repr=False)       # [D]: the int8 exponents (i8)
+    bc: bool = True
+
+    @property
+    def opword(self) -> int:
+        if self.q8 is None:
+            return rs.opword(rs.OP_COPY, p_bcast=True)
+        return rs.opword(rs.OP_COPY, rs.K_I16, rs.K_I16, rs.K_I8, p_bcast=self.bc)
+
+    @property
+    def c_s1(self) -> int:
+        return self.D * (1 if self.q8 is not None else 2)
 
     def kernel_calls(self, layouts: dict) -> list:  # noqa: ARG002
         from .perf_calls import KernelCall
-        return [KernelCall.of("RowOpsKernel", op=rs.opword(rs.OP_COPY, p_bcast=True), n=self.D, rows=1,
-                              blocks=1, a_s1=self.D * 2, c_s1=self.D * 2, win_hi=NO_WINDOW)]
+        return [KernelCall.of("RowOpsKernel", op=self.opword, n=self.D, rows=1,
+                              blocks=1, a_s1=self.D * 2, c_s1=self.c_s1, win_hi=NO_WINDOW)]
 
     def describe(self) -> str:
         return f"{self.D} values -> the q image on RowOpsKernel (one COPY)"
@@ -593,12 +659,17 @@ class AsrCrossQRoNode(RowOpsNode):
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         return self.call(self.inputs[0].c_name, 0, "NULL", 0, self.output.c_name, 0, self.inputs[1].c_name,
-                         rs.opword(rs.OP_COPY, p_bcast=True), self.D, 1, 1, self.D * 2, 0, 0, 0,
-                         self.D * 2, 0, 0, 0, 0, 0, NO_WINDOW)
+                         self.opword, self.D, 1, 1, self.D * 2, 0, 0, 0,
+                         self.c_s1, 0, 0, 0, 0, 0, NO_WINDOW)
 
     def reference(self, ins, dtype):  # noqa: ARG002
         q0 = self.inputs[0]
-        raw = np.rint(np.asarray(ins[0], np.float64).reshape(-1) * np.power(2.0, _exps(q0, self.F)))
+        f16 = _exps(q0, self.F)
+        raw = np.rint(np.asarray(ins[0], np.float64).reshape(-1) * np.power(2.0, f16))
+        if self.q8 is not None:                        # K_I8: rne once at the head's exponent, sat8
+            r = raw.astype(np.int64)
+            raw = rs.sat8(rs.rne_shr_vec(r << np.maximum(self.q8 - f16, 0), np.maximum(f16 - self.q8, 0)))
+            raw = raw.astype(np.float64)
         return raw.reshape(self.output.shape)
 
 
@@ -610,6 +681,22 @@ def from_asr_cross_q(node, tensors, index, align_elems, ctx: HostContext):
     _require(q0.dma is None and q0.host is None and y.numel == D and len(y.shape) == 3 and int(y.shape[2]) == 1,
              node, f"q0 [1][{D}] -> [H][HD][1]")
     _require(not y.exp_channels(ctx.frac_bits).any(), node, "the q image holds raw integers (exponent 0)")
+    a = _attrs(node)
+    if y.dma == "i8" or "q_exp" in a:
+        from . import platform_config
+        from .llm_nodes import _attr_ints
+        _require(platform_config.kernel_flag("rowops", "i8", False), node,
+                 "an int8 q image needs the 8-bit row-ops unit (kernels.rowops.i8)")
+        H = int(y.shape[0])
+        _require(y.dma == "i8" and "q_exp" in a and D % 16 == 0, node,
+                 "an int8 q image: dma i8, the int8 exponents per head (q_exp), D % 16")
+        q8 = np.repeat(np.asarray(_attr_ints(a, "q_exp", node, H), np.int64), D // H)
+        f16 = _exps(q0, ctx.frac_bits)
+        sa, sc = np.maximum(q8 - f16, 0), np.maximum(f16 - q8, 0)
+        _require((sa <= 63).all() and (sc <= 63).all(), node, "exponents beyond the shifts")
+        p, bc = _pblock(tensors, f"{y.onnx_name}__rowops_pq", 0, 0, sa, 0, sc, D)
+        return AsrCrossQRoNode(onnx_node=node, inputs=[q0, p, tables_tensor(tensors)], output=y, index=index,
+                               align_elems=align_elems, F=ctx.frac_bits, D=D, q8=q8, bc=bc)
     return AsrCrossQRoNode(onnx_node=node, inputs=[q0, zero_param_tensor(tensors), tables_tensor(tensors)],
                            output=y, index=index, align_elems=align_elems, F=ctx.frac_bits, D=D)
 

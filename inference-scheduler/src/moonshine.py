@@ -46,6 +46,17 @@ Decoder (one token):
   over the cross caches at "pos" xpos (keys = xpos + 1 valid); AsrSwiGLU(y3 . W1)
   (the fc1 bias added on the unit) . W2 + b2
   id = AsrArgmax(yf . E^T)                  the tied head, one exponent
+
+On the 8-bit platform (``i8``; platforms/kv260_i8.json, doc/plans/INT8_PLAN.md §11) the
+entries are W8A16, the study's policy opt+i8a16+i8r1+i8p16+i8o16 (asr_study.W16_POLICY,
+moonshine_q.QM.kmm8w / attention8w; its formats JSON records the whole policy): every
+linear on ConvKernel8 in P4's roles (src/matmul_conv8.py) and the stem convs in its
+int16-x mode (src/conv8.py), their int16 inputs at one exponent each (the formats');
+the self and cross caches and the q images int8 at the formats' q8 / k8 / vc8 and cq8 /
+ck8 / cv8 per head (RowOpsKernel8's K_I8: LlmAttnPrep's ROPE / COPY, AsrCrossPrep's and
+AsrCrossQ's COPYs, each a rounding of the int16 projection), q.K^T and P.V on ConvKernel8
+(src/attn8.py), P at 2^-14, P.V's int16 output at one exponent (pv16 / cpv16), the V
+caches not interleaved (key quantum 16).
 """
 
 from __future__ import annotations
@@ -68,6 +79,7 @@ PV_KW = 4                               # the V caches' interleave
 ENC_C = 1024                            # the encoder's (and the cross caches') rows: the softmax unit's keys
 BUCKETS = (128, 256, 512, 1024)         # encoder frames per entry (3.1 / 6.2 / 12.3 / 24.6 s)
 ACC = 65536                             # ConvKernel's accumulator entries per output row
+P8 = 14                                 # i8: P's exponent (int16, ConvKernel8's W8A16 conv weights)
 
 
 def samples(T: int) -> int:
@@ -215,7 +227,7 @@ class MoonshineFrontend(GraphBuilder):
     PRODUCER = "inference-scheduler/src/moonshine.py"
 
     def __init__(self, cfg: MoonshineConfig, weights: Dict[str, np.ndarray], formats: MoonshineFormats,
-                 name: str = "moonshine"):
+                 name: str = "moonshine", i8: bool = False):
         from . import rowops_nodes, smx_nodes, vectorop_act
         if not rowops_nodes.enabled():
             raise ValueError("Moonshine needs the row-ops unit (kernels.rowops.unit)")
@@ -224,6 +236,13 @@ class MoonshineFrontend(GraphBuilder):
         if cfg.HDp > 128 or cfg.HDp % 16:
             raise ValueError(f"head dim {cfg.hd} -> {cfg.HDp}: the unit's ROPE takes 16 .. 128")
         self.cfg, self.W, self.fmt, self.name = cfg, weights, formats, name
+        # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's W8A16 policy
+        # opt+i8a16+i8r1+i8p16+i8o16, doc/plans/INT8_PLAN.md §11): int8 caches and q images at
+        # the formats' q8 / k8 / vc8 (cross: cq8 / ck8 / cv8) per head, the scores and P.V on
+        # ConvKernel8 (src/attn8.py), P at 2^-14, P.V's int16 output at pv16 / cpv16, every
+        # linear and stem conv W8A16 on ConvKernel8 (their inputs at one exponent: the formats')
+        self.i8 = bool(i8)
+        self.Q = 16 if self.i8 else KEY_Q             # the key quantum (i8: the V caches not interleaved)
         self.mq = head_map(cfg, rope=True)            # q / k of the self attentions
         self.mp = head_map(cfg, rope=False)           # v, the cross q / k / v
         for li in range(cfg.L):
@@ -245,6 +264,20 @@ class MoonshineFrontend(GraphBuilder):
 
     def _w(self, name) -> np.ndarray:
         return np.asarray(self.W[name], np.float32)
+
+    def _cache8(self, name, rows, exp):
+        """An int8 attention cache [rows][DP] (i8): a DMA state stored head-major, its rows not
+        interleaved, zeros; ``exp``: the int8 exponents per head."""
+        c = self.cfg
+        t = self._t(name, [rows, c.DP], exp=np.repeat(np.asarray(exp, np.int64), c.HDp), state=True, dma="i8")
+        self._meta["layout"][t] = [c.H, c.HDp]
+        self._init(t, np.zeros((rows, c.DP), np.float32))
+        return t
+
+    def _attn8(self, g, fs, fq8, fk8, fv8, fo):
+        """The attributes of head g's scores / P.V nodes on the 8-bit platform (src/attn8.py)."""
+        return (dict(i8=1, q8_exp=[int(fq8[g])], k8_exp=int(fk8[g]), s_exp=[int(fs[g])]),
+                dict(i8=1, p_exp=P8, v8_exp=int(fv8[g]), o_exp=int(fo)))
 
     # ---- the encoder --------------------------------------------------------- #
     def encode_entry(self, T: int, output_xf: bool = False) -> onnx.ModelProto:
@@ -299,12 +332,13 @@ class MoonshineFrontend(GraphBuilder):
         cos, sin = rope_half_tables(c, ENC_C)
         self._init("asr.enc.cos", cos)
         self._init("asr.enc.sin", sin)
-        qs = self._t(f"{e}.ro.qs", [T, DP], exp=0, state=True)
-        ks = self._t(f"{e}.ro.ks", [T, DP], exp=0, state=True)
-        vs = self._t(f"{e}.ro.vs", [T, DP], exp=0, state=True)
+        i8 = dict(dma="i8") if self.i8 else {}
+        qs = self._t(f"{e}.ro.qs", [T, DP], exp=0, state=True, **i8)
+        ks = self._t(f"{e}.ro.ks", [T, DP], exp=0, state=True, **i8)
+        vs = self._t(f"{e}.ro.vs", [T, DP], exp=0, state=True, **i8)
         for t in (qs, ks, vs):
             self._init(t, np.zeros((T, DP), np.float32))
-        common = dict(num_heads=c.H, num_kv_heads=c.H, head_dim=P, key_quantum=KEY_Q)
+        common = dict(num_heads=c.H, num_kv_heads=c.H, head_dim=P, key_quantum=self.Q)
         scale = repr(float(c.hd) ** -0.5)
         for li in range(c.L):
             lw = f"model.encoder.layers.{li}."
@@ -319,28 +353,38 @@ class MoonshineFrontend(GraphBuilder):
                               f"{el}.v", map_exp(fm.get("v", *sc, d), self.mp, P), f"{el}.v_proj")
             fq, fk = fm.heads("q", *sc), fm.heads("k", *sc)
             fvc = map_exp(fm.get("vc", *sc, d), self.mp, P)
-            kc = self._t(f"asr.enc.k{li}", [ENC_C, DP], exp=np.repeat(fk, P), state=True)
-            vc = self._t(f"asr.enc.v{li}", [ENC_C, DP], exp=fvc, state=True)
-            self._meta["layout"][kc] = [c.H, P]
-            self._meta["layout"][vc] = [c.H, P, PV_KW]
-            self._init(kc, np.zeros((ENC_C, DP), np.float32))
-            self._init(vc, np.zeros((ENC_C, DP), np.float32))
-            qx = self._t(f"{el}.qx", [c.H, P, T], exp=0)
+            if self.i8:
+                fq8, fk8, fv8 = fm.heads("q8", *sc), fm.heads("k8", *sc), fm.heads("vc8", *sc)
+                fo16 = int(fm.get("pv16", *sc, 1)[0])
+                kc = self._cache8(f"asr.enc.k{li}", ENC_C, fk8)
+                vc = self._cache8(f"asr.enc.v{li}", ENC_C, fv8)
+            else:
+                kc = self._t(f"asr.enc.k{li}", [ENC_C, DP], exp=np.repeat(fk, P), state=True)
+                vc = self._t(f"asr.enc.v{li}", [ENC_C, DP], exp=fvc, state=True)
+                self._meta["layout"][kc] = [c.H, P]
+                self._meta["layout"][vc] = [c.H, P, PV_KW]
+                self._init(kc, np.zeros((ENC_C, DP), np.float32))
+                self._init(vc, np.zeros((ENC_C, DP), np.float32))
+            qx = self._t(f"{el}.qx", [c.H, P, T], exp=0, **i8)
             self._node("LlmAttnPrep", [q0, k0, v0, zero, nf, kc, vc, "asr.enc.cos", "asr.enc.sin", qs, ks, vs],
-                       [qx], f"{el}.attn_prep", qk_kw=1, q_exp=[int(v) for v in fq], rowops=1,
-                       first=int(li == 0), **common)
+                       [qx], f"{el}.attn_prep", qk_kw=1, q_exp=[int(v) for v in (fq8 if self.i8 else fq)],
+                       rowops=1, first=int(li == 0), **common)
             fs, fp = score_exp(fq, fk, c.H), fm.heads("p", *sc)
+            if self.i8:
+                fp = np.full(c.H, P8, np.int64)
             o = []
             for g in range(c.H):
+                a8 = self._attn8(g, fs, fq8, fk8, fv8, fo16) if self.i8 else ({}, {})
                 s_ = self._t(f"{el}.s{g}", [ENC_C, T], exp=0)
                 p_ = self._t(f"{el}.p{g}", [T, ENC_C], exp=0)
-                o_ = self._t(f"{el}.o{g}", [T, P], exp=0)
-                self._node("LlmAttnScores", [kc, qx, zero, nf], [s_], f"{el}.qk{g}", group=g, qk_kw=1, **common)
+                o_ = self._t(f"{el}.o{g}", [T, P], exp=fo16 if self.i8 else 0)
+                self._node("LlmAttnScores", [kc, qx, zero, nf], [s_], f"{el}.qk{g}", group=g, qk_kw=1, **common,
+                           **a8[0])
                 self._node("LlmAttnSoftmax", [s_, zero, nf], [p_], f"{el}.softmax{g}", group=g,
                            s_exp=[int(fs[g])], p_exp=[int(fp[g])], vsmx=1, causal=0, logit_scale=scale, **common)
-                self._node("LlmAttnPV", [p_, vc, zero, nf], [o_], f"{el}.pv{g}", group=g, **common)
+                self._node("LlmAttnPV", [p_, vc, zero, nf], [o_], f"{el}.pv{g}", group=g, **common, **a8[1])
                 o.append(o_)
-            pv = self._t(f"{el}.pv", [T, DP], exp=pv_exp(fp, fvc, c.H, P))
+            pv = self._t(f"{el}.pv", [T, DP], exp=fo16 if self.i8 else pv_exp(fp, fvc, c.H, P))
             self._node("LlmAttnMerge", o, [pv], f"{el}.attn_merge", num_heads=c.H, num_kv_heads=c.H, head_dim=P)
             ov = self._matmul(pv, f"w.enc.l{li}.o", map_rows(self._w(lw + "self_attn.o_proj.weight").T, self.mp), T,
                               f"{el}.o", fm.get("o", *sc, d), f"{el}.o_proj")
@@ -391,6 +435,17 @@ class MoonshineFrontend(GraphBuilder):
         whose AsrCrossPrep outputs the K cache (a node output, not an initializer)."""
         c, fm, P = self.cfg, self.fmt, self.cfg.HDp
         sc = ("d", li)
+        if self.i8:                                    # int8 at ck8 / cv8 per head (AsrCrossPrep's COPYs)
+            ckc = self._t(f"asr.cross.k{li}", [ENC_C, c.DP], state=True, dma="i8",
+                          exp=np.repeat(fm.heads("ck8", *sc), P))
+            cvc = self._t(f"asr.cross.v{li}", [ENC_C, c.DP], state=True, dma="i8",
+                          exp=np.repeat(fm.heads("cv8", *sc), P))
+            self._meta["layout"][ckc] = [c.H, P]
+            self._meta["layout"][cvc] = [c.H, P]
+            if not written:
+                self._init(ckc, np.zeros((ENC_C, c.DP), np.float32))
+            self._init(cvc, np.zeros((ENC_C, c.DP), np.float32))
+            return ckc, cvc
         ckc = self._t(f"asr.cross.k{li}", [ENC_C, c.DP], state=True,
                       exp=map_exp(fm.get("ck", *sc, c.d), self.mp, P))
         cvc = self._t(f"asr.cross.v{li}", [ENC_C, c.DP], state=True,
@@ -417,8 +472,9 @@ class MoonshineFrontend(GraphBuilder):
         cos, sin = rope_half_tables(c, C)
         self._init("asr.dec.cos", cos)
         self._init("asr.dec.sin", sin)
-        common = dict(num_heads=c.H, num_kv_heads=c.H, head_dim=P, key_quantum=KEY_Q)
+        common = dict(num_heads=c.H, num_kv_heads=c.H, head_dim=P, key_quantum=self.Q)
         scale = repr(float(c.hd) ** -0.5)
+        i8 = dict(dma="i8") if self.i8 else {}
         for li in range(c.Ld):
             lw = f"model.decoder.layers.{li}."
             el = f"{e}.l{li}"
@@ -432,32 +488,43 @@ class MoonshineFrontend(GraphBuilder):
                               f"{el}.v", map_exp(fm.get("v", *sc, d), self.mp, P), f"{el}.v_proj")
             fq, fk = fm.heads("q", *sc), fm.heads("k", *sc)
             fvc = map_exp(fm.get("vc", *sc, d), self.mp, P)
-            kc = self._t(f"asr.dec.k{li}", [C, DP], exp=np.repeat(fk, P), state=True)
-            vc = self._t(f"asr.dec.v{li}", [C, DP], exp=fvc, state=True)
-            self._meta["layout"][kc] = [c.H, P]
-            self._meta["layout"][vc] = [c.H, P, PV_KW]
-            self._init(kc, np.zeros((C, DP), np.float32))
-            self._init(vc, np.zeros((C, DP), np.float32))
-            qs = self._t(f"{e}.ro.qs", [1, DP], exp=0, state=True)
-            ks = self._t(f"{e}.ro.ks", [1, DP], exp=0, state=True)
-            vs = self._t(f"{e}.ro.vs{li}", [1, DP], exp=0, state=True)
+            if self.i8:
+                fq8, fk8, fv8 = fm.heads("q8", *sc), fm.heads("k8", *sc), fm.heads("vc8", *sc)
+                fo16 = int(fm.get("pv16", *sc, 1)[0])
+                kc = self._cache8(f"asr.dec.k{li}", C, fk8)
+                vc = self._cache8(f"asr.dec.v{li}", C, fv8)
+            else:
+                kc = self._t(f"asr.dec.k{li}", [C, DP], exp=np.repeat(fk, P), state=True)
+                vc = self._t(f"asr.dec.v{li}", [C, DP], exp=fvc, state=True)
+                self._meta["layout"][kc] = [c.H, P]
+                self._meta["layout"][vc] = [c.H, P, PV_KW]
+                self._init(kc, np.zeros((C, DP), np.float32))
+                self._init(vc, np.zeros((C, DP), np.float32))
+            qs = self._t(f"{e}.ro.qs", [1, DP], exp=0, state=True, **i8)
+            ks = self._t(f"{e}.ro.ks", [1, DP], exp=0, state=True, **i8)
+            vs = self._t(f"{e}.ro.vs{li}", [1, DP], exp=0, state=True, **i8)
             for t in (qs, ks, vs):
                 self._init(t, np.zeros((1, DP), np.float32))
-            qx = self._t(f"{el}.qx", [c.H, P, 1], exp=0)
+            qx = self._t(f"{el}.qx", [c.H, P, 1], exp=0, **i8)
             self._node("LlmAttnPrep", [q0, k0, v0, pos, "", kc, vc, "asr.dec.cos", "asr.dec.sin", qs, ks, vs],
-                       [qx], f"{el}.attn_prep", qk_kw=1, q_exp=[int(v) for v in fq], rowops=1, **common)
+                       [qx], f"{el}.attn_prep", qk_kw=1, q_exp=[int(v) for v in (fq8 if self.i8 else fq)],
+                       rowops=1, **common)
             fs, fp = score_exp(fq, fk, c.H), fm.heads("p", *sc)
+            if self.i8:
+                fp = np.full(c.H, P8, np.int64)
             o = []
             for g in range(c.H):
+                a8 = self._attn8(g, fs, fq8, fk8, fv8, fo16) if self.i8 else ({}, {})
                 s_ = self._t(f"{el}.s{g}", [C, 1], exp=0)
                 p_ = self._t(f"{el}.p{g}", [1, C], exp=0)
-                o_ = self._t(f"{el}.o{g}", [1, P], exp=0)
-                self._node("LlmAttnScores", [kc, qx, pos, ""], [s_], f"{el}.qk{g}", group=g, qk_kw=1, **common)
+                o_ = self._t(f"{el}.o{g}", [1, P], exp=fo16 if self.i8 else 0)
+                self._node("LlmAttnScores", [kc, qx, pos, ""], [s_], f"{el}.qk{g}", group=g, qk_kw=1, **common,
+                           **a8[0])
                 self._node("LlmAttnSoftmax", [s_, pos, ""], [p_], f"{el}.softmax{g}", group=g,
                            s_exp=[int(fs[g])], p_exp=[int(fp[g])], logit_scale=scale, **common)
-                self._node("LlmAttnPV", [p_, vc, pos, ""], [o_], f"{el}.pv{g}", group=g, **common)
+                self._node("LlmAttnPV", [p_, vc, pos, ""], [o_], f"{el}.pv{g}", group=g, **common, **a8[1])
                 o.append(o_)
-            pv = self._t(f"{el}.pv", [1, DP], exp=pv_exp(fp, fvc, c.H, P))
+            pv = self._t(f"{el}.pv", [1, DP], exp=fo16 if self.i8 else pv_exp(fp, fvc, c.H, P))
             self._node("LlmAttnMerge", o, [pv], f"{el}.attn_merge", num_heads=c.H, num_kv_heads=c.H, head_dim=P)
             ov = self._matmul(pv, f"w.dec.l{li}.o", map_rows(self._w(lw + "self_attn.o_proj.weight").T, self.mp), 1,
                               f"{el}.o", fm.get("o", *sc, d), f"{el}.o_proj")
@@ -469,22 +536,31 @@ class MoonshineFrontend(GraphBuilder):
             fcq, fck = fm.heads("cq", *sc), fm.heads("ck", *sc)
             cq = self._matmul(y2, f"w.dec.l{li}.cq", map_cols(self._w(lw + "encoder_attn.q_proj.weight").T, self.mp),
                               1, f"{el}.cq", np.repeat(fcq, P), f"{el}.cross_q")
-            cqx = self._t(f"{el}.cqx", [c.H, P, 1], exp=0)
-            self._node("AsrCrossQ", [cq], [cqx], f"{el}.cross_q_image")
+            cqx = self._t(f"{el}.cqx", [c.H, P, 1], exp=0, **i8)
+            if self.i8:                                # the COPY into int8 at cq8 per head
+                fcq8, fck8, fcv8 = fm.heads("cq8", *sc), fm.heads("ck8", *sc), fm.heads("cv8", *sc)
+                fco16 = int(fm.get("cpv16", *sc, 1)[0])
+                self._node("AsrCrossQ", [cq], [cqx], f"{el}.cross_q_image", q_exp=[int(v) for v in fcq8])
+            else:
+                self._node("AsrCrossQ", [cq], [cqx], f"{el}.cross_q_image")
             ckc, cvc = self._cross_caches(li)
             fcs, fcp = score_exp(fcq, fck, c.H), fm.heads("cp", *sc)
+            if self.i8:
+                fcp = np.full(c.H, P8, np.int64)
             fcv = map_exp(fm.get("cv", *sc, d), self.mp, P)
             co = []
             for g in range(c.H):
+                a8 = self._attn8(g, fcs, fcq8, fck8, fcv8, fco16) if self.i8 else ({}, {})
                 s_ = self._t(f"{el}.cs{g}", [ENC_C, 1], exp=0)
                 p_ = self._t(f"{el}.cp{g}", [1, ENC_C], exp=0)
-                o_ = self._t(f"{el}.co{g}", [1, P], exp=0)
-                self._node("LlmAttnScores", [ckc, cqx, xpos, ""], [s_], f"{el}.cqk{g}", group=g, qk_kw=1, **common)
+                o_ = self._t(f"{el}.co{g}", [1, P], exp=fco16 if self.i8 else 0)
+                self._node("LlmAttnScores", [ckc, cqx, xpos, ""], [s_], f"{el}.cqk{g}", group=g, qk_kw=1, **common,
+                           **a8[0])
                 self._node("LlmAttnSoftmax", [s_, xpos, ""], [p_], f"{el}.csoftmax{g}", group=g,
                            s_exp=[int(fcs[g])], p_exp=[int(fcp[g])], logit_scale=scale, **common)
-                self._node("LlmAttnPV", [p_, cvc, xpos, ""], [o_], f"{el}.cpv{g}", group=g, **common)
+                self._node("LlmAttnPV", [p_, cvc, xpos, ""], [o_], f"{el}.cpv{g}", group=g, **common, **a8[1])
                 co.append(o_)
-            cpv = self._t(f"{el}.cpv", [1, DP], exp=pv_exp(fcp, fcv, c.H, P))
+            cpv = self._t(f"{el}.cpv", [1, DP], exp=fco16 if self.i8 else pv_exp(fcp, fcv, c.H, P))
             self._node("LlmAttnMerge", co, [cpv], f"{el}.cross_merge", num_heads=c.H, num_kv_heads=c.H, head_dim=P)
             cov = self._matmul(cpv, f"w.dec.l{li}.co",
                                map_rows(self._w(lw + "encoder_attn.o_proj.weight").T, self.mp), 1, f"{el}.co",
