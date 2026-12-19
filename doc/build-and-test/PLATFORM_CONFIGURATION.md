@@ -64,6 +64,7 @@ AXI_PLATFORM=zcu102 .venv/bin/python inference_scheduler.py model.onnx
 | `part` | yes | — | Xilinx device part string passed to `set_part` |
 | `board` | no | *(none)* | Board identifier passed to `set_part -board` |
 | `clock` | no | *(none)* | Informational: the target clock (MHz) of the retired Vitis HLS synthesis.  The RTL IPs' out-of-context checks use their own period (`<K>_RTL_PERIOD`, 3.333 ns); the block design runs the kernels at 250 MHz from an MMCM (`hw/cormorant_hw_128/scripts/bd_kernel_clock.tcl`, [FMAX_250_PLAN](../plans/FMAX_250_PLAN.md)) |
+| `kernel_mhz` | no | 250 (`cost_model.KERNEL_MHZ`) | The clock (MHz) the platform's bitstreams run the kernels at.  The scheduler's cost model counts cycles and converts them with it (`cost_model.kernel_mhz()`): the predicted call times of the A53's early wake (`INFERENCE_KERNEL_EXPECT`) and the R5 policy.  `kv260_i8.json`: 285.714 ([INT8_PLAN](../plans/INT8_PLAN.md) §11.12); `AXI_KERNEL_MHZ` overrides it |
 | `config` | no | `"i16"` | The kernel set the platform's bitstream carries: `"i16"`, the int16 kernels; `"i8"`, the 8-bit configuration's kernels (ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8; every MatMul on ConvKernel8, no MatmulKernel8; [INT8_PLAN](../plans/INT8_PLAN.md) §10–§11).  It selects the scheduler's kernel registry (`src/kernels.py`: the `x<kernel>8` drivers), allows the narrow `dma: "i8"` storage kind, and gives CMake's `synthesize_<name>` the 8-bit IPs ([§The 8-bit platform](#the-8-bit-platform-kv260_i8json)) |
 | `kernels.conv` | yes | — | ConvKernel compile-time bounds — [§ConvKernel](#kernelsconv) |
 | `kernels.matmul` | yes | — | MatmulKernel compile-time bounds — [§MatmulKernel](#kernelsmatmul) |
@@ -233,10 +234,10 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
     `9bba6431cc33` and later), which every linear and P·V need (`AXI_CONV_W16` overrides).
 - **The same kernel names, lanes, AXI bases and UIO names** (MatmulKernel's left out), with
   the 8-bit drivers (`make driver_<k>_i8_rtl`).
-- **Its bitstream** (`9bba6431cc33`, INT8_PLAN §11.5; `a342f1f47f5a` before P4) has no
-  `bitstream_config_kv260_i8.json` in the tree (its upload config is local) and no
-  `perf_models/kv260_i8/`, so `--plan` refuses and the R5 policy uses its analytic
-  estimates.
+- **Its bitstream** (`74816554c9b2`, the kernels at 285.714 MHz: `"kernel_mhz"`, INT8_PLAN
+  §11.12; `c22ce46493a5` at 250 MHz before it) has no `bitstream_config_kv260_i8.json` in
+  the tree (its upload config is local) and no `perf_models/kv260_i8/`, so `--plan`
+  refuses and the R5 policy uses its analytic estimates.
 
 ---
 

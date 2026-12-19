@@ -254,6 +254,14 @@ module cv8_xload
   assign i_waddr  = (i_dl ? j.d_w : j.x_w) + WA'(i_boff[31:4]);
   assign i_nw     = nw_sum[7:4];
 
+  // A run split at 4 KiB: its second burst starts at the next page,
+  // i_waddr + to4k = {i_waddr[WA-1:8] + 1, 8'd0}, from i_waddr registered (INT8_PLAN
+  // §11.12).  i_waddr changes only with the run (i_c, i_runoff / i_doff: an issue with
+  // b_last, or the row's setup), so it was the same in the first burst's cycle.
+  logic [WA-1:0] i_wa_q, i_wa2;
+  always_ff @(posedge clk) i_wa_q <= i_waddr;
+  assign i_wa2 = {i_wa_q[WA-1:8] + (WA-8)'(1), 8'd0};
+
   always_ff @(posedge clk) begin
     if (rst) begin
       i_act    <= 1'b0;
@@ -287,7 +295,7 @@ module cv8_xload
       end
       if (issue) begin
         arvalid  <= 1'b1;
-        araddr   <= {{(60-WA){1'b0}}, (i_second ? i_waddr + WA'(to4k) : i_waddr), 4'b0};
+        araddr   <= {{(60-WA){1'b0}}, (i_second ? i_wa2 : i_waddr), 4'b0};
         arlen    <= {4'b0, b_len - 4'd1};
         i_second <= !b_last;
         if (b_last) begin

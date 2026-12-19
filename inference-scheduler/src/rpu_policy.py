@@ -68,9 +68,9 @@ _PERF_MODEL: Dict[str, object] = {}
 
 def estimate_us(c, mhz: Optional[float] = None) -> float:
     """The analytic cost model's time of one kernel call (µs, at the kernel clock
-    ``mhz``, default KERNEL_MHZ): the calibration's sizing estimate
-    (perf_calibrate.py) and the policy's fallback prediction."""
-    from .cost_model import CALL_OVERHEAD, KERNEL_MHZ, conv_batch_cycles, gemv_cycles, matmul_cycles
+    ``mhz``, default the platform's, cost_model.kernel_mhz()): the calibration's sizing
+    estimate (perf_calibrate.py) and the policy's fallback prediction."""
+    from .cost_model import CALL_OVERHEAD, conv_batch_cycles, gemv_cycles, kernel_mhz, matmul_cycles
     f = c.fields
     if c.kernel == "ConvKernel":
         try:
@@ -111,7 +111,7 @@ def estimate_us(c, mhz: Optional[float] = None) -> float:
     else:
         cyc = f["batch"] * f["channels"] * (f["out_h"] * f["out_w"] * f["pool_h"] * f["pool_w"]
                                             + f["in_h"] * f["in_w"]) / 8 + 500
-    return (cyc + CALL_OVERHEAD) / (mhz or KERNEL_MHZ)
+    return (cyc + CALL_OVERHEAD) / (mhz or kernel_mhz())
 
 
 def _default_perf_model():

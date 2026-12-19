@@ -130,9 +130,9 @@ def _node_notes(sn) -> str:
             bits.append(f"batch={sn.batch}")
         bits.append(f"on ConvKernel 1×{sn.kw} s(1,{sn.kw}) out {sn.out_h}×{sn.out_w}"
                     + (f" ×{sn.calls} calls" if sn.calls > 1 else ""))
-        from .cost_model import KERNEL_MHZ, cycles_to_ms
+        from .cost_model import cycles_to_ms, kernel_mhz
         bits.append(f"est {cycles_to_ms(sn.est_conv_cycles):.2f} ms vs MatmulKernel "
-                    f"{cycles_to_ms(sn.est_matmul_cycles):.2f} ms @{KERNEL_MHZ:g} MHz")
+                    f"{cycles_to_ms(sn.est_matmul_cycles):.2f} ms @{kernel_mhz():g} MHz")
         return " · ".join(bits)
     if isinstance(sn, ConvNode):
         bits = [
@@ -175,12 +175,12 @@ def _node_notes(sn) -> str:
     if isinstance(sn, LlmKernelNode) and not isinstance(sn, LlmAttnConvNode):
         return sn.describe()
     if isinstance(sn, LlmAttnConvNode):
-        from .cost_model import KERNEL_MHZ, cycles_to_ms
+        from .cost_model import cycles_to_ms, kernel_mhz
         est = ", ".join(f"{k} keys {cycles_to_ms(c):.2f} ms (MatmulKernel {cycles_to_ms(m):.2f})"
                         for k, c, m in sn.est_cycles)
         kern = "ConvKernel8 (int8, src/attn8.py)" if getattr(sn, "k8", False) else "ConvKernel"
         return (f"{'q.K^T' if sn.kind == 'qk' else 'P.V'} group {sn.group} on {kern} · "
-                f"keys16 = roundup(pos + n, 16) at run time · est {est} @{KERNEL_MHZ:g} MHz")
+                f"keys16 = roundup(pos + n, 16) at run time · est {est} @{kernel_mhz():g} MHz")
     return ""
 
 
@@ -636,14 +636,14 @@ class ReportGenerator:
                 f"VectorOP call (kernel `act` register)."
             )
         mc = getattr(self.graph, "matmul_conv_stats", None) or {}
-        from .cost_model import KERNEL_MHZ, cycles_to_ms
+        from .cost_model import cycles_to_ms, kernel_mhz
         if mc.get("lowered"):
             bullets.append(
                 f"- **MatMul on ConvKernel** — {mc['lowered']} `MatMul` "
                 f"node{'s' if mc['lowered'] != 1 else ''} run as ConvKernel calls "
                 f"with swapped operand roles ({mc['conv_calls']} calls; cost model "
                 f"{cycles_to_ms(mc['conv_cycles']):.1f} ms against "
-                f"{cycles_to_ms(mc['matmul_cycles']):.1f} ms on MatmulKernel at {KERNEL_MHZ:g} MHz); "
+                f"{cycles_to_ms(mc['matmul_cycles']):.1f} ms on MatmulKernel at {kernel_mhz():g} MHz); "
                 f"{mc.get('kept', 0)} stay on MatmulKernel."
             )
         from .planning import plan_summary

@@ -198,6 +198,7 @@ A plugin is `fn(args, ctx) -> [(level, message, where)]`. Register it in
 | `perf.shipped_models` | value | how many models `perf_calibrate.py` measures, quoted as a word |
 | `remote_tests.model_count` | value | the on-board correctness suite's models (`remote_config.json.example`) |
 | `platform.kv260_excerpt`, `platform.kv260_clock` | interface, value | PLATFORM_CONFIGURATION.md's copy of `kv260.json`; the 150 MHz HLS target in three docs |
+| `platform.kv260_i8_kernel_mhz` | value | the 8-bit bitstreams' kernel clock (`kv260_i8.json` `kernel_mhz`, 285.714 MHz) in the platform reference, the perf-regression skill, the cost model, `platform_config` and its test |
 | `chat.http_routes` | interface | the server's routes against API.md, and against the routes six other docs name |
 | `cli.script_calls` | interface | the flags of five script-to-script calls (`deploy.py` → the server, the BERT generator; `e2e_check.py`; `llm_calibrate.py`; `run_remote_tests.py`) |
 | `tts.max_ids` | value | Piper's encoder buckets; the largest (400) is the server's packing size in two files |

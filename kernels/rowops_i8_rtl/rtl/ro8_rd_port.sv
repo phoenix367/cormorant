@@ -156,7 +156,9 @@ module ro8_rd_port
   logic          of_in_valid, of_in_ready;
   logic [BW-1:0] of_in_data;
   logic [OW:0]   of_count;
-  ro8_fifo #(.W(BW), .D(OUT_D), .BRAM(1'b0)) u_of (
+  // the head registered (OREG): the words go to TRANSPOSE's tile banks and NORM's DSPs
+  // across the kernel (INT8_PLAN §11.12)
+  ro8_fifo #(.W(BW), .D(OUT_D), .BRAM(1'b0), .OREG(1'b1)) u_of (
     .clk, .rst,
     .in_valid (of_in_valid), .in_ready (of_in_ready), .in_data (of_in_data),
     .out_valid, .out_ready, .out_data,

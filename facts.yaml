@@ -1155,6 +1155,20 @@ facts:
     - {file: doc/kernels/POOLING_KERNEL.md, regex: '`clock` — (\d+) MHz for the KV260'}
     - {file: doc/kernels/HLS_CONV_RESEARCH.md, regex: 'HLS targets (\d+) MHz and the board'}
 
+- id: platform.kv260_i8_kernel_mhz
+  kind: value
+  title: the kernel clock (MHz) of the 8-bit configuration's bitstreams (kv260_i8.json "kernel_mhz", INT8_PLAN
+    §11.12), which the scheduler converts its cycle estimates with (cost_model.kernel_mhz())
+  source: {file: platforms/kv260_i8.json, json: kernel_mhz}
+  fix: auto
+  mentions:
+    - {file: doc/build-and-test/PLATFORM_CONFIGURATION.md, regex: '`kv260_i8.json`: ([\d.]+) \(\[INT8_PLAN'}
+    - {file: doc/build-and-test/PLATFORM_CONFIGURATION.md, regex: 'the kernels at ([\d.]+) MHz: `"kernel_mhz"`'}
+    - {file: .claude/skills/perf-regression/SKILL.md, regex: 'the kernels at\n([\d.]+) MHz, INT8_PLAN §11.12'}
+    - {file: inference-scheduler/src/cost_model.py, regex: '\(kv260_i8:\s+([\d.]+), INT8_PLAN §11.12\)'}
+    - {file: inference-scheduler/src/platform_config.py, regex: '\(kv260_i8: ([\d.]+), INT8_PLAN §11.12\)'}
+    - {file: inference-scheduler/test/test_platform_i8.py, regex: 'kernel_mhz\("kv260_i8"\), ([\d.]+)\)'}
+
 # ── the chat server's protocols ──────────────────────────────────────────────
 - id: chat.http_routes
   kind: interface

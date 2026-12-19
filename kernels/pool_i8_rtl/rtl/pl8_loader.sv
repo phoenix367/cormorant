@@ -170,7 +170,12 @@ module pl8_loader
   // (ARREADY only enables it) and R is registered before the word FIFO.
   logic          ar_in_ready, rv_q, rl_q;
   logic [BW-1:0] rd_q;
-  assign issue   = h_v && ar_in_ready && (space >= SW'(b_len)) &&
+  // sp_ok = (space >= 15), registered beside space: room for the longest burst (b_len <= 15),
+  // so the issue reads no compare of b_len (INT8_PLAN §11.12).  It waits only where space
+  // < 15 <= b_len would not: the word FIFO (RD_FIFO_D) almost full, its reader behind.
+  logic          sp_ok;
+  logic [SW-1:0] space_n;
+  assign issue   = h_v && ar_in_ready && sp_ok &&
                    (outs != OW'(RD_OUTS)) && (second || (dq_in_ready && xq_in_ready));
   assign h_take  = issue && b_lastb;
 
@@ -178,17 +183,21 @@ module pl8_loader
     if (rst) begin
       second  <= 1'b0;
       space   <= SW'(RD_FIFO_D);
+      sp_ok   <= 1'b1;
       outs    <= '0;
       rv_q    <= 1'b0;
     end else begin
       if (issue) second <= !b_lastb;
-      space <= space - (issue ? SW'(b_len) : '0) + (wf_pop ? SW'(1) : '0);
+      space <= space_n;
+      sp_ok <= (space_n >= SW'(15));
       outs  <= outs + (issue ? OW'(1) : '0) - ((rv_q && rl_q) ? OW'(1) : '0);
       rv_q  <= rvalid;
     end
     rl_q <= rlast;
     rd_q <= rdata;
   end
+
+  assign space_n = space - (issue ? SW'(b_len) : '0) + (wf_pop ? SW'(1) : '0);
 
   pl8_rs #(.W(72)) u_ar (
     .clk, .rst,

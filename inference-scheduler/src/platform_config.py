@@ -26,7 +26,7 @@ import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 _PLATFORMS_DIR = Path(__file__).resolve().parent.parent.parent / "platforms"
 DEFAULT_PLATFORM = "kv260"
@@ -73,3 +73,16 @@ def kernel_flag(kernel: str, key: str, default: bool, platform: str = None) -> b
     if not isinstance(v, bool):
         raise PlatformConfigError(f"platform {platform or name()}: kernels.{kernel}.{key} must be a boolean")
     return v
+
+
+def kernel_mhz(platform: str = None) -> Optional[float]:
+    """The kernel clock (MHz) of the platform's bitstreams, its top-level
+    ``"kernel_mhz"`` (kv260_i8: 285.714, INT8_PLAN §11.12), or None when the
+    platform does not name one (the int16 bitstreams' 250 MHz,
+    ``cost_model.KERNEL_MHZ``)."""
+    v = _load(platform or name()).get("kernel_mhz")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+        raise PlatformConfigError(f"platform {platform or name()}: kernel_mhz must be a positive number")
+    return float(v)

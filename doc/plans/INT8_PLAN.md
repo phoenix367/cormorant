@@ -2945,8 +2945,8 @@ At 250 MHz the design is where the paper's is at 1 GHz: wires, not logic, set th
 work stays in the main tree, untouched):**
 - **The wall behind the worst paths** (every path of `c22ce46493a5` within 0.6 ns,
   `get_timing_paths -unique_pins`): within 0.4 ns ConvKernel8 590 endpoints, RowOpsKernel8
-  197, VectorOPKernel8 93, PoolingKernel8 51.  At 300 MHz all of them fail: step 1 gives
-  margin, not 300 MHz.
+  197, VectorOPKernel8 93, PoolingKernel8 51.  Counted against 3.33 ns all of them would
+  fail, but the tools close most of them when aimed at a faster clock (step 3 below).
 - **Step 1 done** (core revision 104, the four 8-bit kernels; no register map, scheduler or
   latency change):
 
@@ -2976,6 +2976,22 @@ work stays in the main tree, untouched):**
   columns X0 and X1, 144 a region, 24 in X2; BRAM in X1 and X2; URAM in X2 only):
   ConvKernel8 spans all 12 regions — its weight cache's UltraRAMs in X2, most of its DSPs in
   X0, two region widths apart.  X1 and X2 hold 672 DSPs, enough for its 582.
+- **Step 2 done: no gain.**  Six placements of step 1's optimized netlist, each through
+  `phys_opt` / `route` / post-route `phys_opt` at AggressiveExplore (non-project mode):
+
+  | ConvKernel8 pblock | `place_design` directive | WNS (ns) |
+  |---|---|---|
+  | none (`519a56adc977`, the project build) | ExtraTimingOpt | +0.085 |
+  | none | Explore | +0.048 |
+  | none | ExtraNetDelay_high | +0.107 |
+  | none | AltSpreadLogic_high | +0.085 |
+  | `CLOCKREGION_X1Y0:X2Y3` | ExtraTimingOpt | +0.057 |
+  | `CLOCKREGION_X1Y0:X2Y3` | Explore | +0.100 |
+  | `CLOCKREGION_X1Y0:X2Y3` | ExtraNetDelay_high | +0.027 (169 min) |
+
+  - The directives alone move WNS by 0.06 ns; the pblock averages +0.061 against +0.080
+    without.  The spread is the placer's, not the pblock's: no new bitstream from it, and
+    the project's directive stays.
 - **Step 4's bound measured** (ResNet-18's convs one at a time in the Verilator bench, ideal
   memory, i8b): 9.26 ms at 250 MHz, of which 7.23 ms pure MACs at 1024 a cycle.  The 3 × 3
   convs run at 92–95 % of the grid (stage 4's at 72–74 %), the 1 × 1 downsamples at 35–40 %.
@@ -2988,6 +3004,54 @@ work stays in the main tree, untouched):**
   250 MHz with 256-bit ports and a clock / width converter to each 128-bit PS port at 333 MHz
   would carry 5.3 GB/s a port (4.0 now) without closing the kernels at 3.3 ns, but
   ConvKernel8's GEMV path would have to take 64 bytes a cycle (32 now).
+- **Step 3 done: the kernel clock at 285.714 MHz** (the MMCM ×10 / 3.5 from PL0; the
+  bitstream `74816554c9b2`, core revision 105, branch `int8-timing`; the 8-bit
+  configuration's clock since 2026-12-19, the maintainer's decision):
+  - **What-ifs first** (step 1's netlist, ExtraTimingOpt, the clock tightened by setup
+    uncertainty): aimed at 300 MHz, WNS −0.080 ns, 573 endpoints failing in ~130 path
+    families across all four kernels and the interconnect (RowOpsKernel8's burst generators
+    and sigmoid-table UltraRAM reads, ConvKernel8's DSP chain and x loader, ...): 300 MHz is
+    a second, larger pass.  Aimed at 285.7 MHz, WNS −0.022 ns, 21 endpoints in five
+    families.
+  - **The five families fixed by four changes** (Verilator, lint, DSP check pass; ConvKernel8 and PoolingKernel8
+    cycle-identical in the ideal-memory benchmarks, RowOpsKernel8 +0.003 %):
+
+    | path family (slack at 285.7 MHz) | change |
+    |---|---|
+    | RowOpsKernel8 read port's output FIFO → TRANSPOSE tile banks, NORM's DSPs (−0.022) | the FIFO's head in a register (`ro8_fifo` OREG): a word reaches the output a cycle later, still one a cycle |
+    | ConvKernel8 `jx16` → the patch FIFO's write data (−0.020) | the padding lane registered beside `r_lo`, a copy per pixel of the pair |
+    | ConvKernel8 `q_x` → the x loader's `araddr` (−0.014, 12 levels) | a run's second burst (split at 4 KiB) from `i_waddr` registered: `{i_waddr[WA-1:8] + 1, 8'd0}` |
+    | PoolingKernel8 `h_len1` → the run register's load enable (−0.012) | the issue reads `space >= 15` (the longest burst), registered beside `space`: it waits only when the 256-word FIFO is almost full |
+
+  - **The build:** WNS **+0.017 ns**, WHS +0.010 (3.5 ns).  The margin is thin: ~700
+    endpoints within 0.2 ns; the worst are PoolingKernel8's tile arithmetic (10 levels),
+    RowOpsKernel8's sigmoid tables (UltraRAM straight into the lanes) and its burst
+    generator.
+  - **The scheduler:** `kv260_i8.json` names the clock (`"kernel_mhz": 285.714`), and
+    `cost_model.kernel_mhz()` converts the cycle estimates with it — the predicted call
+    times of the A53's early wake and the R5 policy (`AXI_KERNEL_MHZ` overrides; the int16
+    platform names none: 250).  At 250 MHz's predictions the A53 would sleep 14 % past
+    the end of every compute-bound call.  The board's libraries and gates were generated
+    at 285.714.
+  - **On the board:** the six CNN gates bit-exact, SmolLM2-135M 33 / 33 on every prompt, the
+    37 benchmarks passed.  Against `519a56adc977` (250 MHz, the A53's interrupt waits):
+
+    | | 250 MHz | 285.7 MHz | polled |
+    |---|---|---|---|
+    | MNIST convnet | 0.0974 | 0.0876 (−10 %) | 0.0837 |
+    | LeNet | 1.098 | 0.980 (−11 %) | 0.954 |
+    | ResNet-18 | 12.54 | 11.34 (−9.6 %) | 10.99 |
+    | MobileNet v1 / v2 | 12.99 / 10.55 | 11.85 / 9.65 (−8.7 / −8.5 %) | 11.56 / 9.44 |
+    | YOLOv5n | 36.66 | 33.94 (−7.4 %) | 32.85 |
+    | 135M decode (ms/token) | 28.04 | 24.75 (−11.7 %) | — |
+    | 135M prefill 16 / 64 / 256 | 33 / 90 / 369 | 30 / 80 / 333 (−10 %) | — |
+
+    - The benchmarks: every call bound by the kernel or its ports −11.5 to −12.5 % (the
+      clock's −12.5 %), the DDR-bound ones unchanged — PoolingKernel8 (0.86 GB/s, ±0.9 %),
+      VectorOPKernel8's int16 ADD (7.9 GB/s), the 49152-column GEMV (12.2 ms).
+    - Decode's linears 18.47 → 15.49 ms, the LM head 3.85 → 3.83.
+    - The polled runs are 3–4 % faster than the interrupt waits (at 250 MHz no polled
+      8-bit run exists to compare with): the 8-bit predictions are worth a look.
 
 **Not for this design:** the instruction set, thread scaling, predicates, the virtual banked
 shared memory (FFTs) and the long-column clock problem, which appears only near 900 MHz.

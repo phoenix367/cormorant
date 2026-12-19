@@ -365,16 +365,21 @@ module cv8_patch
   end
   assign inflight = 2'(r_v1) + 2'(r_v2) + 2'(r_v);
 
-  logic [XW-1:0]  xp;                      // the beat's padding lane
+  // the beat's padding lane, registered beside r_lo (from r_lo2), one copy per pixel of
+  // the pair: it fans out to every lane of the patch FIFO's write data (INT8_PLAN §11.12)
+  (* keep = "true" *) logic [XW-1:0] xp_a, xp_b;
+  always_ff @(posedge clk) begin
+    xp_a <= !jx16 ? xp8 : (r_lo2 ? xpl : xph);
+    xp_b <= !jx16 ? xp8 : (r_lo2 ? xpl : xph);
+  end
   logic [SCW-1:0] scode;                   // an int16 x's code: 8 (high bytes) or 0
-  assign xp    = !jx16 ? xp8 : (r_lo ? xpl : xph);
   assign scode = r_lo ? SCW'(0) : SCW'(8);
 
   logic [PATCH_W-1:0] beat;
   always_comb begin
     for (int c = 0; c < LN; c++) begin
-      beat[c * XW +: XW]       = rq_a[c] ? xp : rd_a[c * XW +: XW];
-      beat[PXW + c * XW +: XW] = rq_b[c] ? xp : rd_b[c * XW +: XW];
+      beat[c * XW +: XW]       = rq_a[c] ? xp_a : rd_a[c * XW +: XW];
+      beat[PXW + c * XW +: XW] = rq_b[c] ? xp_b : rd_b[c * XW +: XW];
     end
     beat[LN * XW +: SCW]       = jx16 ? scode : SCW'(3'd7 - dl_a);
     beat[PXW + LN * XW +: SCW] = jx16 ? scode : SCW'(3'd7 - dl_b);

@@ -41,6 +41,21 @@ class TestPlatformConfig(unittest.TestCase):
         with self.assertRaises(platform_config.PlatformConfigError):
             platform_config.config("no_such_platform")
 
+    def test_kernel_clock(self):
+        # the 8-bit bitstreams clock the kernels at 285.714 MHz (INT8_PLAN §11.12); the
+        # int16 platform names none: cost_model.KERNEL_MHZ
+        from src import cost_model
+        self.assertEqual(platform_config.kernel_mhz("kv260_i8"), 285.714)
+        self.assertIsNone(platform_config.kernel_mhz("kv260"))
+        with mock.patch.dict(os.environ, {"AXI_PLATFORM": "kv260", "AXI_KERNEL_MHZ": ""}):
+            self.assertEqual(cost_model.kernel_mhz(), cost_model.KERNEL_MHZ)
+            self.assertEqual(cost_model.cycles_to_ms(250e3), 1.0)
+        with mock.patch.dict(os.environ, {**I8_ENV, "AXI_KERNEL_MHZ": ""}):
+            self.assertEqual(cost_model.kernel_mhz(), 285.714)
+            self.assertAlmostEqual(cost_model.cycles_to_ms(285.714e3), 1.0)
+        with mock.patch.dict(os.environ, {**I8_ENV, "AXI_KERNEL_MHZ": "200"}):
+            self.assertEqual(cost_model.kernel_mhz(), 200.0)          # the override
+
 
 class TestRegistry(unittest.TestCase):
     def test_same_names_lanes_bases(self):

@@ -90,7 +90,9 @@ models' MatmulKernel features (``perf_model.features``, ``rtl_*``).
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
+from typing import Optional
 
 from ._conv_hw_config import (
     CONV_IMPL,
@@ -571,8 +573,21 @@ def rtl_matmul_cycles(n: int, k: int, m: int, batch: int = 1,
 KERNEL_MHZ = 250.0
 
 
-def cycles_to_ms(cycles: float, mhz: float = KERNEL_MHZ) -> float:
-    return cycles / (mhz * 1e3)
+def kernel_mhz() -> float:
+    """The kernel clock of the selected platform's bitstreams (MHz), read at call
+    time: ``AXI_KERNEL_MHZ``, else the platform JSON's ``"kernel_mhz"`` (kv260_i8:
+    285.714, INT8_PLAN §11.12), else KERNEL_MHZ.  The predicted call times (the A53's
+    early wake, the R5 policy) scale with it; the terms stay in cycles, so a
+    memory-bound call is predicted short — a spin, not a late wake."""
+    env = os.environ.get("AXI_KERNEL_MHZ")
+    if env:
+        return float(env)
+    from . import platform_config
+    return platform_config.kernel_mhz() or KERNEL_MHZ
+
+
+def cycles_to_ms(cycles: float, mhz: Optional[float] = None) -> float:
+    return cycles / ((mhz or kernel_mhz()) * 1e3)
 
 
 __all__ = (
@@ -594,4 +609,5 @@ __all__ = (
     "rtl_matmul_cycles",
     "rtl_matmul_terms",
     "cycles_to_ms",
+    "kernel_mhz",
 )
