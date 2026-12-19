@@ -61,7 +61,9 @@ int  inference_rpu_select(unsigned ring_bytes);
 /* Attach (if not yet) and put every run on the R5: INFERENCE_RPU_MODE_R5.
  * 0 on success; -1 no firmware (control block without its magic), -2 the
  * firmware in error / another protocol version, -3 a kernel of this project
- * the bitstream's firmware has no lane for, -4 no memory for the ring. */
+ * the bitstream's firmware has no lane for, -4 no memory for the ring, -5 a
+ * kernel's argument registers reach past what the firmware writes
+ * (rpu_ctrl.h reg_words_max: a firmware older than the kernel's map). */
 int  inference_rpu_attach(unsigned ring_bytes);
 /* Back to the A53 for good: the ring freed, the control block unmapped
  * (inference_deinit() calls it). */

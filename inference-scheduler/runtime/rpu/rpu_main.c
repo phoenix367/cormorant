@@ -24,6 +24,7 @@
 /* The control block: first in the BTCM (lscript.ld .rpu_ctrl). */
 volatile struct rpu_ctrl rpu_ctrl __attribute__((section(".rpu_ctrl"), aligned(64))) = {
     .magic = 0u, .version = RPU_CTRL_VERSION, .state = RPU_STATE_BOOT,
+    .reg_words_max = RPU_REG_WORDS_MAX,
 };
 
 enum { PROG_LOOP = 1, PROG_IRQ = 2, PROG_BATCH = 3, PROG_BATCH_DONE = 4 };
@@ -73,6 +74,7 @@ static void rpu_batch(void)
             const uint32_t cnt = RPU_CMD_N(hdr);
             uint32_t r;
             if (i + cnt > n) { rpu_ctrl.rc = (uint32_t)-5; goto out; }
+            if (cnt > RPU_REG_WORDS_MAX) { rpu_ctrl.rc = (uint32_t)-6; goto out; }
             for (r = 0u; r < cnt; r++) Xil_Out32(base + CTRL_ARGS + 4u * r, w[i + r]);
             i += cnt;
             break;

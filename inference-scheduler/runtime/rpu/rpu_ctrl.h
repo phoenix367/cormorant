@@ -29,7 +29,11 @@
  * (channel 1, GIC 65).  Both sides store, fence, then load the other's word,
  * so a submission is never missed.  A library of another protocol version
  * refuses to attach (the A53 drives its kernels): an older library would
- * never ring a sleeping R5.
+ * never ring a sleeping R5.  The argument registers reach 0x1FF (a 512-byte
+ * map, RPU_REG_WORDS_MAX; 0xFF before 2026-12-19): the firmware says how far
+ * in reg_words_max, and a library whose kernels need more than a firmware
+ * takes — 0 there, a firmware before the field: 60 words — drives them from
+ * the A53.  Both directions stay compatible, so the version stays 5.
  * Each command is a header word followed by its payload:
  *
  *   RPU_OP_REGS  | lane << 8 | n << 16   then n words: the kernel's registers
@@ -78,7 +82,9 @@
                                                  * between requests and once per decode token, not in the
                                                  * ~0.1 ms host-op gaps of an inference (a ring there would
                                                  * cost more wake-ups than the few mW it saves) */
-#define RPU_REG_WORDS_MAX  60u                  /* a control block's argument registers: 0x10 .. 0xFF */
+#define RPU_REG_WORDS_MAX  124u                 /* a control block's argument registers: 0x10 .. 0x1FF (ConvKernel8's
+                                                 * blocked weights' delta plane at 0x100, INT8_PLAN §11.11) */
+#define RPU_REG_WORDS_V5   60u                  /* what a firmware without reg_words_max takes: 0x10 .. 0xFF */
 #define RPU_CMD_OP(w)      ((w) & 0xFFu)
 #define RPU_CMD_LANE(w)    (((w) >> 8) & 0xFFu)
 #define RPU_CMD_N(w)       ((w) >> 16)
@@ -133,7 +139,9 @@ struct rpu_ctrl {
     uint32_t r5_sleeping;      /* R5 -> A53: 1 while the firmware sleeps between commands */
     uint32_t r5_sleeps;        /* idle sleeps the firmware entered */
     uint32_t r5_rings;         /* rings it took (its IPI interrupt) */
-    uint32_t reserved[65];
+    uint32_t reg_words_max;    /* R5 -> A53: the argument words a register block may reach
+                                * (RPU_REG_WORDS_MAX); 0 in a firmware before the field: 60 */
+    uint32_t reserved[64];
 };                             /* 512 bytes */
 _Static_assert(sizeof(struct rpu_ctrl) == 512u, "rpu_ctrl: the A53 and the R5 share this layout");
 

@@ -683,6 +683,26 @@ R5's sleep together give ~60 mW.  Next: the APU clock (333 MHz between
 requests, `userspace` governor), the R5 stopped while no library is attached
 (69 mW), the PL clocks and DDR between requests.
 
+### 11.3 The register window to 0x1FF (2026-12-19)
+
+The recorder's shadow pages and the firmware's partial blocks (`REGSO`) covered a control
+block's 0x10–0xFF: 60 argument words, which ConvKernel8 used to the last one.  Its
+weight-side block shifts (INT8_PLAN §11.11) add a 64-bit register at 0x100, so the window
+is now 0x10–0x1FF (`RPU_REG_WORDS_MAX` 124 in `rpu_ctrl.h`; the shadow pages 512 bytes).
+- **Compatible both ways, so the version stays 5.**  The firmware states its window in
+  the control block (`reg_words_max`, a reserved word before; 0 there is a firmware from
+  before the field: 60 words).  A library whose kernels' blocks reach past the firmware's
+  window does not attach (`-5`: the A53 drives its kernels, with a message to rebuild the
+  firmware); an older library never sends more than 60 words.  A version bump would have
+  made every deployed library refuse the new firmware until it was regenerated.
+- The firmware also refuses a whole block (`REGS`) longer than its window (rc −6), as it
+  did a partial one.
+- **The gate** (production `b4e63457057a`, the firmware rebuilt against its BSP):
+  `rpu_board.py --mode r5`, 20 runs each, the MNIST convnet and ResNet-18 with the old
+  recorder and with the new one — every run bit-exact with the A53, ResNet-18 20.03 /
+  20.02 ms with the R5 driving, as before.  The chat server's firmware file was left as
+  it is: it serves every deployed library the same.
+
 ## 12. The A53's waits on the kernels' interrupts (2026-10-13)
 
 With the overlay's interrupt numbers fixed (MatmulKernel, ConvKernel and

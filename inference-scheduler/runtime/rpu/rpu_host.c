@@ -115,7 +115,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "inference_rpu_attach failed: %d (%s)\n", rc,
                     rc == -1 ? "no firmware at the control block: is remoteproc started?" :
                     rc == -2 ? "the firmware is in error or speaks another protocol version" :
-                    rc == -3 ? "the firmware has no lane for a kernel of this project" : "no memory");
+                    rc == -3 ? "the firmware has no lane for a kernel of this project" :
+                    rc == -5 ? "a kernel's registers reach past what the firmware writes: rebuild it" :
+                               "no memory");
             return 2;
         }
     }

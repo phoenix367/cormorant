@@ -26,7 +26,7 @@
 #include "inference_rpu.h"
 #include "rpu_ctrl.h"
 
-#define SHADOW_WORDS     64u                /* 256 B: every kernel's control block */
+#define SHADOW_WORDS     (RPU_REG_WORDS_MAX + 4u)   /* 512 B: a kernel's control block, 0x00 .. 0x1FF */
 #define DEFAULT_RING     (1u << 20)
 #define FLUSH_TIMEOUT_S  60.0               /* INFERENCE_RPU_TIMEOUT_S */
 #define SPIN_US_DEFAULT  50u                /* then sleep on the doorbell (INFERENCE_RPU_SPIN_US) */
@@ -175,6 +175,13 @@ static int attach_core(unsigned ring_bytes)
     }
     for (i = 0u; i < s_n_kernels; i++)
         if (!(c->lanes & (1u << s_kernels[i].lane))) { munmap((void *)c, 4096); return -3; }
+    {   /* a register block past what the firmware writes (or the shadow page holds) */
+        const uint32_t max = c->reg_words_max ? c->reg_words_max : RPU_REG_WORDS_V5;
+        for (i = 0u; i < s_n_kernels; i++)
+            if (s_kernels[i].reg_words > max || 4u + s_kernels[i].reg_words > SHADOW_WORDS) {
+                munmap((void *)c, 4096); return -5;
+            }
+    }
     if (ring_bytes == 0u) ring_bytes = DEFAULT_RING;
     ring_bytes = (ring_bytes + 4095u) & ~4095u;
     s_ring = inference_buf_alloc_uncached(ring_bytes / INFERENCE_BYTES_PER_ELEM);   /* no cache clean per batch */
@@ -263,7 +270,9 @@ int inference_rpu_select(unsigned ring_bytes)
         fprintf(stderr, "inference: the Cortex-R5 firmware is there but cannot be used (%s): "
                         "the A53 drives the kernels\n",
                 rc == -2 ? "in error or another protocol version" :
-                rc == -3 ? "no lane for a kernel of this project" : "no memory for the command ring");
+                rc == -3 ? "no lane for a kernel of this project" :
+                rc == -5 ? "a kernel's registers reach past what it writes: rebuild it" :
+                           "no memory for the command ring");
         return rc;
     }
     inference_rpu_set_mode(forced ? INFERENCE_RPU_MODE_R5 : INFERENCE_RPU_MODE_AUTO);

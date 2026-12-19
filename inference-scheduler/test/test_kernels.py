@@ -28,6 +28,9 @@ class TestRpuLanes(unittest.TestCase):
         import re
         from src.kernels import registry
         root = os.path.join(os.path.dirname(__file__), "..", "..")
+        # the R5 firmware writes argument blocks up to RPU_REG_WORDS_MAX words
+        ctrl_h = open(os.path.join(root, "inference-scheduler", "runtime", "rpu", "rpu_ctrl.h")).read()
+        rpu_max = int(re.search(r"#define RPU_REG_WORDS_MAX\s+(\d+)u", ctrl_h).group(1))
         for config in ("i16", "i8"):
             for kd in registry(config).values():
                 gen = self._GEN[kd.name]
@@ -38,7 +41,7 @@ class TestRpuLanes(unittest.TestCase):
                 self.assertTrue(regs, kd.name)
                 end = max(int(o, 16) + (8 if int(w) > 32 else 4) for o, w in regs)
                 self.assertEqual(kd.rpu_reg_words, (end - 0x10) // 4, (config, kd.name))
-                self.assertLessEqual(kd.rpu_reg_words, 60, (config, kd.name))   # RPU_REG_WORDS_MAX
+                self.assertLessEqual(kd.rpu_reg_words, rpu_max, (config, kd.name))
 
     def test_lanes_are_the_registry_order(self):
         lanes = [kd.rpu_lane for kd in KERNEL_REGISTRY.values()]

@@ -2856,6 +2856,10 @@ kernel shifts blocks on its x side only.
 3. Then Moonshine's encoder linears switch to int8 blocked, the producers' block writers
    after.
 
+**The R5 (2026-12-19).**  The weight-side block shifts put a ConvKernel8 register at 0x100,
+past the R5 recorder's 60 argument words: its window is now 0x10–0x1FF, compatible with
+the deployed firmware and libraries ([RPU_PLAN](RPU_PLAN.md) §11.3).
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer
