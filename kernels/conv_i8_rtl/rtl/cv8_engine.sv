@@ -85,7 +85,7 @@ module cv8_engine
   output logic          idle
 );
   // ---- the operand pipeline (issue cycle I) ---------------------------------------------
-  //   I+1  weight-cache address (one copy), I+2 one copy per column; the RAM
+  //   I+1  weight-cache address (a copy per column group), I+2 one per column; the RAM
   //   latch I+3, its output register I+4, a register I+5, lane 0's
   //   operand register next to the DSPs: E = I + D_E.
   localparam int D_E  = 6;                 // issue -> E (lane 0's operands at the DSPs)
@@ -362,9 +362,11 @@ module cv8_engine
   // take the rest (doc/plans/AREA_PLAN.md).  A 512 x 64 group is a RAMB36 or
   // one UltraRAM, as 512 x 32 was.
   // Columns 2j and 2j + 1 feed the packed pairs of grid column j.  From the
-  // issue: the address register (one copy) at I + 1, delayed 4k for group k
-  // (one copy), its copy per column and group at I + 2 + 4k (each drives one
-  // RAM), the RAM latch, the RAM's output register, then one more register
+  // issue: the address register at I + 1 (a copy per column group of the
+  // fan-out trees: the columns span the BRAM and UltraRAM sites), delayed 4k
+  // for RAM group k (a copy per column group), its copy per column and RAM
+  // group at I + 2 + 4k (each drives one RAM), the RAM latch, the RAM's
+  // output register, then one more register
   // at I + 5 + 4k (in the fabric, toward the DSP columns: keep, or synthesis
   // takes it into the UltraRAM's output pipeline).  A column past the
   // m-tile's channels reads stale weights: it only feeds accumulator lanes
@@ -376,8 +378,8 @@ module cv8_engine
   localparam int WQW = LH * WLW / WQ;      // 32 bits: 4 int8 lanes of a chain
   localparam int WQL = LH / WQ;            // lanes per group and chain
   localparam int WSK = 4 * (WQ - 1);       // the last group's read delay
-  logic [8:0]    wa1;                      // I + 1
-  logic [8:0]    wa_dl [1:WSK];            // wa1 delayed: wa_dl[d] at I + 1 + d
+  (* keep = "true" *) logic [8:0] wa1 [NG];                         // I + 1, per column group
+  (* keep = "true", srl_style = "register" *) logic [8:0] wa_dl [NG][1:WSK];   // wa1 delayed: at I + 1 + d
   (* keep = "true" *) logic [8:0] wa_q [TM][WQ];   // I + 2 + 4k, per column and group
   logic [2*WQW-1:0] wr_q [TM][WQ];         // group k's word {chain B's, chain A's}, I + 5 + 4k
 
@@ -605,14 +607,17 @@ module cv8_engine
     for (int k = 1; k <= LSTO; k++) if (ctl_d[k].v) pipe_empty = 1'b0;
   end
 
-  // weights: the address tree (one copy, then one per column and group)
+  // weights: the address tree (a copy per column group, then one per column
+  // and RAM group; INT8_PLAN §11.12)
   always_ff @(posedge clk) begin
-    wa1 <= {s_bank, s_g[1:0], jq_w16 ? s_pos : {s_khi, s_kwi}};
-    wa_dl[1] <= wa1;
-    for (int d = 2; d <= WSK; d++) wa_dl[d] <= wa_dl[d - 1];
+    for (int g = 0; g < NG; g++) begin
+      wa1[g] <= {s_bank, s_g[1:0], jq_w16 ? s_pos : {s_khi, s_kwi}};
+      wa_dl[g][1] <= wa1[g];
+      for (int d = 2; d <= WSK; d++) wa_dl[g][d] <= wa_dl[g][d - 1];
+    end
     for (int m = 0; m < TM; m++) begin
-      wa_q[m][0] <= wa1;
-      for (int k = 1; k < WQ; k++) wa_q[m][k] <= wa_dl[4 * k];
+      wa_q[m][0] <= wa1[m / GW];
+      for (int k = 1; k < WQ; k++) wa_q[m][k] <= wa_dl[m / GW][4 * k];
     end
   end
 

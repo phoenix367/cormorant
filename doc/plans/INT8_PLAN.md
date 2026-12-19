@@ -2815,6 +2815,182 @@ the GEMVs, not the issue.
   - **The 8-bit configuration's prefill** now beats the int16 one at 256 tokens.
   - **The 135M decode profile:** the linears 18.5 ms, the LM head 3.9, attention 4.0 (the
     host softmax 1.5).
+- **SmolLM2-360M on `c22ce46493a5`** (the fine-tuned checkpoint, `fmt360_i8.json`,
+  regenerated with this scheduler):
+  - logits bit-exact 33 / 33 on every gate prompt, a re-open identical;
+  - **decode 63.2 ms/token** (with MatmulKernel8 on `9bba6431cc33`: 70.8; int16 ≤ 129);
+  - **prefill 16 / 64 / 256: 72 / 217 / 882 ms** (256 tokens with MatmulKernel8: 1 855);
+  - the DMA pool 439.9 MiB (422 MB of CMA at open), weight files 515 MB.
+  - The decode profile: the linears 47.8 ms (315 MB of weights, 6.6 GB/s), the LM head 6.4
+    (7.4 GB/s), attention 6.9, other 3.0.  Decode is bound by the weights' bandwidth.
+
+### 11.11 The other models (2026-11-26)
+
+Step 5 of §11.3.  **The maintainer's decisions:**
+- **Moonshine first** (speech-to-text, in the chat server, the closest to the SmolLM2
+  path: its `opt+i8` study passes as is, §9.7).  Then SmolVLM, V-JEPA 2 and SmolVLA (the
+  ViT path), BERT, LightStereo-S and Piper.
+- **The transformer models' linears take int8 activations blocked along K** (the
+  phase-1 studies' `i8ob`), not W8A16.  On long sequences that is ~2× the linears' rate
+  (int8 conv weights in P4's roles: one instant a tap, ~890 MAC/cycle against ~450 with
+  int16 A's two planes).
+
+**What it needs.**  In P4's roles the activations are ConvKernel8's conv weights, and the
+kernel shifts blocks on its x side only.
+- **ConvKernel8:** a weight-side block shift (a δ per (row, 32-element block of K)) added
+  to x's.  The decode GEMVs stay W8A16: one row is bound by the weights' bandwidth, and
+  int8 A gains nothing there.
+- **The producers of a linear's input write int8 blocks:**
+  - the row-ops unit's NORM (and the other row ops feeding linears);
+  - VectorOPKernel8's activation unit (GELU);
+  - ConvKernel8's P·V for o_proj (blocked y along pixels with the y pattern, fmt b3:
+    there already).
+- **The alternatives set aside:** per-token int8 (no RTL; SmolLM2's `i8pt` cost +4.6 %
+  ppl, §10.9); activations as x in channel-major layouts (a second weight copy, every
+  frontend transposed).
+
+**The order (chosen):**
+1. Moonshine W8A16 now: the study policy (the LLM's `i8a16+i8r1+i8p16+i8o16` for its
+   encoder and decoder), the frontend, the gates, the board.
+2. Meanwhile, ConvKernel8's weight-side block shifts (a background agent).
+3. Then Moonshine's encoder linears switch to int8 blocked, the producers' block writers
+   after.
+
+### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
+
+Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer
+SIMT soft processor (16 lanes) at 950+ MHz on Agilex 7, limited only by the DSP block; then
+10–30 copies stacked along the DSP columns at 930+ MHz.  It is about clock rate and
+placement, not numerics.
+
+**The paper's lessons:**
+- **Up to ~800 MHz** RTL matched to the fabric closes: the resource ratios of a clock region,
+  the pipeline depth between the hard-block columns.  Above it the wires decide; one more
+  100 ps wire costs a lot.
+- **A block that closes alone can fail when replicated.**  Their 32-bit LUT barrel shifters
+  closed 1 GHz alone and ~850 MHz in a 16-lane SM (the 8- and 16-bit levels span LABs).
+  - The fix: the shift in the DSP multiplier, x × one-hot 2^s.
+  - Right shifts by bit reversal; arithmetic ones OR the unary leading ones in.
+- **Floorplanning:**
+  - an unconstrained compile, then a region as tall as the DSP column;
+  - swept in width and position, five seeds each.  A region can be too wide as well as too
+    narrow;
+  - 10 copies unconstrained 846 MHz, in regions 958.
+- **Small rules:**
+  - datapath delay registers without reset;
+  - no shift-register → memory replacement (slower);
+  - control decoded into a register delay chain, so the controller can be placed anywhere;
+  - the end-of-instruction flag computed a cycle early and registered;
+  - the clock from a PLL: long M20K columns failed minimum pulse width near 900 MHz on a
+    pin clock.
+
+**Where the 8-bit build stands** (`c22ce46493a5`, its routed timing report): WNS
++0.063 ns at 250 MHz, and the ten worst paths are 85–97 % wire.
+
+| path | logic levels | wire |
+|---|---:|---:|
+| ConvKernel8 weight-cache address `wa1 → wa_q[m][0]` (`cv8_engine.sv`: one register, a copy per column) | 0 | 3.48 ns |
+| VectorOPKernel8 register write `wdata_q → a_reg` | 0 | 3.45 ns |
+| ConvKernel8 x loader read pointer → `rbw_addr` | 3 | 3.04 ns |
+| RowOpsKernel8 `is_xpose → ga_reg` | 1 | 3.40 ns |
+
+At 250 MHz the design is where the paper's is at 1 GHz: wires, not logic, set the clock.
+
+**Already in the design:**
+- **The shift in the multiplier:** ConvKernel8's accumulating DSPs take the block shift as
+  a one-hot `2^code` on B (§10.6, `cv8_mac_chain.sv`).
+- **The kernel clock from an MMCM** (`clk_wiz_0`).
+- **Register trees to the DSP / BRAM / URAM columns, and timing judged in context**
+  (`doc/plans/FMAX_250_PLAN.md`).
+
+**What to adopt, in order:**
+1. **Shorten the wires.**  Neither change touches a register map or the scheduler.
+   - A second level in the weight-cache address tree: a copy per column group, each leaf
+     next to its BRAM column.
+   - A register stage on VectorOPKernel8's and RowOpsKernel8's register writes, the Start
+     delayed by the same stage (those registers are read only after Start).
+   - This gives margin and comes before any of the steps below.  `cv8_engine.sv` holds the
+     stopped weight-δ work (§11.11 step 2): finish it or set it aside first.
+2. **A pblock per kernel on the DSP / BRAM / URAM columns, with a small sweep.**
+   - ConvKernel8 first: its 576 DSPs are 46 % of the device's.
+   - Vivado has no placer seed: `place_design` directives (Explore, ExtraNetDelay_high,
+     AltSpreadLogic_*) play the seeds.
+   - One Vivado at a time on the dev PC: a few nights of builds.
+3. **A faster kernel clock.**  ConvKernel8's two 128-bit read ports at 250 MHz carry at most
+   8.0 GB/s, and the GEMV stream reaches 6.6–7.4 GB/s (83–93 %).
+   - 360M decode (63.2 ms/token, bound by the weights' bandwidth, §11.10) gets faster only
+     with a faster port clock or a third read port.
+   - At 300 MHz the cap is 9.6 GB/s, if DDR and the PS ports keep up (their rating: DS925).
+   - Every kernel and the interconnect must then close 3.33 ns: steps 1–2 first.
+4. **ConvKernel8's DSPs at twice the clock** (the paper's citation of FGPU, which
+   double-clocks its DSPs and BRAMs; AMD's DPU does the same on Zynq UltraScale+, PG338).
+   - The same 576 DSPs: 2048 MAC per 250 MHz cycle.
+   - The weight-cache reads stay the same if the second pass takes two more pixels with the
+     same weights; the line buffer must deliver twice the pixels.
+   - More MACs without more BRAM / URAM (83 % / 92 % used), but the largest and riskiest
+     step: the DSP chain must close 2 ns.
+   - The upper bound: ResNet-18's 1.82 GMAC take 7.1 ms at 1024 MAC/cycle against
+     12.55 ms measured, so at most ~3.5 ms saved; decode gains nothing.
+   - First the conv cycle model: how much of each model's time is MAC-bound.
+5. **Smaller checks:**
+   - delay chains ending on a long wire end in a flip-flop, not an SRL
+     (`srl_style = "reg_srl_reg"`: Vivado's form of the paper's no shift-register
+     replacement);
+   - ConvKernel8's end-of-sweep flags a cycle early, if its controller's enables ever become
+     critical (none is among the ten worst now);
+   - the planned block writers (NORM, GELU; §11.11) shift in DSPs if they need per-lane
+     shifts: 487 DSPs are free.
+
+**Progress (2026-12-19; branch `int8-timing` from 8d37cf7, a worktree: the stopped weight-δ
+work stays in the main tree, untouched):**
+- **The wall behind the worst paths** (every path of `c22ce46493a5` within 0.6 ns,
+  `get_timing_paths -unique_pins`): within 0.4 ns ConvKernel8 590 endpoints, RowOpsKernel8
+  197, VectorOPKernel8 93, PoolingKernel8 51.  At 300 MHz all of them fail: step 1 gives
+  margin, not 300 MHz.
+- **Step 1 done** (core revision 104, the four 8-bit kernels; no register map, scheduler or
+  latency change):
+
+  | path family (`c22ce46493a5` slack) | change |
+  |---|---|
+  | ConvKernel8 `wa1 → wa_q` (+0.063) | the root and its 4k delay line a copy per column group (NG = 4) |
+  | ConvKernel8 x loader FIFO → `rbw_addr` (+0.108, 3 levels) | one more write stage: the address, data and counts once, then the per-bank copies |
+  | ConvKernel8 bias RAM `w_addr` (+0.117) | a copy per bias RAM |
+  | ConvKernel8 drain `fr_d[4].v` → `d_hold` CE (+0.175, 544 FFs) | 8 enable copies |
+  | VectorOPKernel8 `wdata_q → a` (+0.126) | the argument registers a cycle later from a second copy of the write (a write is ≥ 3 cycles, so it lands before the next one, ap_start's too) |
+  | RowOpsKernel8 `is_xpose → ga` (+0.147) | the op class copied in T_CFG1 for `ld_g` |
+  | RowOpsKernel8 `j_aux → k_smask` (+0.152) | from FOLD's own copy of s, every cycle |
+  | PoolingKernel8 `ohs → j_rows` (+0.164, 8 levels) | the sum registered in T_PB before the clamp |
+
+  - Verilator: the four testbenches (VectorOPKernel8 536, RowOpsKernel8 664, PoolingKernel8
+    271 jobs; ConvKernel8's fixtures + random), ConvI8RtlDsp, lint; ConvKernel8's ideal-memory
+    benchmarks within 3 cycles of `c22ce46493a5`'s RTL.
+  - **The bitstream `519a56adc977`:** WNS **+0.085 ns** (+0.063), WHS +0.010.  Every family
+    above is gone; within 0.4 ns VectorOPKernel8 14 endpoints (93), PoolingKernel8 34,
+    ConvKernel8 658, RowOpsKernel8 289 — the placement moved, and the new worst are wires
+    again (the patch tree `s_g → pd`, the weight cache's write address, the new `hv` copies).
+  - **On the board:** the six CNN gates bit-exact, SmolLM2-135M 33 / 33 on every prompt;
+    ResNet-18 12.54 ms, MobileNet v1 / v2 12.99 / 10.55, YOLOv5n 36.66, decode 28.04
+    ms/token, prefill 33 / 90 / 369 ms — `c22ce46493a5`'s; the 37 benchmarks within ±2 % of
+    its baseline (`compare_perf.py`: PASS).
+- **Where the kernels sit** (`519a56adc977`; the device is 3 × 4 clock regions: DSPs in
+  columns X0 and X1, 144 a region, 24 in X2; BRAM in X1 and X2; URAM in X2 only):
+  ConvKernel8 spans all 12 regions — its weight cache's UltraRAMs in X2, most of its DSPs in
+  X0, two region widths apart.  X1 and X2 hold 672 DSPs, enough for its 582.
+- **Step 4's bound measured** (ResNet-18's convs one at a time in the Verilator bench, ideal
+  memory, i8b): 9.26 ms at 250 MHz, of which 7.23 ms pure MACs at 1024 a cycle.  The 3 × 3
+  convs run at 92–95 % of the grid (stage 4's at 72–74 %), the 1 × 1 downsamples at 35–40 %.
+  Twice the MACs would save at most 3.6 ms of the board's 12.55.
+  - **A cheaper find:** the stem (4 × 4 over the s2d image's 12 channels, padded to 32 lanes)
+    runs at 37 %: 1.63 ms, the most expensive layer.
+- **Step 5:** nothing to do.  One path within 0.6 ns starts at an SRL (VectorOPKernel8's
+  softmax, +0.435 ns), and no end-of-sweep flag is near critical.
+- **Step 3's port side:** DS925 rates the PS-PL AXI interfaces at 333 MHz [38].  A kernel at
+  250 MHz with 256-bit ports and a clock / width converter to each 128-bit PS port at 333 MHz
+  would carry 5.3 GB/s a port (4.0 now) without closing the kernels at 3.3 ns, but
+  ConvKernel8's GEMV path would have to take 64 bytes a cycle (32 now).
+
+**Not for this design:** the instruction set, thread scaling, predicates, the virtual banked
+shared memory (FFTs) and the long-column clock problem, which appears only near 900 MHz.
 
 ## Sources
 
@@ -2831,4 +3007,6 @@ the GEMVs, not the issue.
 [20] ZeroQuant, https://arxiv.org/html/2206.01861v1 ·
 [27] EfficientQAT, https://arxiv.org/html/2407.11062 ·
 [28] LLM-QAT, https://arxiv.org/html/2305.17888 ·
-[36] https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/model_quantization/model_quantization.html
+[36] https://vitisai.docs.amd.com/projects/gen2/en/latest/docs/model_quantization/model_quantization.html ·
+[37] Langhammer, Baeckler, Bozman, A 950 MHz SIMT Soft Processor, https://doi.org/10.1145/3811540 ·
+[38] AMD DS925, PS performance characteristics (the PS-PL AXI interfaces: 333 MHz), https://docs.amd.com/r/en-US/ds925-zynq-ultrascale-plus/Processor-System-PS-Performance-Characteristics

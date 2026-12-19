@@ -663,32 +663,51 @@ module cv8_xload
     end
   end
 
-  // The write reaches the row buffer through a register stage — the address
-  // a copy per bank (it reaches every LUT of the bank), the data a copy per
-  // RBG banks (the odd banks' its own: the x stream's gmem1) — and is counted
-  // when it lands: the emitter reads a half only once all its words are in,
-  // the x stream a piece once both ports' counts reach its targets.
+  // The write reaches the row buffer through two register stages — first
+  // one copy (the address of the even banks, the odd banks and the δ bank,
+  // the data), then the address a copy per bank (it reaches every LUT of the
+  // bank) and the data a copy per RBG banks (the odd banks' its own: the x
+  // stream's gmem1; INT8_PLAN §11.12: the x stream's address is a FIFO read
+  // and an add) — and is counted when it lands: the emitter reads a half
+  // only once all its words are in, the x stream a piece once both ports'
+  // counts reach its targets.
   localparam int RBG = 4;
-  logic [LN:0]     rbw_we;
+  logic [LN:0]     rbw_we, rw0_we;
   (* keep = "true" *) logic [4:0]    rbw_addr [LN + 1];
   (* keep = "true" *) logic [BW-1:0] rbw_data [LN / RBG + 1];
   (* keep = "true" *) logic [BW-1:0] rbw_data1 [LN / RBG];
   logic             rbw_v, rbw_h, rbw_x0, rbw_x1, rbw_x1d;
+  logic             rw0_v, rw0_h, rw0_x0, rw0_x1, rw0_x1d;
+  logic [4:0]       rw0_ae, rw0_ao, rw0_ad;            // even banks, odd banks, the δ bank
+  logic [BW-1:0]    rw0_data, rw0_datad, rw0_data1;
   logic [BW-1:0]    rd_odd;
   assign rd_odd = jxs ? rdata1 : rdata;
   always_ff @(posedge clk) begin
-    rbw_we <= rst ? '0 : (rb_we | xw0 | xw1 | {x1d_pop, {LN{1'b0}}});
-    rbw_v  <= rvalid && run_valid && !rst;
-    rbw_x0 <= jxs && rvalid && xr0_v && !rst;
-    rbw_x1 <= rvalid1 && xr1_v && (xr1.c != 6'(LN)) && !rst;
-    rbw_x1d <= x1d_pop && !rst;
-    rbw_h  <= run_out.h;
+    rw0_we  <= rst ? '0 : (rb_we | xw0 | xw1 | {x1d_pop, {LN{1'b0}}});
+    rw0_v   <= rvalid && run_valid && !rst;
+    rw0_x0  <= jxs && rvalid && xr0_v && !rst;
+    rw0_x1  <= rvalid1 && xr1_v && (xr1.c != 6'(LN)) && !rst;
+    rw0_x1d <= x1d_pop && !rst;
+    rw0_h   <= run_out.h;
+    rw0_ae  <= !jxs ? {run_out.h, d_q} : xa0;
+    rw0_ao  <= !jxs ? {run_out.h, d_q} : xa1;
+    rw0_ad  <= !jxs ? {run_out.h, d_q} : !xw0[LN] ? x1d_a : xa0;
+    rw0_data  <= rdata;
+    rw0_datad <= (jxs && !xw0[LN]) ? x1d_w : rdata;   // the δ bank's
+    rw0_data1 <= rd_odd;
+  end
+  always_ff @(posedge clk) begin
+    rbw_we  <= rst ? '0 : rw0_we;
+    rbw_v   <= rw0_v && !rst;
+    rbw_x0  <= rw0_x0 && !rst;
+    rbw_x1  <= rw0_x1 && !rst;
+    rbw_x1d <= rw0_x1d && !rst;
+    rbw_h   <= rw0_h;
     for (int c = 0; c <= LN; c++)
-      rbw_addr[c] <= !jxs ? {run_out.h, d_q} : (c < LN && c % 2 == 1) ? xa1 :
-                     (c == LN && !xw0[LN]) ? x1d_a : xa0;
-    for (int g = 0; g < LN / RBG; g++) rbw_data[g] <= rdata;
-    rbw_data[LN / RBG] <= (jxs && !xw0[LN]) ? x1d_w : rdata;   // the δ bank's
-    for (int g = 0; g < LN / RBG; g++)  rbw_data1[g] <= rd_odd;
+      rbw_addr[c] <= (c == LN) ? rw0_ad : (c % 2 == 1) ? rw0_ao : rw0_ae;
+    for (int g = 0; g < LN / RBG; g++) rbw_data[g] <= rw0_data;
+    rbw_data[LN / RBG] <= rw0_datad;
+    for (int g = 0; g < LN / RBG; g++)  rbw_data1[g] <= rw0_data1;
   end
 
   // the x stream's landed beats per port (running counts: a beat counts from

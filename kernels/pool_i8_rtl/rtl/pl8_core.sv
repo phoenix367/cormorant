@@ -357,14 +357,15 @@ module pl8_core
   // for every unit to be idle, so the units read those registers directly;
   // the rows and the decoded flags are registered here (stable from T_SEQ on).
   logic [31:0] j_rows;
+  logic [31:0] rows_t;                     // the last input row any output row needs (signed)
   logic        j_gw2, j_prefetch, j_cip, j_i8, j_xoff, j_yoff;
   logic [4:0]  j_ash;
   mode_t       j_mode;
   always_ff @(posedge clk) begin
+    // its terms are stable from T_DIV on: the sum registered on its own (INT8_PLAN §11.12)
+    if (tstate == T_PB) rows_t <= ohs + reach_h - q_pt;
     if (tstate == T_PB && ci == 4'd7) begin
-      logic [31:0] t;
-      t = ohs + reach_h - q_pt;            // the last input row any output row needs (signed)
-      j_rows     <= t[31] ? 32'd0 : ((t >= q_in_h) ? q_in_h : t + 32'd1);
+      j_rows     <= rows_t[31] ? 32'd0 : ((rows_t >= q_in_h) ? q_in_h : rows_t + 32'd1);
       j_gw2      <= (q_sw[2:0] != 3'd0);
       j_prefetch <= (reach_h + 32'd1 + q_sh <= 32'(LBR));
       j_cip      <= (q_cip != '0);

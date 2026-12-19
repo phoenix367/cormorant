@@ -328,11 +328,17 @@ module cv8_drain
     for (int m = 0; m < TM; m++) bd4[m] <= jyc ? pmd3 : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
     if (fr_d[4].v) bd_hold <= bd4;
   end
+  // d_hold's enable: fr_d[4].v, a copy per two channels (it reaches TM x ACW
+  // flip-flops; INT8_PLAN §11.12)
+  (* keep = "true" *) logic hv [TM / 2];
+  always_ff @(posedge clk)
+    for (int k = 0; k < TM / 2; k++) hv[k] <= !rst && fr_d[3].v;
   always_ff @(posedge clk) begin
-    for (int m = 0; m < TM; m++)
+    for (int m = 0; m < TM; m++) begin
       d_rq[m * ACW +: ACW] <= (jpr && m < TM / 2) ? d_rdata[2 * m * ACW +: ACW] : d_rdata[m * ACW +: ACW];
+      if (hv[m / 2]) d_hold[m * ACW +: ACW] <= d_rq[m * ACW +: ACW];
+    end
     if (fr_d[4].v) begin
-      d_hold  <= d_rq;
       sh_hold <= sh_d[4];
       fr_hold <= fr_d[4];
     end

@@ -121,6 +121,21 @@ module vo8_ctrl_s_axi (
 
 
 
+  // The argument registers take a write one cycle later, from a second copy of it
+  // (INT8_PLAN §11.12: they sit by the units that read them, far from the AXI-Lite
+  // port).  A write takes at least three cycles (AW, W, B), so this update lands
+  // before the next write's — ap_start's among them.
+  logic        w_hs2;
+  logic [7:0]  waddr2;
+  logic [31:0] wdata2;
+  logic [3:0]  wstrb2;
+  always_ff @(posedge clk) begin
+    w_hs2  <= w_hs && !rst;
+    waddr2 <= waddr;
+    wdata2 <= wdata_q;
+    wstrb2 <= wstrb_q;
+  end
+
   // Control / status -------------------------------------------------------------
   logic       int_ap_start, int_task_done, int_ap_idle, int_ap_ready;
   logic       int_auto_restart, auto_restart_status, int_gie, int_irq;
@@ -180,31 +195,31 @@ module vo8_ctrl_s_axi (
       if (int_ier[1] && ap_ready)                   int_isr[1] <= 1'b1;
       else if (w_hs && waddr == A_ISR && wstrb_q[0])  int_isr[1] <= int_isr[1] ^ wdata_q[1];
 
-      if (w_hs) begin
-        case (waddr)
-          A_A0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) a[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_A1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) a[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_B0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) b[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_B1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) b[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_C0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) c[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_C1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) c[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SIZE: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) size[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_OP: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) op[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_OUTER: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) outer[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_AINC: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) a_inc[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_BINC: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) b_inc[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_ACT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) act[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_ALPHA: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) alpha[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SCM: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) smx_cm[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SCFG: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) smx_cfg[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SMASK: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) smx_mask[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_FMT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) fmt[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SHIFT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) shift[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_CLO: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) clip_lo[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_CHI: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) clip_hi[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_TAB0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) tab[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_TAB1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) tab[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
-          A_SPLIT: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) split[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+      if (w_hs2) begin
+        case (waddr2)
+          A_A0: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) a[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_A1: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) a[32 + 8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_B0: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) b[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_B1: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) b[32 + 8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_C0: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) c[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_C1: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) c[32 + 8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SIZE: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) size[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_OP: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) op[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_OUTER: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) outer[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_AINC: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) a_inc[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_BINC: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) b_inc[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_ACT: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) act[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_ALPHA: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) alpha[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SCM: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) smx_cm[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SCFG: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) smx_cfg[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SMASK: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) smx_mask[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_FMT: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) fmt[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SHIFT: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) shift[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_CLO: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) clip_lo[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_CHI: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) clip_hi[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_TAB0: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) tab[8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_TAB1: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) tab[32 + 8*k_ +: 8] <= wdata2[8*k_ +: 8];
+          A_SPLIT: for (int k_ = 0; k_ < 4; k_++) if (wstrb2[k_]) split[8*k_ +: 8] <= wdata2[8*k_ +: 8];
           default: ;
         endcase
       end

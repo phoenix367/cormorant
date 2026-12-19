@@ -106,12 +106,14 @@ module cv8_bias
   logic [7:0]      w_qb;                   // the bias lane pairs it writes
   logic            w_b1;                   // bank 1
   (* max_fanout = 64 *) logic [5:0] w_addr;
+  (* keep = "true" *) logic [6:0] w_baddr [8];   // {w_b1, w_addr}, a copy per bias RAM (INT8_PLAN §11.12)
   logic [63:0]     w_bias, w_bias1;        // the even / odd lane pairs' words
   logic [11:0]     w_sh;
   always_ff @(posedge clk) begin
     for (int q = 0; q < 8; q++) begin
       w_q[q]  <= rvalid && !rst && (got[2:0] == 3'(q));
       w_qb[q] <= rvalid && !rst && (jpr ? (got[1:0] == 2'(q / 2)) : (got[2:0] == 3'(q)));
+      w_baddr[q] <= got[9:3];
     end
     w_b1    <= got[9];
     w_addr  <= got[8:3];
@@ -128,7 +130,7 @@ module cv8_bias
     logic [63:0] bq;
     logic [11:0] s0, s1;
     always_ff @(posedge clk) begin
-      if (w_qb[q]) bmem[{w_b1, w_addr}] <= (q % 2 == 1) ? w_bias1 : w_bias;
+      if (w_qb[q]) bmem[w_baddr[q]] <= (q % 2 == 1) ? w_bias1 : w_bias;
       bq <= bmem[tile];
     end
     cv8_lutram #(.W(12), .D(64)) u_s0 (

@@ -112,10 +112,13 @@ module ro8_fold
       k_rows   <= rows;
       k_s      <= s;
       k_rcp    <= rcp;
-      k_smask  <= (16'd1 << s) - 16'd1;
       k_g      <= 30'(({1'b0, n} + 33'd7) >> 3);
       k_clast  <= {1'b0, 3'(n - 32'd1)} + 4'd1;
     end
+
+  // 2^s - 1 from the local copy of s (INT8_PLAN §11.12): valid two cycles after start,
+  // long before the lanes' stage 8 reads it
+  always_ff @(posedge clk) k_smask <= (16'd1 << k_s) - 16'd1;
 
   // Sequencer -----------------------------------------------------------------------------
   // Row descriptor: {last row of the job, pre, delta, pstart, words, jlo, jhi}.

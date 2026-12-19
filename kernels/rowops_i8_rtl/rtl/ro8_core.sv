@@ -164,6 +164,7 @@ module ro8_core #(
   logic [1:0]  ak, bk, ck;
   logic        f_ben, f_pbc, f_pkeep, f_relu, f_ln, f_scale;
   logic        is_stream, is_norm, is_rope, is_xpose, is_tload, is_fold, known, xp_contig;
+  (* keep = "true" *) logic g_xpose, g_fold, g_tload;   // is_* for ld_g (T_CFG1)
   logic [35:0] ln_prod;                       // TRANSPOSE: L * R (T_CFG0)
   logic [31:0] lr_words;                      // TRANSPOSE: words of a tile's contiguous run
   logic [3:0]  lr_tail;
@@ -438,19 +439,26 @@ module ro8_core #(
       gb_words  <= is_rope ? 32'(j_aux[11:1]) : wb;
       gp_words  <= f_pbc ? 32'd1 : j_n;
     end
+    // the op's class, copied for the geometry registers (ld_g, the cycle after T_CFG1):
+    // is_* reach every unit (INT8_PLAN §11.12)
+    if (tstate == T_CFG1) begin
+      g_xpose <= is_xpose;
+      g_fold  <= is_fold;
+      g_tload <= is_tload;
+    end
     if (ld_g) begin
-      if (is_xpose) begin
+      if (g_xpose) begin
         // A: blocks / tiles / the tile's R rows at b_s1; C: one run of L*R elements per
         // tile (contiguous granules), or nothing (the transposer's own bursts)
         ga <= mk_geom(go, j_a, j_bs1, 32'(j_aux[3:0]), j_as2, j_blocks, wa, ta, 32'd0, 32'hFFFFFFFF,
                       j_rows, j_as1);
         gc <= mk_geom(go && xp_contig, j_c, j_cs1, j_rows, j_cs2, j_blocks, lr_words, lr_tail,
                       32'd0, 32'hFFFFFFFF);
-      end else if (is_fold) begin
+      end else if (g_fold) begin
         // the read runs and the write bursts come from ro8_fold (external)
         ga <= mk_geom(1'b0, j_a, 32'd0, 32'd1, 32'd0, 32'd1, 32'd1, 4'd8, 32'd0, 32'hFFFFFFFF);
         gc <= '0;
-      end else if (is_tload) begin
+      end else if (g_tload) begin
         // the table image: rows of A words (its kinds int32), no B, no C
         ga <= mk_geom(go, j_a, j_as1, j_rows, j_as2, j_blocks, wa, ta, 32'd0, 32'hFFFFFFFF);
         gc <= '0;
@@ -459,7 +467,7 @@ module ro8_core #(
       gc <= mk_geom(go, j_c, j_cs1, j_rows, j_cs2, j_blocks, wc, tc, 32'd0, 32'hFFFFFFFF);
       end
       // no stream B in TRANSPOSE, FOLD and TLOAD (not the previous job's)
-      gb_en <= go && f_ben && !is_xpose && !is_fold && !is_tload;
+      gb_en <= go && f_ben && !g_xpose && !g_fold && !g_tload;
     end
   end
 
