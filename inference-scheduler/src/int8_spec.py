@@ -320,6 +320,117 @@ def matmul_w8a16(x16, f_x: int, wq, f_w, bias_acc=None,
     return wrap(acc, acc_bits), f_x + np.asarray(f_w, dtype=np.int64)
 
 
+# ------------------------------------------------------------------ blocked conv weights (P4's int8 A)
+# ConvKernel8's fmt b6 (doc/kernels/CONV_I8_RTL_KERNEL.md; INT8_PLAN §11.11): the conv weights
+# int8 and blocked like an activation — in P4's roles (matmul_conv8: C[N][M] = A[N][K] B[K][M], A
+# the conv weights) a linear's int8 input blocked along K.  An output channel's weight row, in
+# the layout [ic_tiles][kh][kw][16], is cut into blocks of BLOCK = 32 consecutive bytes (two
+# 16-byte words), each with its shift d in [0, DELTA_MAX] (a δ plane of one byte per block,
+# [out_ch][wblk_blocks]); P4's A row-major [N][K] (K % (16 kw) == 0) is that layout, so its
+# blocks are 32 consecutive k: the δ plane [N][ceil(K / 32)] of a blocked activation.
+#
+# The block sum enters the accumulator shifted by DELTA_MAX - d, as x's does: each 16-term chain
+# sum by (7 - δx) + (7 - δw), 0..14, so the accumulator is at f_x + f_w + 2 DELTA_MAX.  An
+# element -128 is read as -127 (wblk_operand: the packed pair takes weights in [-127, 127]).
+# Headroom: |x'| <= 128 * 2^7 and |w'| <= 127 * 2^7, so a K of WBLK_K_SAFE or less never wraps the
+# 40-bit accumulator; above it the bound of the actual weights decides (ablk_acc_bound).
+WBLK_K_SAFE = 2048               # K * 127 * 128 * 2^14 < 2^39 for K <= 2064: no K below wraps
+
+
+def wblk_operand(q) -> np.ndarray:
+    """A blocked int8 conv weight (P4's int8 A) as ConvKernel8 reads it: -128 as -127 (int64), the
+    packed pair's [-127, 127]; a producer that writes [-127, 127] (block_round(..., lo=-127)) is read
+    as written."""
+    return np.maximum(np.asarray(q, dtype=np.int64), W8_LO)
+
+
+def wblk_blocks(ic: int, kh: int, kw: int) -> int:
+    """The blocks of a blocked conv weight's row (its δ bytes a channel): the layout's
+    ic_tiles * kh * kw words of 16 lanes in pairs, ceil(ic_tiles * kh * kw / 2).  P4 (1 x kw, K =
+    ic * kw a multiple of 16 kw): ceil(K / 32)."""
+    return (-(-ic // 16) * kh * kw + 1) // 2
+
+
+def wblk_block_index(ic: int, kh: int, kw: int) -> np.ndarray:
+    """[ic, kh, kw]: the block of weight (c, khi, kwi) in its channel's row — its layout word
+    (c // 16) kh kw + khi kw + kwi, halved (two words a block)."""
+    c = np.arange(ic)[:, None, None]
+    khi = np.arange(kh)[None, :, None]
+    kwi = np.arange(kw)[None, None, :]
+    return ((c // 16) * kh * kw + khi * kw + kwi) >> 1
+
+
+def matmul_wblk(xq, f_x: int, xd, wq, f_w, wd, block: int = BLOCK, dmax: int = DELTA_MAX,
+                bias_acc=None, acc_bits: int = ACC_BITS) -> Tuple[np.ndarray, np.ndarray]:
+    """ConvKernel8 with blocked conv weights (fmt b6) over an im2col: y[..., n] = sum_k x'[..., k]
+    w'[k, n], the 40-bit accumulator (wraps) seeded with bias_acc [N].
+
+    x' = xq * 2^(dmax - d) as in ``matmul`` (xd [..., K / block]: x's blocks of ``block``
+    consecutive k, or a scalar for a static x: 0 is x * 2^dmax); w' = wblk_operand(wq) *
+    2^(dmax - wd) with wd [K, N] (broadcastable) the shift of each weight's block — P4's A blocked
+    along K: ``np.repeat(ad.T, block, axis=0)[:K]``; a conv's: its channel's δ row at
+    ``wblk_block_index``.  Returns (acc [..., N], g [N]): value = acc * 2^-g, g = f_x + f_w + 2 dmax."""
+    xq = np.asarray(xq, dtype=np.int64)
+    wq = wblk_operand(wq)
+    K = xq.shape[-1]
+    if wq.shape[0] != K:
+        raise ValueError(f"K mismatch: x {K}, w {wq.shape[0]}")
+    wd = np.broadcast_to(np.asarray(wd, dtype=np.int64), wq.shape)
+    if np.any((wd < 0) | (wd > dmax)):
+        raise ValueError(f"a weight block shift outside [0, {dmax}]")
+    if np.ndim(xd) == 0:
+        xs = xq << (dmax - int(xd))
+    else:
+        if K % block:
+            raise ValueError(f"K = {K} is not a multiple of the block {block}")
+        xd = np.broadcast_to(np.asarray(xd, dtype=np.int64), xq.shape[:-1] + (K // block,))
+        xs = xq * (np.int64(1) << np.repeat(dmax - xd, block, axis=-1))
+    ws = wq << (dmax - wd)
+    # |x' w'| < 2^(15 + 2 dmax) and K < 2^(52 - 15 - 2 dmax): every partial sum exact in float64
+    if K >= 1 << (52 - 15 - 2 * dmax):
+        raise ValueError(f"K = {K}: the exact float64 evaluation needs K * 2^(15 + 2 dmax) < 2^53")
+    acc = np.rint(xs.astype(np.float64) @ ws.astype(np.float64)).astype(np.int64)
+    if bias_acc is not None:
+        acc = acc + np.asarray(bias_acc, dtype=np.int64)
+    return wrap(acc, acc_bits), f_x + np.asarray(f_w, dtype=np.int64) + 2 * dmax
+
+
+def matmul_ablk(aq, f_a: int, ad, wq, f_w, block: int = BLOCK, dmax: int = DELTA_MAX,
+                bias_acc=None, acc_bits: int = ACC_BITS) -> Tuple[np.ndarray, np.ndarray]:
+    """P4 with an int8 blocked A (ConvKernel8 fmt b6): C = A B for A [..., N, K] int8 blocked along
+    K at f_a (ad [..., N, ceil(K / block)], a short last block allowed), read by wblk_operand, and B
+    = wq [K, M] int8 at the per-column exponents f_w — each output column at its own exponent, as
+    ``matmul`` with A as x.  Returns (acc, g): value = acc * 2^-g, g = f_a + dmax + f_w.
+
+    The kernel computes it in the swapped roles (A the conv weights with their δ plane ad, B's image
+    x blocked by feature: δ_j = dmax - (S - sh_j)) at one record shift S + dmax (S = max_j sh_j,
+    sh_j = g_j - f_out_j): its accumulator is this one's times 2^(dmax - δ_j)
+    (``matmul_wblk``), so its outputs are requant(acc, g, f_out) exactly while that accumulator
+    stays within 40 bits (``ablk_acc_bound``)."""
+    aq = wblk_operand(aq)
+    K = aq.shape[-1]
+    nb = -(-K // block)
+    ad = np.asarray(ad, dtype=np.int64)
+    if ad.shape[-1] != nb:
+        raise ValueError(f"ad has {ad.shape[-1]} blocks, K = {K} needs {nb}")
+    kp = nb * block                                   # a short last block: zeros past K
+    if kp != K:
+        aq = np.concatenate([aq, np.zeros(aq.shape[:-1] + (kp - K,), np.int64)], axis=-1)
+        wq = np.concatenate([np.asarray(wq, np.int64), np.zeros((kp - K,) + np.shape(wq)[1:], np.int64)])
+    return matmul(aq, f_a, ad, wq, f_w, block, dmax, bias_acc, acc_bits)
+
+
+def ablk_acc_bound(wq, delta=None, dmax: int = DELTA_MAX) -> np.ndarray:
+    """The largest |accumulator| (before the bias) of P4's ConvKernel8 call with an int8 blocked A
+    (fmt b6) over the int8 weights wq [K, M] of B, per output column: every element of A at
+    +-127 with d = 0 (2^dmax), B' = wq * 2^(dmax - delta_j) (delta [M]: x's δ per feature; None:
+    0, the largest).  The call is exact (no 40-bit wrap) when bound + |bias| < 2^(ACC_BITS - 1);
+    K <= WBLK_K_SAFE always is."""
+    wq = np.asarray(wq, dtype=np.int64)
+    d = np.zeros(wq.shape[1], np.int64) if delta is None else np.asarray(delta, dtype=np.int64)
+    return W8_HI * (np.abs(wq).sum(axis=0) << (2 * dmax - d))
+
+
 def bias_raw(bias, g) -> np.ndarray:
     """a float bias at the accumulator's per-channel exponents g (rne)."""
     return rne_float(np.asarray(bias, dtype=np.float64) * np.exp2(np.asarray(g, dtype=np.float64)))

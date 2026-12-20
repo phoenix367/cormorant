@@ -63,6 +63,8 @@ g.REGS = [
     ("xpad",         0xE8, 32, ("A_XPAD",)),
     ("d",            0xF0, 64, ("A_D0", "A_D1")),
     ("dy",           0xF8, 64, ("A_DY0", "A_DY1")),
+    # blocked int8 conv weights' δ plane (fmt b6, INT8_PLAN §11.11): past 0xFF, a 9-bit map
+    ("wd",           0x100, 64, ("A_WD0", "A_WD1")),
 ]
 
 if __name__ == "__main__":

@@ -21,6 +21,17 @@
 // into its planes (w16_planes: hi = w[15:8] + w[7], lo = w[7:0], both in
 // [-127, 127]); the position's two beats become its two entries, the high
 // plane, then the low one — still one entry per beat.
+//
+// Blocked int8 weights (fmt b6, doc/plans/INT8_PLAN.md §11.11, int8_spec.matmul_wblk):
+// a channel's row is in blocks of two words, a δ byte each in the plane at wd
+// ([out_ch][wnb]).  A run's words w..w + len - 1 of the row (w = 2 n_pos per lane
+// tile) take the bytes w / 2 .. (w + len - 1) / 2 of its δ row: n_pos (a lone
+// tile ceil(n_pos / 2)) bytes, in one or two 16-byte words (n_pos <= WB_MAXPOS).
+// Each run is a δ burst (one or two beats; two one-beat bursts across 4 KiB),
+// then its weight burst; the δ beats' low three bits of each byte are held, and
+// each weight beat b of the run goes into the FIFO with its block's code 7 - δ
+// (byte b / 2 of the run) beside its lanes, -128 read as -127 (wblk_operand).
+// Up to WB_OUTS bursts are in flight (a run is two).  Other jobs push code 0.
 // ---------------------------------------------------------------------------
 module cv8_wload
   import cv8_pkg::*;
@@ -44,13 +55,14 @@ module cv8_wload
 
   output logic          wv_valid,
   input  logic          wv_ready,
-  output logic [TIC*WLW-1:0] wv_data,
+  output logic [TIC*WLW+WCW-1:0] wv_data,  // 16 int8 lanes, their block's code (blocked weights)
 
   output logic          idle
 );
   localparam int FD = 512;                 // vector FIFO depth
   localparam int FW = $clog2(FD) + 1;
-  localparam int OW = $clog2(W_OUTS) + 1;
+  localparam int OW = $clog2(WB_OUTS) + 1;
+  localparam int VW = TIC * WLW + WCW;     // a vector FIFO entry: the lanes and the block code
 
   // a standard run (one beat per kernel position, two with int16 weights, for
   // each of a lane tile's two tiles) is one burst unless it crosses 4 KiB
@@ -66,7 +78,13 @@ module cv8_wload
   logic [7:0]  s_len;                      // beats per run (<= 2 * MAXWIN) = FIFO entries
   logic        s_second;                   // the run's second burst (4 KiB split) is next
   logic [FW-1:0] credit;                   // FIFO entries not reserved
-  logic [OW-1:0] outs;
+  logic [OW-1:0] outs, outs_max;
+  // blocked weights: the run's δ burst comes first
+  logic        jwb;                        // the job's weights are blocked (stable while it runs)
+  logic        s_dph;                      // the run's δ burst is next
+  logic        s_dsec;                     // its second word (the 4 KiB split) is next
+  logic [WA+3:0] s_dbyte;                  // byte address of run s_r's δ bytes
+  logic [4:0]  s_dlen;                     // δ bytes per run: ceil(s_len / 2) <= WB_MAXPOS
 
   // the sweep's descriptor through a register first (sq): the FIFO's read
   // reaches only it, the address arithmetic starts from it a cycle later
@@ -91,9 +109,17 @@ module cv8_wload
     end
   end
 
-  logic rq_in_ready, issue;
-  assign issue = s_act && (!arvalid || arready) && (outs != OW'(W_OUTS)) &&
-                 (s_second || (rq_in_ready && credit >= FW'(s_len)));
+  // a run's first burst reserves its FIFO entries and enters the run queue: its
+  // weight burst, or with blocked weights its δ burst
+  logic rq_in_ready, issue, r_first;
+  logic [4:0] d_end;                       // the δ run's last byte from the word's start
+  logic       d_two, d_split;              // it takes two words; across 4 KiB
+  assign r_first = jwb ? (s_dph && !s_dsec) : !s_second;
+  assign issue   = s_act && (!arvalid || arready) && (outs != outs_max) &&
+                   (!r_first || (rq_in_ready && credit >= FW'(s_len)));
+  assign d_end   = {1'b0, s_dbyte[3:0]} + s_dlen - 5'd1;
+  assign d_two   = d_end[4];
+  assign d_split = d_two && (s_dbyte[11:4] == 8'hFF);
 
   logic fifo_pop;
   always_ff @(posedge clk) begin
@@ -118,46 +144,93 @@ module cv8_wload
         s_waddr  <= j.w_w + WA'(sq.w_off);
         s_stride <= j.dwm ? {9'b0, j.dw_words} : j.per_m_words;
         s_len    <= j.dwm ? {4'b0, j.dw_words} : (sq.ch_valid > 6'(TIC)) ? {j.wpos, 1'b0} : {1'b0, j.wpos};
+        s_dph    <= jwb;
+        s_dsec   <= 1'b0;
+        s_dbyte  <= {j.wd_w, 4'b0} + (WA+4)'(sq.wd_off);
+        // (int8 weights: wpos = n_pos <= WB_MAXPOS inside the contract)
+        s_dlen   <= (sq.ch_valid > 6'(TIC)) ? j.wpos[4:0] : 5'((j.wpos[5:0] + 6'd1) >> 1);
       end
       if (issue) begin
         arvalid  <= 1'b1;
-        araddr   <= {{(60-WA){1'b0}}, (s_second ? s_waddr + WA'(to4k) : s_waddr), 4'b0};
-        arlen    <= b_len - 8'd1;
-        s_second <= !b_last;
-        if (b_last) begin
-          s_waddr <= s_waddr + WA'(s_stride);
-          if (s_r + 11'd1 == s_nruns) s_act <= 1'b0;
-          s_r <= s_r + 11'd1;
+        if (jwb && s_dph) begin
+          // the δ word(s): both in one burst, or one each across 4 KiB
+          araddr <= {{(60-WA){1'b0}}, s_dbyte[WA+3:4] + WA'(s_dsec), 4'b0};
+          arlen  <= (d_two && !d_split && !s_dsec) ? 8'd1 : 8'd0;
+          s_dsec <= d_split && !s_dsec;
+          s_dph  <= d_split && !s_dsec;
+        end else begin
+          araddr   <= {{(60-WA){1'b0}}, (s_second ? s_waddr + WA'(to4k) : s_waddr), 4'b0};
+          arlen    <= b_len - 8'd1;
+          s_second <= !b_last;
+          if (b_last) begin
+            s_waddr <= s_waddr + WA'(s_stride);
+            s_dbyte <= s_dbyte + (WA+4)'(j.wnb);
+            s_dph   <= jwb;
+            if (s_r + 11'd1 == s_nruns) s_act <= 1'b0;
+            s_r <= s_r + 11'd1;
+          end
         end
       end
-      credit <= credit - ((issue && !s_second) ? FW'(s_len) : '0) + (fifo_pop ? FW'(1) : '0);
+      credit <= credit - ((issue && r_first) ? FW'(s_len) : '0) + (fifo_pop ? FW'(1) : '0);
       outs   <= outs + (issue ? OW'(1) : '0) - ((rvalid && rlast) ? OW'(1) : '0);
     end
   end
 
-  // run queue: the arriving beats' runs (their lengths)
+  // run queue: the arriving beats' runs (their beats: the δ words first, nd of
+  // them, then the weight words; the δ bytes' offset in the first δ word)
   typedef struct packed {
-    logic [7:0] len;
+    logic [7:0] len;                       // nd + the weight beats
+    logic [1:0] nd;
+    logic [3:0] doff;
   } run_t;
   run_t run_in, run_out;
   logic run_valid, run_pop;
-  assign run_in = '{len: s_len};
+  assign run_in = jwb ? '{len: s_len + 8'd1 + 8'(d_two), nd: {d_two, !d_two}, doff: s_dbyte[3:0]}
+                      : '{len: s_len, nd: 2'd0, doff: 4'd0};
   logic [4:0] run_n;
   cv8_fifo #(.W($bits(run_t)), .D(16), .BRAM(1'b0)) u_run (
-    .clk, .rst, .in_valid (issue && !s_second), .in_ready (rq_in_ready),
+    .clk, .rst, .in_valid (issue && r_first), .in_ready (rq_in_ready),
     .in_data (run_in),
     .out_valid (run_valid), .out_ready (run_pop), .out_data (run_out), .count (run_n)
   );
 
   // ---- data: beats to entries ----------------------------------------------------------
   logic [7:0]    d_b;                      // beat within the run
+  logic          d_dbeat;                  // this beat is one of the run's δ words
   assign rready  = 1'b1;
   assign run_pop = rvalid && run_valid && (d_b + 8'd1 == run_out.len);
+  assign d_dbeat = (d_b < {6'b0, run_out.nd});
 
   always_ff @(posedge clk) begin
     if (rst) d_b <= '0;
     else if (rvalid) d_b <= run_pop ? 8'd0 : d_b + 8'd1;
   end
+
+  // blocked weights: the δ words' low three bits a byte (word 0 then 1), the
+  // position of the current weight pair's byte in them (from the run's offset,
+  // one up every second weight beat), its code 7 - δ
+  logic [2*EB*3-1:0] dwin;
+  logic [4:0]    d_ix;
+  logic          d_odd;
+  logic [2:0]    d_dl;
+  always_ff @(posedge clk) begin
+    if (rvalid && d_dbeat)
+      for (int i = 0; i < EB; i++) dwin[(EB * int'(d_b[0]) + i) * 3 +: 3] <= rdata[8 * i +: 3];
+    if (rvalid && d_b == 8'd0) begin
+      d_ix  <= {1'b0, run_out.doff};
+      d_odd <= 1'b0;
+    end else if (rvalid && !d_dbeat) begin
+      d_odd <= !d_odd;
+      if (d_odd) d_ix <= d_ix + 5'd1;
+    end
+  end
+  assign d_dl = dwin[d_ix * 3 +: 3];
+
+  // -128 read as -127 (blocked weights: the packed pair's range)
+  logic [TIC*WLW-1:0] rd_wb;
+  always_comb
+    for (int i = 0; i < TIC; i++)
+      rd_wb[WLW * i +: WLW] = rdata[WLW * i +: WLW] | {7'b0, rdata[WLW * i +: WLW] == 8'h80};
 
   // the beat through a register into the FIFO: the credits reserved its room
   // when the run was requested.  int16 weights: a position's first beat (d_b
@@ -189,22 +262,25 @@ module cv8_wload
   end
 
   logic          push_q;
-  logic [TIC*WLW-1:0] push_data_q;
+  logic [VW-1:0] push_data_q;
   always_ff @(posedge clk) begin
     jw16 <= j.w16;
+    jwb  <= j.wblk;
+    outs_max <= j.wblk ? OW'(WB_OUTS) : OW'(W_OUTS);
     if (rst) begin
       push_q  <= 1'b0;
       lo_pend <= 1'b0;
     end else if (!jw16) begin
-      push_q  <= rvalid;
+      push_q  <= rvalid && !d_dbeat;
       lo_pend <= 1'b0;
     end else begin
       push_q  <= (rvalid && d_b[0]) || lo_pend;
       lo_pend <= rvalid && d_b[0];
     end
-    if (!jw16) push_data_q <= rdata;
-    else if (rvalid && d_b[0]) push_data_q <= {bh, hold_hi};
-    else                        push_data_q <= lo_q;
+    if (jwb)        push_data_q <= {~d_dl, rd_wb};
+    else if (!jw16) push_data_q <= {3'b0, rdata};
+    else if (rvalid && d_b[0]) push_data_q <= {3'b0, bh, hold_hi};
+    else                        push_data_q <= {3'b0, lo_q};
     if (rvalid && !d_b[0]) begin
       hold_hi <= bh;
       hold_lo <= bl;
@@ -214,7 +290,7 @@ module cv8_wload
 
   logic fifo_in_ready;
   logic [FW-1:0] fifo_n;
-  cv8_fifo #(.W(TIC * WLW), .D(FD), .BRAM(1'b1)) u_vf (
+  cv8_fifo #(.W(VW), .D(FD), .BRAM(1'b1)) u_vf (
     .clk, .rst, .in_valid (push_q), .in_ready (fifo_in_ready), .in_data (push_data_q),
     .out_valid (wv_valid), .out_ready (wv_ready), .out_data (wv_data), .count (fifo_n)
   );

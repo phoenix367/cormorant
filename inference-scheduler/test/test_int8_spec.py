@@ -292,6 +292,78 @@ class TestW8A16(unittest.TestCase):
         self.assertEqual(int(acc[0, 0]), int(xs.sum()))
 
 
+class TestBlockedWeights(unittest.TestCase):
+    """ConvKernel8's blocked int8 conv weights (fmt b6, INT8_PLAN §11.11): P4's int8 A blocked
+    along K, the kernel's arithmetic and the linear's equal to the exact dyadic product."""
+
+    def test_operand_and_layout(self):
+        np.testing.assert_array_equal(s8.wblk_operand([-128, -127, 0, 127]), [-127, -127, 0, 127])
+        # P4 (kh = 1, K = ic kw a multiple of 16 kw): weight (c, 0, t) is k = (c // 16) 16 kw +
+        # 16 t + c % 16, and a row's blocks are 32 consecutive k
+        for kw in (1, 2, 4):
+            for n in (1, 2, 3, 5):
+                K = 16 * kw * n
+                ic = K // kw
+                c = np.arange(ic)[:, None]
+                t = np.arange(kw)[None, :]
+                k = (c // 16) * 16 * kw + 16 * t + c % 16
+                np.testing.assert_array_equal(s8.wblk_block_index(ic, 1, kw)[:, 0, :], k // 32)
+                self.assertEqual(s8.wblk_blocks(ic, 1, kw), -(-K // 32))
+        self.assertEqual(s8.wblk_blocks(40, 3, 3), (3 * 9 + 1) // 2)     # a conv: 27 words
+
+    def test_kernel_arithmetic_exact(self):
+        rng = np.random.default_rng(31)
+        K, M, N = 96, 5, 7
+        xq = rng.integers(-128, 128, size=(M, K))
+        xd = rng.integers(0, 8, size=(M, K // 32))
+        wq = rng.integers(-128, 128, size=(K, N))
+        wd = np.repeat(rng.integers(0, 8, size=(K // 32, N)), 32, axis=0)
+        f_w = rng.integers(2, 6, size=N)
+        acc, g = s8.matmul_wblk(xq, 3, xd, wq, f_w, wd)
+        np.testing.assert_array_equal(g, 3 + f_w + 2 * s8.DELTA_MAX)
+        xv = xq * np.exp2(-(3 + np.repeat(xd, 32, axis=1)))
+        wv = s8.wblk_operand(wq) * np.exp2(-(f_w[None, :] + wd))
+        np.testing.assert_array_equal(acc * np.exp2(-g), xv @ wv)     # exact in double (< 2^53)
+        acc0, _ = s8.matmul_wblk(xq, 3, 0, wq, f_w, 0)                 # static x, unshifted weights
+        np.testing.assert_array_equal(acc0, (xq @ s8.wblk_operand(wq)) << (2 * s8.DELTA_MAX))
+        with self.assertRaises(ValueError):
+            s8.matmul_wblk(xq, 3, xd, wq, f_w, s8.DELTA_MAX + 1)
+
+    def test_linear_exact(self):
+        rng = np.random.default_rng(32)
+        for K in (96, 80):                                   # 80: a short last block
+            nb = -(-K // 32)
+            af = rng.standard_normal((6, nb * 32)) * np.exp2(rng.integers(-5, 2, size=(6, nb)).repeat(32, 1))
+            af[:, K:] = 0.0
+            f_a = s8.base_exponent(float(np.abs(af).max()))
+            aq, ad = s8.block_round_float(af, f_a)
+            aq = aq[:, :K]
+            aq[rng.random(aq.shape) < 0.05] = -128            # read as -127
+            bq, f_w = s8.encode_weights(rng.standard_normal((K, 9)) * 0.05, axis=1)
+            acc, g = s8.matmul_ablk(aq, f_a, ad, bq, f_w)
+            np.testing.assert_array_equal(g, f_a + s8.DELTA_MAX + f_w)
+            av = s8.wblk_operand(aq) * np.exp2(-(f_a + np.repeat(ad, 32, axis=1)[:, :K]))
+            np.testing.assert_array_equal(acc * np.exp2(-g), av @ (bq * np.exp2(-f_w)))
+
+    def test_acc_bound(self):
+        """ablk_acc_bound bounds the kernel's accumulator in P4's swapped roles (A the conv
+        weights, B's image x at δ_j a column) and the worst A reaches it: every element +-127
+        with its weight's sign, d = 0."""
+        rng = np.random.default_rng(33)
+        K, M = 64, 6
+        bq = rng.integers(-127, 128, size=(K, M))
+        delta = rng.integers(0, 8, size=M)
+        bound = s8.ablk_acc_bound(bq, delta)
+        xd = np.repeat(delta[:, None], K // 32, axis=1)      # x's rows: B's columns, at δ_j
+        worst = np.where(bq >= 0, 127, -127).T                # A's row j: the worst for column j
+        acc, _ = s8.matmul_wblk(bq.T, 0, xd, worst.T, 0, 0)
+        np.testing.assert_array_equal(np.diag(acc), bound)
+        aq = rng.integers(-128, 128, size=(M, K))
+        acc, _ = s8.matmul_wblk(bq.T, 0, xd, aq.T, 0, rng.integers(0, 8, size=(K, M)))
+        self.assertTrue((np.abs(acc) <= bound[:, None]).all())
+        self.assertLess(s8.WBLK_K_SAFE * 127 * 128 << (2 * s8.DELTA_MAX), 1 << (s8.ACC_BITS - 1))
+
+
 class TestPackedPair(unittest.TestCase):
 
     def test_chain_bound(self):

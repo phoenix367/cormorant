@@ -10,7 +10,9 @@ their layout — or int16 weights, fmt b5, INT8_PLAN §11.5 — the per-channel 
 records) and y as int8_spec computes it:
 ``matmul`` / ``matmul_w8a16`` over the im2col (blocks of 32 channels per tap; int16
 weights read as ``w16_operand``),
-``requant`` per output channel — or, for a y blocked along pixels (fmt b3),
+``requant`` per output channel (blocked int8 weights, fmt b6, INT8_PLAN §11.11:
+``matmul_wblk``, their δ plane in wd.hex [out_ch][wblk_blocks]) — or, for a y blocked
+along pixels (fmt b3),
 ``requant_blocked`` over each channel's pixels, its block shifts in dy.hex
 ([N][out_ch][pixels / 32]; the job writes block b of a plane at dy + e / 32), or for
 a y blocked along channels (fmt b4) over each pixel's channels, dy.hex
@@ -25,7 +27,7 @@ may be short).  Manifest, one line per case:
   idx batch in_ch in_h in_w out_ch out_h out_w kh kw sh sw dh dw pt pl fmt is_dw
       y_cs y_cn y_gs xpad label
 (fmt b1:0 x 0 int8 / 1 int8 blocked / 2 int16, b2 y int16, b3 / b4 y blocked along pixels /
-channels, b5 conv weights int16; xpad the widened
+channels, b5 conv weights int16, b6 conv weights int8 blocked; xpad the widened
 padding value; y.hex holds y dense NCHW, the job writes it with the y channel
 pattern y_cs / y_cn / y_gs when they are set).
 
@@ -35,7 +37,11 @@ per pixel), the output exponent from the result's range, shift = g - f_out —
 and one is raw integers: every shift 0..39, ties, saturation.  The int16-weight
 cases (P4: an LLM linear in swapped roles, the activation the conv weight at one
 exponent) plant the operand rule's corners among the weights (saturation, a low
-byte 0x80).
+byte 0x80).  The blocked-weight cases (P4 with an int8 A: the activation blocked along K
+the conv weight) are built as P4 builds them (``build_p4a8``: the LLM weight's image as x,
+blocked by feature, one record shift S + 7) and checked in the generator against
+``matmul_ablk``, the linear's own arithmetic; the others are convs whose weight rows are
+blocked (block_round_float along the layout's rows), plus raw ones at the shifts' extremes.
 """
 import argparse
 import importlib.util
@@ -185,6 +191,16 @@ def conv_spec(c):
             # (every partial sum below K * 2^14 * 2^15 < 2^53)
             assert kh * kw * cp < 1 << 24
             wk = s8.w16_operand(wk)
+        if c.get("wblk"):
+            # blocked int8 weights: each weight's block shift from its channel's δ row
+            # (wblk_block_index: the layout's words in pairs); padded channels 0
+            bi = s8.wblk_block_index(ic, kh, kw)                           # [ic, kh, kw]
+            wdk = np.zeros((kh, kw, cp, oc), dtype=np.int64)
+            wdk[:, :, :ic] = np.asarray(c["wd"], dtype=np.int64)[:, bi].transpose(2, 3, 1, 0)
+            acc, g = s8.matmul_wblk(cols.reshape(n * oh * ow, kh * kw * cp), fx, xd,
+                                    wk.reshape(kh * kw * cp, oc), fw, wdk.reshape(kh * kw * cp, oc),
+                                    bias_acc=c["bias"])
+            return acc.reshape(n, oh, ow, oc).transpose(0, 3, 1, 2), g
         acc, g = s8.matmul(cols.reshape(n * oh * ow, kh * kw * cp), fx, xd,
                            wk.reshape(kh * kw * cp, oc), fw, bias_acc=c["bias"])
     return acc.reshape(n, oh, ow, oc).transpose(0, 3, 1, 2), g
@@ -192,7 +208,7 @@ def conv_spec(c):
 
 def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, dwm=False,
                xfmt=XI8B, y16=False, unsigned=False, ypat=None, raw=False, yblk=False,
-               ycblk=False, w16=False, corners=0.03, xpad=None, ow=None):
+               ycblk=False, w16=False, corners=0.03, xpad=None, ow=None, wblk=False, extremes=False):
     kh, kw = (k, k) if isinstance(k, int) else k
     sh, sw = (s, s) if isinstance(s, int) else s
     dh, dw = (d, d) if isinstance(d, int) else d
@@ -208,16 +224,28 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         ic = oc
     c = dict(label=label, n=n, ic=ic, h=h, w=w, oc=oc, kh=kh, kw=kw, sh=sh, sw=sw, dh=dh, dw=dw,
              pt=pt, pl=pl, oh=oh, ow=ow, dwm=int(dwm), xfmt=xfmt, y16=y16, xpad=0, ypat=ypat,
-             yblk=yblk, ycblk=ycblk, w16=w16)
+             yblk=yblk, ycblk=ycblk, w16=w16, wblk=wblk)
     if w16 and (dwm or xfmt == XI16 or kh * kw > 32 or unsigned):
         # (an offset x's 128 * sum(w) * 2^7 would not fit the int32 bias)
         raise ValueError(f"{label}: int16 weights need a signed int8 x, a standard conv, kh * kw <= 32")
+    if wblk and (dwm or w16 or xfmt == XI16 or kh * kw > 16 or unsigned):
+        # (an offset x's 128 * sum(w') * 2^7 would not fit the int32 bias)
+        raise ValueError(f"{label}: blocked weights need int8 ones, a signed int8 x, a standard conv, "
+                         f"kh * kw <= 16")
+    if wblk:
+        nbw = s8.wblk_blocks(ic, kh, kw)
     if xpad is not None:                       # an int8 x's padding byte, widened (raw cases)
         c["xpad"] = int(xpad)
     lo, hi = (-32768, 32767) if y16 else (-128, 127)
     taps = kh * kw * (1 if dwm else ic)
     if raw and w16:                            # full-range int16 weights, the corners planted
         c["wq"] = plant_corners(rng, rng.integers(-32768, 32768, size=(oc, ic, kh, kw)), corners)
+    elif raw and wblk:                         # [-128, 127], -128 read as -127
+        c["wq"] = rng.integers(-128, 128, size=(oc, ic, kh, kw))
+        c["wd"] = rng.integers(0, 8, size=(oc, nbw))
+        if extremes:                           # the combined shift's ends: codes 0, 7 and 14
+            c["wq"] = rng.choice(np.array([-128, -127, 127, -126, 126, 0, 1, -1]), size=c["wq"].shape)
+            c["wd"] = 7 * rng.integers(0, 2, size=(oc, nbw))
     elif raw:
         c["wq"] = rng.integers(-127, 128, size=(oc, 1 if dwm else ic, kh, kw))
     if raw:
@@ -227,8 +255,12 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
             c["x"] = rng.integers(-32768, 32768, size=(n, ic, h, w))
         else:
             c["x"] = rng.integers(-128, 128, size=(n, ic, h, w))
+            if extremes:
+                c["x"] = rng.choice(np.array([-128, 127, -127, 0]), size=c["x"].shape)
             if xfmt == XI8B:
                 c["d"] = rng.integers(0, 8, size=(n, (ic + 31) // 32, h, w))
+                if extremes:
+                    c["d"] = 7 * rng.integers(0, 2, size=c["d"].shape)
         c["bias"] = rng.integers(-2 ** 31, 2 ** 31, size=oc)
         acc, g = conv_spec(c)
         shift = np.arange(oc) % 40
@@ -243,6 +275,19 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         fw0 = s8.base_exponent(float(np.abs(wf).max())) + 8
         c["wq"] = plant_corners(rng, np.clip(s8.rne_float(wf * 2.0 ** fw0), -32768, 32767), corners)
         c["f_w"] = np.full(oc, fw0, dtype=np.int64)
+    elif wblk:
+        # an output channel's row in the layout ([ic_tiles][kh][kw][16], zero lanes past
+        # ic) blocked by 32 bytes at the channel's base exponent: block_round_float
+        nt = (ic + 15) // 16
+        row = np.zeros((oc, nt * 16, kh, kw))
+        row[:, :ic] = wf
+        row = row.reshape(oc, nt, 16, kh, kw).transpose(0, 1, 3, 4, 2).reshape(oc, -1)
+        row = np.concatenate([row, np.zeros((oc, nbw * 32 - row.shape[1]))], axis=1)
+        c["f_w"] = np.array([s8.base_exponent(float(np.abs(r).max())) for r in row], dtype=np.int64)
+        q, dd = s8.block_round_float(row * np.exp2(c["f_w"] - c["f_w"].max())[:, None], int(c["f_w"].max()))
+        q = q[:, :nt * 16 * kh * kw].reshape(oc, nt, kh, kw, 16).transpose(0, 1, 4, 2, 3)
+        c["wq"] = q.reshape(oc, nt * 16, kh, kw)[:, :ic]
+        c["wd"] = dd                                                    # [oc, nbw]
     else:
         c["wq"], c["f_w"] = s8.encode_weights(wf.reshape(oc, -1), axis=0)
         c["wq"] = c["wq"].reshape(wf.shape)
@@ -277,7 +322,8 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
             c["x"] = np.clip(s8.rne_float(xf * 2.0 ** c["f_x"]), -128, 127)
             xv = c["x"] * 2.0 ** -c["f_x"]
     # the float output, for the output exponent; a float bias at the accumulator's grid
-    g0 = c["f_x"] + (0 if xfmt == XI16 else s8.DELTA_MAX) + np.asarray(c["f_w"], dtype=np.int64)
+    g0 = c["f_x"] + (0 if xfmt == XI16 else s8.DELTA_MAX) + np.asarray(c["f_w"], dtype=np.int64) + \
+        (s8.DELTA_MAX if wblk else 0)
     bf = rng.standard_normal(oc) * 0.2
     c["bias"] = s8.bias_raw(bf, g0) + off
     c["shift"] = np.zeros(oc, dtype=np.int64)
@@ -308,6 +354,68 @@ def build_case(rng, label, n=1, ic=16, h=8, w=8, oc=16, k=3, s=1, d=1, p=None, d
         c["y"], c["dy"] = q.reshape(n, oc, oh, ow), dd
         return c
     c["y"] = s8.requant(acc, np.asarray(g)[None, :, None, None], f_out, lo, hi)
+    return c
+
+
+def build_p4a8(rng, label, K, N, M, kw, out_w=32, y16=True, plant=0.01):
+    """P4 with an int8 A (fmt b6, INT8_PLAN §11.11): C[N][M] = A[N][K] B[K][M] as
+    matmul_conv8 maps it onto ConvKernel8 — A (a normed activation, blocked along K:
+    block_round_float, a few -128 planted) the conv weights, its δ plane [N][ceil(K / 32)];
+    x the image of B (an LLM weight, int8 per column: encode_weights) of kernel width kw,
+    blocked by feature (δ_j = 7 - (S - sh_j)); one record shift S + 7.  The kernel's
+    arithmetic (conv_spec: matmul_wblk) is checked here against the linear's own
+    (matmul_ablk at each column's exponent)."""
+    if K % (16 * kw) or M % out_w:
+        raise ValueError(f"{label}: K % (16 kw) and M % out_w must be 0")
+    ic, oh = K // kw, M // out_w
+    nb = -(-K // 32)
+    bf = rng.standard_normal((K, M)) / np.sqrt(K) * rng.uniform(0.3, 3.0, size=(1, M))
+    bq, fw = s8.encode_weights(bf, axis=1)                              # [K, M], f_w [M]
+    af = rng.standard_normal((N, K)) * np.exp(rng.standard_normal((N, 1)) * 0.5)
+    af[rng.random((N, K)) < 0.01] *= 12.0                               # outliers: blocks at d = 0
+    fa = s8.base_exponent(float(np.abs(af).max()))
+    ap = np.zeros((N, nb * 32))
+    ap[:, :K] = af
+    aq, ad = s8.block_round_float(ap, fa)                               # blocks of 32 along K
+    aq = aq[:, :K]
+    pos = rng.random((N, K)) < plant                                    # -128: read as -127
+    aq[pos] = -128
+    # the output exponents: the float result's, a spread of the shifts within 7 (coarser
+    # outputs where needed, as the scheduler's plan requires)
+    cf = (aq * np.exp2(-(fa + np.repeat(ad, 32, axis=1)[:, :K]))) @ (bq * np.exp2(-fw)[None, :])
+    fo = np.array([s8.base_exponent(float(v)) for v in np.abs(cf).max(axis=0)]) + (8 if y16 else 0)
+    sh = fa + fw - fo
+    S = int(sh.max())
+    sh = np.maximum(sh, S - 7)
+    fo = fa + fw - sh
+    delta = 7 - (S - sh)                                                # x's δ per feature
+    if not 0 <= S + 7 <= 39:
+        raise ValueError(f"{label}: the record shift {S + 7} is out of range")
+    # x: x[c][r][jl kw + t] = B[k][j], k = (c // 16) 16 kw + 16 t + c % 16, j = r out_w + jl
+    c_ = np.arange(ic)[:, None]
+    t_ = np.arange(kw)[None, :]
+    kk = (c_ // 16) * 16 * kw + 16 * t_ + c_ % 16                       # [ic, kw]
+    xb = bq[kk]                                                         # [ic, kw, M]
+    x = xb.reshape(ic, kw, oh, out_w).transpose(0, 2, 3, 1).reshape(1, ic, oh, out_w * kw)
+    dpix = np.repeat(delta.reshape(oh, out_w), kw, axis=1)              # [oh, in_w]
+    d = np.broadcast_to(dpix, (1, (ic + 31) // 32, oh, out_w * kw)).copy()
+    c = dict(label=label, n=1, ic=ic, h=oh, w=out_w * kw, oc=N, kh=1, kw=kw, sh=1, sw=kw, dh=1, dw=1,
+             pt=0, pl=0, oh=oh, ow=out_w, dwm=0, xfmt=XI8B, y16=y16, xpad=0, ypat=None, yblk=False,
+             ycblk=False, w16=False, wblk=True)
+    c["x"], c["d"], c["f_x"] = x, d, 0
+    c["wq"] = aq[:, kk][:, :, None, :]                                  # [N, ic, 1, kw]: A's layout
+    c["wd"], c["f_w"] = ad, np.zeros(N, dtype=np.int64)
+    c["bias"] = np.zeros(N, dtype=np.int64)
+    c["shift"] = np.full(N, S + 7, dtype=np.int64)
+    lo, hi = (-32768, 32767) if y16 else (-128, 127)
+    acc, _g = conv_spec(c)                                              # [1, N, oh, out_w]
+    c["y"] = np.clip(s8.rne_shr(acc, S + 7), lo, hi)
+    acc2, g2 = s8.matmul_ablk(aq, fa, ad, bq, fw)                       # [N, M] at g2 [M]
+    y2 = s8.requant(acc2, g2[None, :], fo[None, :], lo, hi)
+    if not np.array_equal(c["y"].reshape(N, M), y2):
+        raise AssertionError(f"{label}: the kernel's arithmetic differs from matmul_ablk")
+    if (s8.ablk_acc_bound(bq, delta) >= 1 << (s8.ACC_BITS - 1)).any():
+        raise AssertionError(f"{label}: the accumulator may wrap")
     return c
 
 
@@ -429,6 +537,27 @@ def build(rng):
                  s=(1, 2), p=0, yblk=True, w16=True))
     a(build_case(rng, "lt_gv_1x4_i8_w8_y16_oc1_ic100_owtiles", ic=100, oc=1, h=2, w=4 * 80, k=(1, 4),
                  s=(1, 4), p=0, xfmt=XI8, y16=True))
+    # blocked int8 conv weights (fmt b6, INT8_PLAN §11.11): P4's linears with an int8 A
+    # blocked along K (kw 2 and 4, the x stream with two m-tiles, m-groups, a short last
+    # block at kw 1, a lone last lane tile and a short last m-tile), convs with blocked
+    # weight rows (padding, a blocked x, stride 2, the longest window of 16 taps, a
+    # batch), and raw integers: every shift, and the combined shift's extremes (codes 0
+    # and 14 with the operands at their ends, -128 among the weights)
+    a(build_p4a8(rng, "wb_p4_1x2_k576_n48_m128_y16", K=576, N=48, M=128, kw=2))
+    a(build_p4a8(rng, "wb_p4_1x4_k384_n20_m96_y16_xs", K=384, N=20, M=96, kw=4))
+    a(build_p4a8(rng, "wb_p4_1x1_k48_n16_m64_y8_short_block", K=48, N=16, M=64, kw=1, y16=False))
+    a(build_p4a8(rng, "wb_p4_1x4_k256_n80_m64_y16_mgroups", K=256, N=80, M=64, kw=4))
+    a(build_p4a8(rng, "wb_p4_1x2_k160_n37_m96_y16_tails", K=160, N=37, M=96, kw=2))
+    a(build_case(rng, "wb_3x3_i8_pad_40_20", ic=40, oc=20, h=8, w=9, xfmt=XI8, wblk=True))
+    a(build_case(rng, "wb_3x3s2_i8b_48_24_y16", ic=48, oc=24, h=9, w=11, s=2, y16=True, wblk=True))
+    a(build_case(rng, "wb_4x4_i8b_20_16_n_pos16", ic=20, oc=16, h=8, w=9, k=4, p=(1, 2), wblk=True))
+    a(build_case(rng, "wb_batch2_1x1_i8b_72_24", n=2, ic=72, oc=24, h=4, w=6, k=1, wblk=True))
+    a(build_case(rng, "wb_raw_shifts_1x2_i8b_y16", ic=64, oc=40, h=2, w=8, k=(1, 2), s=(1, 2), p=0,
+                 y16=True, raw=True, wblk=True))
+    a(build_case(rng, "wb_raw_extremes_3x3_i8b", ic=48, oc=40, h=4, w=5, raw=True, wblk=True,
+                 extremes=True))
+    a(build_case(rng, "wb_raw_extremes_1x1_i8_y16", ic=96, oc=24, h=3, w=4, k=1, xfmt=XI8, y16=True,
+                 raw=True, wblk=True, extremes=True))
     return cs
 
 
@@ -444,7 +573,7 @@ def emit(cases):
     files = {}
     for idx, c in enumerate(cases):
         fmt = c["xfmt"] | (4 if c["y16"] else 0) | (8 if c["yblk"] else 0) | (16 if c["ycblk"] else 0) | \
-            (32 if c["w16"] else 0)
+            (32 if c["w16"] else 0) | (64 if c.get("wblk") else 0)
         xb, yb = (2 if c["xfmt"] == XI16 else 1), (2 if c["y16"] else 1)
         x = (c["x"].astype(np.int64).reshape(-1) & (0xFFFF if xb == 2 else 0xFF)).astype(
             np.uint16 if xb == 2 else np.uint8).view(np.uint8)
@@ -462,6 +591,8 @@ def emit(cases):
         files[pre + "y.hex"] = hexlines(yby)
         if c["yblk"] or c["ycblk"]:
             files[pre + "dy.hex"] = hexlines(c["dy"].astype(np.uint8).reshape(-1))
+        if c.get("wblk"):                      # the weights' δ plane [out_ch][wblk_blocks]
+            files[pre + "wd.hex"] = hexlines(np.asarray(c["wd"]).astype(np.uint8).reshape(-1))
         man.append(" ".join(str(v) for v in (
             idx, c["n"], c["ic"], c["h"], c["w"], c["oc"], c["oh"], c["ow"], c["kh"], c["kw"],
             c["sh"], c["sw"], c["dh"], c["dw"], c["pt"], c["pl"], fmt, c["dwm"], ycs, ycn, ygs,

@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 module ConvKernel8 #(
   parameter C_S_AXI_CTRL_DATA_WIDTH = 32,
-  parameter C_S_AXI_CTRL_ADDR_WIDTH = 8,
+  parameter C_S_AXI_CTRL_ADDR_WIDTH = 9,
   parameter C_M_AXI_GMEM0_ID_WIDTH = 1,
   parameter C_M_AXI_GMEM0_ADDR_WIDTH = 64,
   parameter C_M_AXI_GMEM0_DATA_WIDTH = 128,

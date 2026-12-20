@@ -110,6 +110,9 @@ facts:
     - {file: doc/build-and-test/BUILD_TARGETS.md, regex: 'CTest runs it on the (?P<conv_i8>\d+) fixtures of `int8_spec` and 200 random jobs'}
     - {file: doc/kernels/CONV_I8_RTL_KERNEL.md, regex: 'TestConvI8Rtl: (?P<conv_i8>\d+) fixtures \+ 200 random jobs'}
     - {file: doc/kernels/CONV_I8_RTL_KERNEL.md, regex: '  - the (?P<conv_i8>\d+) fixtures of `scripts/gen_fixtures.py`:'}
+    - {file: doc/build-and-test/BUILD_TARGETS.md,
+       regex: 'CTest runs the (?P<conv_i8>\d+) checked-in fixtures \(`hw/test_data/conv_i8_test_data/`\)'}
+    - {file: doc/build-and-test/TESTING.md, regex: '`TestConvI8Rtl` runs the (?P<conv_i8>\d+) checked-in fixtures from `int8_spec`'}
     # the per-kernel fixture counts that went stale in the 2.0 audit (63 / 119 / 201)
     - {file: CLAUDE.md, regex: '`TestVectorOpRtl`: the (?P<vecop>\d+) fixtures'}
     - {file: CLAUDE.md, regex: '`TestPoolRtl`: the (?P<pool>\d+) fixtures'}

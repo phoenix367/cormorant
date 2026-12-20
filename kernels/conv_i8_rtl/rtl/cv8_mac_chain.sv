@@ -12,21 +12,21 @@
 //
 //   chains:  P_h(E)  = sum_l (b1_l * 2^FIELD + b0_l) * a_l = S1_h * 2^FIELD + S0_h  (h = A, B)
 //   fields:  S0_h    = sext(P_h[FIELD-1:0]),  S1_h = sext(P_h[2*FIELD-1:FIELD]) + P_h[FIELD-1]
-//   B post k: R_k(E) = (crst ? 0 : c_k) + S_kB(E) * sh_k(E)
-//   A post k: Q_k(E) = (wfb ? Q_k(E-1) : 0) + S_kA(E) * sh_k(E) + R_k(E)
+//   B post k: R_k(E) = (crst ? 0 : c_k) + S_kB(E) * sh_kB(E)
+//   A post k: Q_k(E) = (wfb ? Q_k(E-1) : 0) + S_kA(E) * sh_kA(E) + R_k(E)
 //
 // A packed pair's fields hold 16-term sums only (19 bits: |w| <= 127, |a| <=
 // 128), so the 32 lanes are two chains whose fields are summed after the
 // split, in the accumulating stage.
 //
-// sh_0 = sh, sh_1 = shh: the one-hot 2^code of the pixel's block shift, the
-// same for both fields, or for the paired planes of an int16 weight (the low
-// plane in field 0, the high one in field 1) shh = 2^(code + 8).
-// sh is the one-hot 2^code of the pixel's block shift (int8_spec: the block
+// sh_kh (shb, shhb: chain B's fields 0 / 1; sha, shha: chain A's) is the one-hot
+// 2^code of the block shift of the instant's 16-term sum (int8_spec: the block
 // sum enters the accumulator shifted left by DELTA_MAX - δ; a W8A16 sweep's
 // high bytes by 8, its low bytes by 0; an int16 weight's high plane by
-// 15 - δ, its low plane by 7 - δ — sh up to 2^15 on the 18-bit signed B
-// port, the product within 2^34).  With weights in [-127, 127] and
+// 15 - δ, its low plane by 7 - δ; blocked weights add their block's 7 - δ to
+// x's, a code per field and chain — up to 2^15 on the 18-bit signed B port,
+// the product within 2^34).  The paired planes of an int16 weight (the low
+// plane in field 0, the high one in field 1) take field 1's at code + 8.  With weights in [-127, 127] and
 // patch lanes in [-128, 128] every product is within ±16 256, so the 16
 // products of a field fit FIELD = 19 bits (int8_spec.unpack): both sums are
 // exact.  The fields are taken apart by the accumulating DSPs' pre-adders —
@@ -40,16 +40,16 @@
 // (the pre-adder into the multiplier in one stage) and its patch lanes a cycle
 // early: its sums leave a cycle before chain A's with the weight lanes of
 // both presented together (one weight-cache read serves both halves).
-// Accumulating DSP k: its field on A / D (AREG = DREG = ADREG = 1), sh on B
-// (BREG = 2); chain B's: the seed on C (CREG, its synchronous reset zeroes it
-// unless the pixel seeds now), Z = C, W = 0; chain A's (sh a cycle later, a
-// register here): Z = PCIN (chain B's k), W = P unless the instant is a
+// Accumulating DSP k: its field on A / D (AREG = DREG = ADREG = 1), its shift on
+// B (BREG = 2); chain B's: the seed on C (CREG, its synchronous reset zeroes it
+// unless the pixel seeds now), Z = C, W = 0; chain A's (its shift a cycle later,
+// a register here): Z = PCIN (chain B's k), W = P unless the instant is a
 // window's first (OPMODEREG = 1).
 //
 // Timing (relative to the instant E):
 //   a[l]           presented at E + l (l < LH); a[LH + l] at E + l - 1
 //   b0[l], b1[l]   presented at E + (l mod LH) - 1
-//   sh, shh        presented at E + LH + 1 (chain B's sum leaves its last DSP)
+//   shb, shhb, sha, shha  presented at E + LH + 1 (chain B's sum leaves its last DSP)
 //   c0, c1, crst   presented at E + LH + 3
 //   wfb            presented at E + LH + 4
 //   p0, p1         valid at E + LH + 6 (the sum of instant E and, with wfb,
@@ -81,8 +81,10 @@ module cv8_mac_chain
   input  logic [LN-1:0][XW-1:0]   a,     // patch lanes: lane l at E + l, lane LH + l at E + l - 1
   input  logic [LN-1:0][WLW-1:0]  b0,    // channel 2j's weights: lane l at E + (l mod LH) - 1
   input  logic [LN-1:0][WLW-1:0]  b1,    // channel 2j + 1's weights: the same
-  input  logic [SHW-1:0]          sh,    // the block shift's 2^code, at E + LH + 1 (field 0)
-  input  logic [SHW-1:0]          shh,   // field 1's (sh, or the paired high plane's 2^(code + 8))
+  input  logic [SHW-1:0]          sha,   // the block shifts' 2^code at E + LH + 1: chain A's field 0,
+  input  logic [SHW-1:0]          shha,  //   chain A's field 1 (paired: the high plane's, code + 8),
+  input  logic [SHW-1:0]          shb,   //   chain B's field 0,
+  input  logic [SHW-1:0]          shhb,  //   chain B's field 1
   input  logic [ACW-1:0]          c0,    // seeds, at E + LH + 3
   input  logic [ACW-1:0]          c1,
   input  logic                    crst,  // the seeds are zero (the pixel does not seed now)
@@ -158,14 +160,14 @@ module cv8_mac_chain
     end
   end
 
-  // ---- the accumulating DSPs: field k of a chain's sum, times sh -----------------------
+  // ---- the accumulating DSPs: field k of a chain's sum, times its shift ------------------
   // Chain B's (h = 1) add the seed and feed chain A's (h = 0) through PCIN a
-  // cycle later; chain A's sum the window.  Chain A's shifts are sh a cycle
-  // later (a register here).
-  logic [SHW-1:0] sha, shha;
+  // cycle later; chain A's sum the window.  Chain A's shifts take a register
+  // here (their sums are a cycle behind chain B's).
+  logic [SHW-1:0] sha_q, shha_q;
   always_ff @(posedge clk) begin
-    sha  <= sh;
-    shha <= shh;
+    sha_q  <= sha;
+    shha_q <= shha;
   end
   logic [47:0] rb [2];                   // chain B's k: its P, chain A's k's PCIN
   logic [1:0][ACW-1:0] q;
@@ -182,12 +184,12 @@ module cv8_mac_chain
         assign fa = {{(30-FIELD){pl[h][FIELD-1]}}, pl[h][FIELD-1:0]};
         assign fd = '0;
         assign cs = c0;
-        assign sk = CB ? sh : sha;
+        assign sk = CB ? shb : sha_q;
       end else begin : g_hi
         assign fa = {29'd0, pl[h][FIELD-1]};
         assign fd = {{(27-FIELD){pl[h][2*FIELD-1]}}, pl[h][2*FIELD-1:FIELD]};
         assign cs = c1;
-        assign sk = CB ? shh : shha;
+        assign sk = CB ? shhb : shha_q;
       end
 
       if (!PRIM) begin : g_beh

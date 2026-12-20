@@ -234,8 +234,9 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
     `9bba6431cc33` and later), which every linear and P·V need (`AXI_CONV_W16` overrides).
 - **The same kernel names, lanes, AXI bases and UIO names** (MatmulKernel's left out), with
   the 8-bit drivers (`make driver_<k>_i8_rtl`).
-- **Its bitstream** (`74816554c9b2`, the kernels at 285.714 MHz: `"kernel_mhz"`, INT8_PLAN
-  §11.12; `c22ce46493a5` at 250 MHz before it) has no `bitstream_config_kv260_i8.json` in
+- **Its bitstream** (`90bf8db25adc`, the kernels at 285.714 MHz: `"kernel_mhz"`, INT8_PLAN
+  §11.12, with ConvKernel8's blocked int8 weights, §11.11 step 2; `74816554c9b2` before it,
+  `c22ce46493a5` at 250 MHz before that) has no `bitstream_config_kv260_i8.json` in
   the tree (its upload config is local) and no `perf_models/kv260_i8/`, so `--plan`
   refuses and the R5 policy uses its analytic estimates.
 

@@ -19,7 +19,8 @@
 //     bursts), ap_done / interrupt behaviour.
 // Jobs outside the contract (a window past the line buffer, kh or kw > 7, a
 // padded accumulator row past 65 536 entries; int16 weights with an int16 x,
-// depthwise or kh * kw > 32) and jobs with a zero size must write nothing (the
+// depthwise or kh * kw > 32; blocked weights with int16 ones or an int16 x,
+// depthwise or kh * kw > 16) and jobs with a zero size must write nothing (the
 // model's behaviour there is not defined, so no oracle).
 //
 // Usage:
@@ -29,7 +30,8 @@
 //       [--trace FILE]
 //   --case-file reads one --case geometry per line (17 numbers — the 16th is
 //   fmt, b1:0 x (0 int8, 1 int8 blocked, 2 int16), b2 y int16, b3 / b4 y
-//   blocked along pixels / channels, b5 conv weights int16 — the y
+//   blocked along pixels / channels, b5 conv weights int16, b6 conv weights int8
+//   blocked — the y
 //   pattern's three optional, then an optional label; '#' comments).  --only
 //   runs the listed cases (0-based positions in the list built above).
 //   --no-oracle skips the oracle (cycle counts only: the protocol and
@@ -71,8 +73,8 @@ uint64_t g_cycle = 0;
   std::exit(2);
 }
 
-// Register map (rtl/cv8_ctrl_s_axi.sv)
-enum : uint8_t {
+// Register map (rtl/cv8_ctrl_s_axi.sv; 9-bit addresses)
+enum : uint16_t {
   R_CTRL = 0x00, R_GIE = 0x04, R_IER = 0x08, R_ISR = 0x0C,
   R_X = 0x10, R_W = 0x1C, R_B = 0x28, R_Y = 0x34, R_BATCH = 0x40, R_IN_CH = 0x48,
   R_IN_H = 0x50, R_IN_W = 0x58, R_OUT_CH = 0x60, R_OUT_H = 0x68, R_OUT_W = 0x70,
@@ -80,6 +82,7 @@ enum : uint8_t {
   R_PT = 0xA8, R_PL = 0xB0, R_BIAS = 0xB8, R_DWM = 0xC0,
   R_YCS = 0xC8, R_YCN = 0xD0, R_YGS = 0xD8,             // the y channel pattern (RPU_PLAN §13.2)
   R_FMT = 0xE0, R_XPAD = 0xE8, R_D = 0xF0, R_DY = 0xF8,  // the 8-bit kernel's
+  R_WD = 0x100,                                          // blocked weights' δ plane (fmt b6)
 };
 
 // ---------------------------------------------------------------------------
@@ -87,7 +90,7 @@ enum : uint8_t {
 // ---------------------------------------------------------------------------
 struct Case : Cv8Job {
   std::string label;
-  std::vector<uint8_t> xv, dv, wv, bv, yv, dyv;   // fixture data: the regions' bytes (empty: random)
+  std::vector<uint8_t> xv, dv, wv, bv, yv, dyv, wdv;   // fixture data: the regions' bytes (empty: random)
   int  data_mode = 0;
   bool no_oracle = false;                // zero-size job: must write nothing
 };
@@ -98,6 +101,7 @@ static uint64_t d_bytes(const Case& t) {
   return cv8_xfmt(t) == 1 ? (uint64_t)t.n * cv8_nb(t.ic) * t.h * t.w : 0;
 }
 static uint64_t w_bytes(const Case& t) { return cv8_w_bytes(t); }
+static uint64_t wd_bytes(const Case& t) { return cv8_wblk(t) ? t.oc * cv8_wnb(t) : 0; }
 static uint64_t b_bytes(const Case& t) { return 8ull * t.oc; }
 static uint64_t y_elems(const Case& t) { return (uint64_t)t.n * t.oc * t.oh * t.ow; }
 // bytes from dy to one past the last δ byte (a blocked y: one per 32 elements of y)
@@ -127,7 +131,8 @@ static bool in_contract(const Case& t) {
          (uint64_t)t.ow * mt * 16 <= 65536 &&
          t.ycn % 16 == 0 && t.ycn <= 1280 && (!y_pattern(t) || t.n == 1 || (!t.ycs && !t.ycn)) &&
          (!cv8_ycblk(t) || (!t.ycs && !t.ycn)) &&           // a y blocked along channels: dense
-         cv8_w16_ok(t);                                     // int16 weights: int8 x, standard, <= 32 taps
+         cv8_w16_ok(t) &&                                   // int16 weights: int8 x, standard, <= 32 taps
+         cv8_wblk_ok(t);                                    // blocked weights: int8 x and weights, <= 16 taps
 }
 
 // The kernel's own paths (cv8_core, for the coverage line): the x stream — the
@@ -140,6 +145,7 @@ static bool xs_path(const Case& t) {
          (mt == 1 || (mt == 2 && t.kw != 1 && !cv8_w16(t)));
 }
 static bool pr_path(const Case& t) { return in_contract(t) && cv8_w16(t) && t.oc <= 8; }
+static bool wb_path(const Case& t) { return in_contract(t) && cv8_wblk(t); }
 
 // ---------------------------------------------------------------------------
 // Simulation harness
@@ -242,7 +248,7 @@ struct Tb {
     for (int i = 0; i < 4; i++) tick();
   }
 
-  void wr64(uint8_t reg, uint64_t v) {
+  void wr64(uint16_t reg, uint64_t v) {
     lite.write(reg, (uint32_t)v);
     lite.write(reg + 4, (uint32_t)(v >> 32));
   }
@@ -251,8 +257,9 @@ struct Tb {
 
   // random fill of the regions the job reads: x, the δ plane, the weights
   // (zero in the padding lanes and positions; int16 weights: full range, a
-  // tenth at the operand rule's corners), the parameter records — a shift
-  // that puts y around its range (some outputs saturated, some rounded)
+  // tenth at the operand rule's corners; blocked weights: [-128, 127], their
+  // δ bytes any byte), the parameter records — a shift that puts y around its
+  // range (some outputs saturated, some rounded)
   void fill(Case& t) {
     const int xf = cv8_xfmt(t);
     const uint64_t ne = x_elems(t);
@@ -262,6 +269,8 @@ struct Tb {
       else         mem.wr8(t.x + i, (uint8_t)(int8_t)(mode ? U(-128, 127) : U(-24, 24)));
     }
     for (uint64_t i = 0; i < d_bytes(t); i++) mem.wr8(t.d + i, (uint8_t)U(0, 7));
+    for (uint64_t i = 0; i < wd_bytes(t); i++)                     // the low 3 bits count
+      mem.wr8(t.wdp + i, (uint8_t)(U(0, 3) == 0 ? U(0, 255) : U(0, 3) == 0 ? 7 * U(0, 1) : U(0, 7)));
     for (uint64_t i = 0; i < w_bytes(t); i++) mem.wr8(t.wt + i, 0);
     for (uint32_t m = 0; m < t.oc; m++)
       for (uint32_t c = (t.dwm ? m : 0); c < (t.dwm ? m + 1 : t.ic); c++)
@@ -278,13 +287,14 @@ struct Tb {
                               : (int16_t)U(-32768, 32767);
               mem.wr16(t.wt + cv8_w_index(t, m, c, khi, kwi), (uint16_t)v);
             } else {
-              mem.wr8(t.wt + cv8_w_index(t, m, c, khi, kwi),
-                      (uint8_t)(int8_t)U(-127, 127));   // symmetric: the packed pair
+              mem.wr8(t.wt + cv8_w_index(t, m, c, khi, kwi),     // symmetric: the packed pair;
+                      (uint8_t)(int8_t)(cv8_wblk(t) ? U(-128, 127) : U(-127, 127)));   // blocked: -128 too
             }
     const double xmag = xf == 2 ? (t.data_mode ? 18000.0 : 300.0)
                                 : (t.data_mode ? 70.0 : 14.0) * (xf == 1 ? 16.0 : 128.0);
     const double taps = (double)(t.dwm ? 1 : t.ic) * t.kh * t.kw;
-    const double amag = std::sqrt(std::max(1.0, taps)) * xmag * (cv8_w16(t) ? 18900.0 : 73.0);
+    const double amag = std::sqrt(std::max(1.0, taps)) * xmag * (cv8_w16(t) ? 18900.0 : 73.0) *
+                        (cv8_wblk(t) ? 16.0 : 1.0);
     const int cbits = cv8_yb(t) == 2 ? 15 : 7;
     const int s0 = std::max(0, (int)std::lround(std::log2(std::max(1.0, amag))) - cbits);
     const int bmode = U(0, 2);
@@ -312,6 +322,7 @@ struct Tb {
       for (size_t i = 0; i < t.dv.size(); i++) mem.wr8(t.d + i, t.dv[i]);
       for (size_t i = 0; i < t.wv.size(); i++) mem.wr8(t.wt + i, t.wv[i]);
       for (size_t i = 0; i < t.bv.size(); i++) mem.wr8(t.b + i, t.bv[i]);
+      for (size_t i = 0; i < t.wdv.size(); i++) mem.wr8(t.wdp + i, t.wdv[i]);
     } else if (in_contract(t) && !t.no_oracle) {
       fill(t);
     }
@@ -344,6 +355,9 @@ struct Tb {
     // ---- run ------------------------------------------------------------------------------
     mem.written.clear();
     wr64(R_X, t.x); wr64(R_W, t.wt); wr64(R_B, t.b); wr64(R_Y, t.y); wr64(R_D, t.d); wr64(R_DY, t.dy);
+    // wd only where the job reads it (the write model's B delay follows the cycle count, so
+    // the other jobs keep their timing)
+    if (cv8_wblk(t)) wr64(R_WD, t.wdp);
     lite.write(R_BATCH, t.n); lite.write(R_IN_CH, t.ic); lite.write(R_IN_H, t.h);
     lite.write(R_IN_W, t.w); lite.write(R_OUT_CH, t.oc); lite.write(R_OUT_H, t.oh);
     lite.write(R_OUT_W, t.ow); lite.write(R_KH, t.kh); lite.write(R_KW, t.kw);
@@ -356,7 +370,8 @@ struct Tb {
     if (lite.read(R_IN_CH) != t.ic || lite.read(R_Y) != (uint32_t)t.y || lite.read(R_DWM) != t.dwm ||
         lite.read(R_W + 4) != (uint32_t)(t.wt >> 32) || lite.read(R_DW) != t.dw ||
         lite.read(R_YCS) != t.ycs || lite.read(R_YCN) != t.ycn || lite.read(R_YGS) != t.ygs ||
-        lite.read(R_FMT) != t.fmt || lite.read(R_D) != (uint32_t)t.d || lite.read(R_DY) != (uint32_t)t.dy)
+        lite.read(R_FMT) != t.fmt || lite.read(R_D) != (uint32_t)t.d || lite.read(R_DY) != (uint32_t)t.dy ||
+        (cv8_wblk(t) && (lite.read(R_WD) != (uint32_t)t.wdp || lite.read(R_WD + 4) != (uint32_t)(t.wdp >> 32))))
       tb_fatal("register read-back mismatch");
     if (!(lite.read(R_CTRL) & 4)) tb_fatal("kernel not idle before start");
 
@@ -483,6 +498,13 @@ static void place(Case& t, std::mt19937& rng) {
   t.b  = next(words_of(std::max<uint64_t>(b_bytes(t), t.bv.size())) + 1);
   t.y  = next(words_of(y_span(t)) + 1);
   t.dy = next(words_of(dy_span(t)) + 1);
+  // blocked weights' δ plane last, and only for them: the other jobs keep their places.
+  // Half the time it starts 1 to 8 words before a 4 KiB boundary, so that the δ runs
+  // that straddle it take the loader's two one-word bursts
+  if (cv8_wblk(t)) {
+    t.wdp = next(words_of(std::max<uint64_t>(wd_bytes(t), t.wdv.size())) + 1);
+    if (rng() % 2) t.wdp = ((t.wdp + 0x1000) & ~0xFFFull) - 16 * (1 + rng() % 8);
+  }
 }
 
 static uint32_t out_dim(uint32_t in, uint32_t pad0, uint32_t pad1, uint32_t k, uint32_t d, uint32_t s) {
@@ -621,6 +643,13 @@ static Case random_case(std::mt19937& rng) {
     if (!t.dwm && (t.fmt & 3) != 2 && t.kh * t.kw <= 32 ? U(0, gemv ? 1 : 3) == 0 : U(0, 19) == 0)
       t.fmt |= 32;
   }
+  // blocked int8 conv weights (fmt b6, P4's int8 A): a third of the standard jobs with
+  // int8 weights and x and at most 16 taps (half the int8-weight GEMVs); a few outside
+  // the contract (int16 weights or x, depthwise, more than 16 taps)
+  if (!t.no_oracle) {
+    const bool ok = !t.dwm && (t.fmt & 3) != 2 && !(t.fmt & 32) && t.kh * t.kw <= 16;
+    if (ok ? U(0, gemv ? 1 : 2) == 0 : U(0, 29) == 0) t.fmt |= 64;
+  }
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
     case 1:  t.xpad = (t.fmt & 3) == 2 ? (int16_t)U(0, 65535) : (int16_t)(((int)U(0, 255) - 128) * 128); break;
@@ -635,7 +664,7 @@ static Case random_case(std::mt19937& rng) {
 }
 
 // ---------------------------------------------------------------------------
-// Fixtures: manifest.txt + test_NN_{x,d,w,b,y}.hex (scripts/gen_fixtures.py): 16
+// Fixtures: manifest.txt + test_NN_{x,d,w,b,y,dy,wd}.hex (scripts/gen_fixtures.py): 16
 // bytes a line as 32 hex digits, byte 0 first (a region's last line may be short).
 // ---------------------------------------------------------------------------
 static std::vector<uint8_t> read_hex(const std::string& path) {
@@ -679,6 +708,7 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
     t.bv = read_hex(dir + pre + "b.hex");
     t.yv = read_hex(dir + pre + "y.hex");
     if (cv8_yblk(t) || cv8_ycblk(t)) t.dyv = read_hex(dir + pre + "dy.hex");
+    if (cv8_wblk(t)) t.wdv = read_hex(dir + pre + "wd.hex");
     out.push_back(std::move(t));
   }
   return out;
@@ -804,7 +834,7 @@ int main(int argc, char** argv) {
     cases.swap(sel);
   }
 
-  int pass = 0, fail = 0, n_xs = 0, n_pr = 0;
+  int pass = 0, fail = 0, n_xs = 0, n_pr = 0, n_wb = 0;
   for (auto& t : cases) {
     set_timing(perf ? "fast" : timing);
     place(t, crng);
@@ -814,10 +844,12 @@ int main(int argc, char** argv) {
     if (!t.no_oracle) {
       n_xs += xs_path(t);
       n_pr += pr_path(t);
+      n_wb += wb_path(t);
     }
   }
   std::printf("\n%d passed, %d failed  (%llu cycles simulated; %d jobs on the x stream, %d with paired "
-              "int16 weights)\n", pass, fail, (unsigned long long)g_cycle, n_xs, n_pr);
+              "int16 weights, %d with blocked weights)\n", pass, fail, (unsigned long long)g_cycle, n_xs, n_pr,
+              n_wb);
 #if VM_TRACE
   if (tb.tfp) tb.tfp->close();
 #endif

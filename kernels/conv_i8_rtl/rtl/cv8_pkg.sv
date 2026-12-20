@@ -9,8 +9,10 @@
 // shifted by its block's 7 - δ, or int16 activations as two sweeps of byte
 // halves; or int16 weights (§11.5, P4) as two int8 planes per tap, the high
 // one at 15 - δ (with at most 8 output channels both planes in one instant, on
-// a DSP's two fields); 40-bit accumulators, per-channel {bias, shift} records,
-// int8 or int16 outputs.  GEMV-shaped jobs stream x through both read ports
+// a DSP's two fields); or int8 weights blocked like an activation (fmt b6, P4's
+// int8 A, §11.11: a shift per 32 bytes of an output channel's weight row, added to
+// x's in the accumulating DSPs); 40-bit accumulators, per-channel {bias, shift}
+// records, int8 or int16 outputs.  GEMV-shaped jobs stream x through both read ports
 // (xs, doc/kernels/CONV_I8_RTL_KERNEL.md).
 //
 // The tile constants are the platform's kernels.conv bounds (platforms/kv260.json;
@@ -63,6 +65,16 @@ package cv8_pkg;
   localparam int W16_MAXPOS = 32;
   localparam int MAXWIN     = 2 * W16_MAXPOS;   // the longest window (>= MAXK * MAXK)
 
+  // blocked int8 weights (fmt b6, INT8_PLAN §11.11, int8_spec.matmul_wblk): a channel's
+  // weight row in blocks of two words (32 bytes), a δ byte each at wd + n * wnb + block.  A
+  // run of 2 n_pos words takes n_pos δ bytes, which lie in two 16-byte words when
+  // n_pos <= WB_MAXPOS; each weight vector carries its block's code 7 - δ (WCW bits) to the
+  // cache, the accumulating DSPs add it to x's.  The weight loader keeps up to WB_OUTS
+  // bursts in flight (gmem1's declared count: a run is a δ burst and a weight burst).
+  localparam int WB_MAXPOS = 16;
+  localparam int WB_OUTS   = G1_OUTS;
+  localparam int WCW       = 3;                // a weight vector's block code
+
   localparam int DSEG = 256;           // drain segment (pixels per channel run)
 
   // The x stream (xs, the GEMV geometry: 1 x kw at stride kw, kw in {1, 2, 4}, no
@@ -80,6 +92,9 @@ package cv8_pkg;
     logic [1:0]  xfmt;                 // 0 int8 static, 1 int8 blocked, 2 int16
     logic        x16, y16;             // x / y are int16
     logic        w16;                  // conv weights int16 (fmt b5): two planes per tap, one window
+    logic        wblk;                 // conv weights int8 blocked (fmt b6): their δ plane at wd_w
+    logic [WA-1:0] wd_w;               // its 16-byte word address
+    logic [11:0] wnb;                  // its bytes per output channel: ceil(ic_tiles * n_pos / 2)
     logic        pr;                   // int16 weights paired (out_ch <= 8): a tap's two planes on one
                                       // DSP's two fields (columns 2m, 2m + 1), one instant a tap
     logic        xs;                   // x streamed past the line buffer (the GEMV geometry)
@@ -140,6 +155,8 @@ package cv8_pkg;
     logic [2:0]  g_n;                  // m-tiles in the group (1..MPG)
     logic [12:0] wrow0;                // accumulator word of (row 0, pair_base, mt_base)
     logic [31:0] w_off;                // weight word offset of the slab's first run
+    logic [31:0] wd_off;               // blocked weights: byte offset of its δ run (mt_base * 16 * wnb
+                                      // + the lane tile's n_pos bytes per tile pair)
     logic [31:0] y_cbase;              // element offset of (ni, oh_start) in y (+ m * out_hw)
     logic [31:0] dy_cbase;             // byte offset of (ni, oh_start) in a channel-blocked y's δ plane
     logic [12:0] run_len;              // pixels per channel in the chunk (coh * out_w)

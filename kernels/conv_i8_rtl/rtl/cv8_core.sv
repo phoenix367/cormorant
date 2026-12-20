@@ -12,8 +12,10 @@
 // bytes; §10.6); or int16 weights (fmt b5, §11.5: P4) as two int8 planes per
 // tap, each tap two instants of the window (the high plane at 15 - δ), or with
 // at most 8 output channels both planes in one instant on a DSP's two fields;
-// 40-bit accumulators, per-channel {bias, shift} records, int8 or int16 y —
-// bit-exact with int8_spec.  GEMV-shaped jobs (1 x kw at stride kw, P4's LLM
+// or int8 weights blocked like an activation (fmt b6, §11.11: P4's int8 A, a δ
+// per 32 bytes of a channel's weight row, read beside the weights, its code
+// 7 - δ added to x's in the accumulating DSPs); 40-bit accumulators,
+// per-channel {bias, shift} records, int8 or int16 y — bit-exact with int8_spec.  GEMV-shaped jobs (1 x kw at stride kw, P4's LLM
 // linears and the LM head) read x through both read ports past the line
 // buffer: the x stream (j.xs).  ConvKernel8.v is the Verilog-2001 IP top level
 // around it.
@@ -28,7 +30,7 @@ module cv8_core
   import cv8_pkg::*;
 #(
   parameter int C_S_AXI_CTRL_DATA_WIDTH    = 32,
-  parameter int C_S_AXI_CTRL_ADDR_WIDTH    = 8,
+  parameter int C_S_AXI_CTRL_ADDR_WIDTH    = 9,
   parameter int C_M_AXI_GMEM0_ID_WIDTH    = 1,
   parameter int C_M_AXI_GMEM0_ADDR_WIDTH  = 64,
   parameter int C_M_AXI_GMEM0_DATA_WIDTH  = 128,
@@ -308,7 +310,7 @@ module cv8_core
   logic [31:0] r_batch, r_in_ch, r_in_h, r_in_w, r_out_ch, r_out_h, r_out_w, r_kh, r_kw;
   logic [31:0] r_sh, r_sw, r_dh, r_dw, r_pt, r_pl, r_has_bias, r_dwm;
   logic [31:0] r_ycs, r_ycn, r_ygs, r_fmt, r_xpad;
-  logic [63:0] r_d, r_dy;
+  logic [63:0] r_d, r_dy, r_wd;
 
   cv8_ctrl_s_axi u_ctrl (
     .clk, .rst (rst_c),
@@ -326,7 +328,7 @@ module cv8_core
     .kh (r_kh), .kw (r_kw), .stride_h (r_sh), .stride_w (r_sw), .dilation_h (r_dh),
     .dilation_w (r_dw), .pad_top (r_pt), .pad_left (r_pl), .has_bias (r_has_bias),
     .is_depthwise (r_dwm), .y_cs (r_ycs), .y_cn (r_ycn), .y_gs (r_ygs),
-    .fmt (r_fmt), .xpad (r_xpad), .d (r_d), .dy (r_dy)
+    .fmt (r_fmt), .xpad (r_xpad), .d (r_d), .dy (r_dy), .wd (r_wd)
   );
 
   // ===========================================================================
@@ -343,11 +345,12 @@ module cv8_core
   logic [31:0] q_sh, q_sw, q_dh, q_dw, q_pt, q_pl;
   logic [2:0]  q_kh, q_kw;
   logic        q_bias, q_dwm, q_kh_ok, q_kw_ok;
-  logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy;
+  logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy, q_wd;
   logic [31:0] q_ycs, q_ycn, q_ygs;
   logic [1:0]  q_xfmt;
-  logic        q_y16, q_yblk, q_ycblk, q_w16;
+  logic        q_y16, q_yblk, q_ycblk, q_w16, q_wblk;
   logic        w16_bad;                    // int16 weights outside their contract
+  logic        wb_bad;                     // blocked weights outside theirs
   logic [15:0] q_xpad;
   logic [31:0] d_img, dy_img;
   logic [31:0] ma, mb, ma_q, mb_q, mp1, mp2, mp3;
@@ -509,6 +512,20 @@ module cv8_core
   always_ff @(posedge clk)
     w16_bad <= q_w16 && ((q_xfmt == 2'd2) || q_dwm || (n_pos > 32'(W16_MAXPOS)));
 
+  // blocked int8 weights (fmt b6): int8 weights (b5 clear), an int8 x (static or
+  // blocked: x's code 7 - δ plus the weights' stays within 14), standard, kh * kw <=
+  // WB_MAXPOS (a run's δ bytes within two words; n_pos holds from T_PA's cycle 10).
+  // Their δ row: one byte per two weight words of a channel, ceil(pmw / 2) (pmw from
+  // T_PB's cycle 6); an m-group's rows: mtpg of 16 (mtpg <= MPG, no multiplier).
+  logic [11:0] wnb;
+  logic [13:0] gstepd;                     // mtpg * wnb: the δ bytes of an m-group's 16-row tiles / 16
+  always_ff @(posedge clk) begin
+    wb_bad <= q_wblk && (q_w16 || (q_xfmt == 2'd2) || q_dwm || (n_pos > 32'(WB_MAXPOS)));
+    wnb    <= 12'((pmw[12:0] + 13'd1) >> 1);
+    gstepd <= (mtpg[0] ? {2'b0, wnb} : 14'd0) + (mtpg[1] ? {1'b0, wnb, 1'b0} : 14'd0) +
+              (mtpg[2] ? {wnb, 2'b0} : 14'd0);
+  end
+
   // the registers, taken every cycle while idle: the job runs on the values
   // of the ap_start cycle (the enable is a state bit, not a function of
   // ap_start — it reaches several hundred registers)
@@ -522,6 +539,8 @@ module cv8_core
       q_xfmt <= (r_fmt[1:0] == 2'd3) ? 2'd2 : r_fmt[1:0];
       q_y16  <= r_fmt[2];
       q_w16  <= r_fmt[5];
+      q_wblk <= r_fmt[6];
+      q_wd   <= r_wd[WA+3:4];
       q_xpad <= r_xpad[15:0];
       {q_batch, q_in_ch, q_in_h, q_in_w} <= {r_batch, r_in_ch, r_in_h, r_in_w};
       {q_out_ch, q_out_h, q_out_w}       <= {r_out_ch, r_out_h, r_out_w};
@@ -576,7 +595,7 @@ module cv8_core
             4'd7: d_img <= mp3;
             4'd8: begin
               dy_img <= mp3;
-              if (contract && !w16_bad && reach_h < 32'(LBR) && reach_w < 32'(LBC) &&
+              if (contract && !w16_bad && !wb_bad && reach_h < 32'(LBR) && reach_w < 32'(LBC) &&
                   row_words <= 32'(ACCN / TM)) begin
                 dv_start <= 1'b1;
                 {dv_pend0, dv_pend1, dv_pend2} <= 3'b111;
@@ -684,6 +703,7 @@ module cv8_core
   always_comb begin
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
     j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;  j.w16 = q_w16;
+    j.wblk = q_wblk;  j.wd_w = q_wd;  j.wnb = wnb;
     j.pr = j_pr;  j.xs = j_xs;  j.kwl = j_kwl;
     j.d_img = d_img;
     j.yblk = q_yblk;  j.ycblk = q_ycblk;  j.dy_w = q_dy;  j.dy_img = dy_img;
@@ -751,6 +771,7 @@ module cv8_core
   logic [31:0] s_iws, s_iwe, s_owm;        // its first and (not the last tile) last input column (signed), accumulator word
   logic [6:0]  s_mtb;                      // m-group: first m-tile
   logic [31:0] s_mgw;                      // its weight offset (standard)
+  logic [31:0] s_mgd;                      // its weight δ offset (blocked weights: mt_base * 16 * wnb)
   logic        k_last_mg, k_last_owt, k_last_ct, k_last_chunk;
   logic [12:0] k_owe;                      // the tile's end column
   logic [31:0] k_iwe, k_hi;                // its last input column, clamped to the input
@@ -765,7 +786,7 @@ module cv8_core
     if (urst) begin
       qs       <= start_q ? Q_K1 : Q_OFF;
       seq_done <= 1'b0;
-      {s_ni, s_xn, s_yn, s_oh, s_yoh, s_xct, s_cwo, s_owm, s_mgw, s_dn, s_dct, s_dyn} <= '0;
+      {s_ni, s_xn, s_yn, s_oh, s_yoh, s_xct, s_cwo, s_owm, s_mgw, s_mgd, s_dn, s_dct, s_dyn} <= '0;
       s_ih0    <= 32'd0 - q_pt;
       s_par    <= 1'b0;
       s_ct     <= '0;
@@ -809,6 +830,8 @@ module cv8_core
           k.mt_base     <= j.dwm ? s_ct : s_mtb;
           k.wrow0       <= 13'(s_owm - (s_ow[0] ? {25'b0, j.m_tiles} : 32'd0)) + (j.dwm ? {6'b0, s_ct} : {6'b0, s_mtb});
           k.w_off       <= j.dwm ? s_cwo : s_mgw + s_cwo;
+          // a lane tile's two tiles are 2 n_pos weight words, n_pos δ bytes
+          k.wd_off      <= s_mgd + {1'b0, s_cwo[31:1]};
           k.y_cbase     <= s_yn + s_yoh;
           k.dy_cbase    <= s_dyn + s_yoh;
           k_last_mg     <= j.dwm || (s_mtb + {4'b0, mtpg} >= j.m_tiles);
@@ -837,9 +860,11 @@ module cv8_core
           if (!k_last_mg) begin
             s_mtb <= s_mtb + {4'b0, mtpg};
             s_mgw <= s_mgw + {gstep_q[27:0], 4'b0};
+            s_mgd <= s_mgd + {14'b0, gstepd, 4'b0};
           end else begin
             s_mtb <= '0;
             s_mgw <= '0;
+            s_mgd <= '0;
             if (!k_last_owt) begin
               s_ow  <= s_ow + {4'b0, owpt};
               s_owe <= s_owe + {4'b0, owpt};
@@ -922,7 +947,7 @@ module cv8_core
   logic                 pt_v, pt_r;
   logic [PATCH_W-1:0]   pt_d;
   logic                 wv_v, wv_r;
-  logic [TIC*WLW-1:0]   wv_d;
+  logic [TIC*WLW+WCW-1:0] wv_d;          // a weight vector and its block code
   logic                 bias_ok;
   logic [6:0]           bias_tile;
   logic [TM*32-1:0]     bias_vec;

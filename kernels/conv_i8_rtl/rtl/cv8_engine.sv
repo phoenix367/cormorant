@@ -38,7 +38,11 @@
 // the bias seeds the low field (cv8_bias puts record m in lane 2m, 0 in lane
 // 2m + 1), and the write-back stores the sum of lanes 2m and 2m + 1 in lane 2m
 // (lane 2m + 1: 0), so stored sums seed as they are and the drain reads channel
-// m in lane 2m.
+// m in lane 2m.  Blocked int8 weights (fmt b6, INT8_PLAN §11.11): each weight
+// vector carries its block's code 7 - δ (cv8_wload; 0 otherwise), the cache word
+// a channel's chain A and chain B codes beside its lanes; the accumulating DSP of
+// pixel x, channel m and chain h shifts by x's code plus the weights' (0..14):
+// one one-hot per accumulating DSP.
 //
 // The grid's DSPs and the 48 UltraRAMs fill a large part of the device,
 // so every signal that reaches all chains or all RAMs is a fan-out tree of
@@ -58,7 +62,7 @@ module cv8_engine
   input  sweep_t        fq,
   input  logic          wv_valid,          // weight vectors (standard) / beats (depthwise)
   output logic          wv_ready,
-  input  logic [TIC*WLW-1:0] wv_data,   // int8 weights: one 16-lane beat
+  input  logic [TIC*WLW+WCW-1:0] wv_data,   // int8 weights: one 16-lane beat, its block code
 
   input  logic          eq_valid,          // sweep descriptors for the issue
   output logic          eq_ready,
@@ -97,7 +101,9 @@ module cv8_engine
   localparam int GWP  = TMP / NG;          // grid columns (channel pairs) per group
   localparam int WW   = PXW;               // one pixel's patch column (LN lanes, the shift code)
   localparam int WVW  = TIC * WLW;         // one weight vector of the loader (a tile's 16 int8 lanes)
+  localparam int WVC  = WVW + WCW;         // the vector with its block code (blocked weights; else 0)
   localparam int WWW  = LN * WLW;          // one weight-cache word (the lane tile's 32 int8 lanes)
+  localparam int WWC  = WWW + 2 * WCW;     // the word with its chains' codes {chain B's, chain A's}
   // The block shifts reach the chains (chain B's accumulating DSPs; chain A's
   // a cycle later) at E + LH + 1 = I + SHT, the seeds (chain B's C ports) at
   // E + LH + 3 = I + SDL, wfb (chain A's) at E + LH + 4 = I + SDL + 1.  The
@@ -168,9 +174,9 @@ module cv8_engine
   // register, so neither side's handshake reaches the other's logic.
   // ===========================================================================
   logic        wf_valid, wf_ready;
-  logic [WVW-1:0] wf_data;
+  logic [WVC-1:0] wf_data;
   logic [1:0]  wf_n;
-  cv8_fifo #(.W(WVW), .D(2), .BRAM(1'b0)) u_wv (
+  cv8_fifo #(.W(WVC), .D(2), .BRAM(1'b0)) u_wv (
     .clk, .rst, .in_valid (wv_valid), .in_ready (wv_ready), .in_data (wv_data),
     .out_valid (wf_valid), .out_ready (wf_ready), .out_data (wf_data), .count (wf_n)
   );
@@ -191,7 +197,7 @@ module cv8_engine
   logic        wc_we;
   logic [3:0]  wc_col;
   logic [8:0]  wc_addr;
-  logic [WWW-1:0] wc_data;
+  logic [WWC-1:0] wc_data;
 
   logic [1:0]  f_ahead;
   assign f_ahead  = cB - cR;
@@ -212,8 +218,8 @@ module cv8_engine
   // holding buffer (a position each); each of the second's is written with its
   // position's first-tile vector, lanes 0-15 and 16-31 of one cache word.  A
   // lone tile writes lanes 0-15 (lanes 16-31 meet zero patch lanes).
-  logic [WVW-1:0] hb_rd;
-  cv8_lutram #(.W(WVW), .D(WC_POS)) u_hb (
+  logic [WVC-1:0] hb_rd;
+  cv8_lutram #(.W(WVC), .D(WC_POS)) u_hb (
     .clk, .we (f_std_w && f_two && !f_half), .waddr (f_pos), .wdata (wf_data),
     .raddr (f_pos), .rdata (hb_rd)
   );
@@ -230,7 +236,9 @@ module cv8_engine
       for (int l = 0; l < TIC; l++)
         if (l == int'(f_m1)) wc_data[l * WLW +: WLW] = f_beat[f_q * WLW +: WLW];
     end else begin
-      wc_data = f_two ? {wf_data, hb_rd} : {{(WWW - WVW){1'b0}}, wf_data};
+      // the lanes, then the codes: chain B's (the second tile's vector), chain A's
+      wc_data = f_two ? {wf_data[WVW +: WCW], hb_rd[WVW +: WCW], wf_data[WVW-1:0], hb_rd[WVW-1:0]}
+                      : {{WCW{1'b0}}, wf_data[WVW +: WCW], {(WWW - WVW){1'b0}}, wf_data[WVW-1:0]};
     end
   end
 
@@ -296,7 +304,7 @@ module cv8_engine
     end else begin
       // depthwise: one beat (16 positions) at a time, one position per cycle
       if (f_dw_ld) begin
-        f_beat <= wf_data[127:0];
+        f_beat <= wf_data[WVW-1:0];
         f_have <= 1'b1;
         f_q    <= '0;
       end
@@ -333,11 +341,11 @@ module cv8_engine
   logic          wc_we_q;
   logic [3:0]    wc_col_q;
   logic [8:0]    wc_addr_q;
-  logic [WWW-1:0] wc_data_q;
+  logic [WWC-1:0] wc_data_q;
   (* keep = "true" *) logic          wg_we   [NG];
   (* keep = "true" *) logic [1:0]    wg_col  [NG];
   (* keep = "true" *) logic [8:0]    wg_addr [NG];
-  (* keep = "true" *) logic [WWW-1:0] wg_data [NG];
+  (* keep = "true" *) logic [WWC-1:0] wg_data [NG];
   always_ff @(posedge clk) begin
     wc_we_q   <= wc_we && !rst;
     wc_col_q  <= wc_col;
@@ -372,7 +380,9 @@ module cv8_engine
   // m-tile's channels reads stale weights: it only feeds accumulator lanes
   // of channels >= out_ch, which every seed from the bias overwrites and the
   // drain never emits.  The writes are not delayed: a sweep's bank is
-  // released 4 (WQ - 1) cycles later instead.
+  // released 4 (WQ - 1) cycles later instead.  The last group's word also
+  // holds the channel's block codes (6 bits: the RAMs are 72 bits wide), read
+  // at I + 5 + WSK.
   // ===========================================================================
   localparam int WQ  = 4;                  // RAM groups per column
   localparam int WQW = LH * WLW / WQ;      // 32 bits: 4 int8 lanes of a chain
@@ -382,21 +392,29 @@ module cv8_engine
   (* keep = "true", srl_style = "register" *) logic [8:0] wa_dl [NG][1:WSK];   // wa1 delayed: at I + 1 + d
   (* keep = "true" *) logic [8:0] wa_q [TM][WQ];   // I + 2 + 4k, per column and group
   logic [2*WQW-1:0] wr_q [TM][WQ];         // group k's word {chain B's, chain A's}, I + 5 + 4k
+  logic [2*WCW-1:0] wcw_q [TM];            // the channel's codes {chain B's, chain A's}, I + 5 + WSK
 
   for (genvar m = 0; m < TM; m++) begin : g_wc
     localparam int G = m / GW;
     for (genvar k = 0; k < WQ; k++) begin : g_q
-      logic [2*WQW-1:0] wd, rd0, rd1;
-      (* keep = "true" *) logic [2*WQW-1:0] rd2;   // not absorbed into the UltraRAM
-      assign wd = {wg_data[G][LH * WLW + k * WQW +: WQW], wg_data[G][k * WQW +: WQW]};
+      localparam int QW = 2 * WQW + ((k == WQ - 1) ? 2 * WCW : 0);
+      logic [QW-1:0] wd, rd0, rd1;
+      (* keep = "true" *) logic [QW-1:0] rd2;   // not absorbed into the UltraRAM
+      if (k == WQ - 1) begin : g_cw
+        assign wd = {wg_data[G][WWW +: 2 * WCW], wg_data[G][LH * WLW + k * WQW +: WQW],
+                     wg_data[G][k * WQW +: WQW]};
+        assign wcw_q[m] = rd2[2 * WQW +: 2 * WCW];
+      end else begin : g_nc
+        assign wd = {wg_data[G][LH * WLW + k * WQW +: WQW], wg_data[G][k * WQW +: WQW]};
+      end
       if (m < TM / 2) begin : g_b
-        (* ram_style = "block" *) logic [2*WQW-1:0] mem [WC_WORDS];
+        (* ram_style = "block" *) logic [QW-1:0] mem [WC_WORDS];
         always_ff @(posedge clk) begin
           if (wg_we[G] && wg_col[G] == 2'(m % GW)) mem[wg_addr[G]] <= wd;
           rd0 <= mem[wa_q[m][k]];
         end
       end else begin : g_u
-        (* ram_style = "ultra" *) logic [2*WQW-1:0] mem [WC_WORDS];
+        (* ram_style = "ultra" *) logic [QW-1:0] mem [WC_WORDS];
         always_ff @(posedge clk) begin
           if (wg_we[G] && wg_col[G] == 2'(m % GW)) mem[wg_addr[G]] <= wd;
           rd0 <= mem[wa_q[m][k]];
@@ -406,7 +424,7 @@ module cv8_engine
         rd1 <= rd0;                        // the RAM's output register
         rd2 <= rd1;
       end
-      assign wr_q[m][k] = rd2;
+      assign wr_q[m][k] = rd2[2 * WQW - 1:0];
     end
   end
 
@@ -776,37 +794,49 @@ module cv8_engine
   end
 
   // The block shifts: each pixel's code rides in its patch column; from the
-  // gated root (pd[2], I + 2) a delay line to I + SHT - 3, the one-hot 2^code
-  // at I + SHT - 2, NG copies at I + SHT - 1, one per chain at I + SHT.  The
-  // high-plane instant of an int16 weight's tap adds 8 to the code (an int8
-  // x's code is 7 - δ <= 7: bit 3 is free); hi2 is the flag at I + 2.  The
-  // chains' high fields have a tree of their own (shh): the same one-hot, or
-  // paired 2^(code + 8), the high plane on the field.
+  // gated root (pd[2], I + 2) a delay line to I + SHT - 3.  The high-plane
+  // instant of an int16 weight's tap adds 8 to the code (an int8 x's code is
+  // 7 - δ <= 7: bit 3 is free); hi2 is the flag at I + 2.  Paired, the chains'
+  // high fields take the code plus 8 (the high plane on the field).  The
+  // weights' block codes (blocked weights; else 0) leave the cache at I + 5 + WSK
+  // and are delayed to I + SHT - 2.  Per accumulating DSP (pixel x, column c,
+  // chain h, field k): NG copies of the pixel's codes at I + SHT - 2, the sum with
+  // channel 2c + k's chain-h code at I + SHT - 1, the one-hot 2^code at I + SHT
+  // (chain A's a register later, in cv8_mac_chain).
+  localparam int CWD = SHT - 2 - (D_E - 1 + WSK);   // the codes' delay: I + 5 + WSK -> I + SHT - 2
+  if (CWD < 1) begin : g_cwd_check
+    $error("cv8_engine: the weights' block codes leave the cache too late");
+  end
   logic hi1, hi2;
   always_ff @(posedge clk) begin
     hi1 <= jq_pop2 && !s_pos[0];
     hi2 <= hi1;
   end
   logic [SCW-1:0] cdl [PIX2][SHT - 5];            // cdl[x][k] at I + 3 + k
-  logic [SHW-1:0] sh0 [PIX2], shh0 [PIX2];
-  (* keep = "true" *) logic [SHW-1:0] sh1 [PIX2][NG];
-  (* keep = "true" *) logic [SHW-1:0] sh2 [PIX2][TMP];
-  (* keep = "true" *) logic [SHW-1:0] shh1 [PIX2][NG];
-  (* keep = "true" *) logic [SHW-1:0] shh2 [PIX2][TMP];
+  logic [2*WCW-1:0] cwd [TM][CWD];                // cwd[m][k] at I + 6 + WSK + k
+  (* keep = "true" *) logic [SCW-1:0] cc1  [PIX2][NG];   // x's code, I + SHT - 2
+  (* keep = "true" *) logic [SCW-1:0] cch1 [PIX2][NG];   // field 1's (paired: + 8)
+  (* keep = "true" *) logic [SCW-1:0] csum [PIX2][TMP][2][2];   // [x][c][h][k], I + SHT - 1
+  (* keep = "true" *) logic [SHW-1:0] sh2  [PIX2][TMP][2][2];   // the one-hot, I + SHT
   always_ff @(posedge clk) begin
+    for (int m = 0; m < TM; m++) begin
+      cwd[m][0] <= wcw_q[m];
+      for (int k = 1; k < CWD; k++) cwd[m][k] <= cwd[m][k - 1];
+    end
     for (int x = 0; x < PIX2; x++) begin
       cdl[x][0] <= pd[2][x * WW + LN * XW +: SCW] | {hi2, 3'b0};
       for (int k = 1; k < SHT - 5; k++) cdl[x][k] <= cdl[x][k - 1];
-      sh0[x]  <= SHW'(1) << cdl[x][SHT - 6];
-      shh0[x] <= SHW'(1) << (cdl[x][SHT - 6] | {jq_pr, 3'b0});
       for (int g = 0; g < NG; g++) begin
-        sh1[x][g]  <= sh0[x];
-        shh1[x][g] <= shh0[x];
+        cc1[x][g]  <= cdl[x][SHT - 6];
+        cch1[x][g] <= cdl[x][SHT - 6] | {jq_pr, 3'b0};
       end
-      for (int c = 0; c < TMP; c++) begin
-        sh2[x][c]  <= sh1[x][c / GWP];
-        shh2[x][c] <= shh1[x][c / GWP];
-      end
+      for (int c = 0; c < TMP; c++)
+        for (int h = 0; h < 2; h++)
+          for (int k = 0; k < 2; k++) begin
+            csum[x][c][h][k] <= ((k == 1) ? cch1[x][c / GWP] : cc1[x][c / GWP]) +
+                                SCW'(cwd[2 * c + k][CWD - 1][h * WCW +: WCW]);
+            sh2[x][c][h][k]  <= SHW'(1) << csum[x][c][h][k];
+          end
     end
   end
 
@@ -826,7 +856,8 @@ module cv8_engine
   for (genvar x = 0; x < PIX2; x++) begin : g_px
     for (genvar c = 0; c < TMP; c++) begin : g_col
       cv8_mac_chain u_chain (
-        .clk, .a (a_sk[x][c]), .b0 (b_sk[2 * c]), .b1 (b_sk[2 * c + 1]), .sh (sh2[x][c]), .shh (shh2[x][c]),
+        .clk, .a (a_sk[x][c]), .b0 (b_sk[2 * c]), .b1 (b_sk[2 * c + 1]),
+        .sha (sh2[x][c][0][0]), .shha (sh2[x][c][0][1]), .shb (sh2[x][c][1][0]), .shhb (sh2[x][c][1][1]),
         .c0 (sw6[2 * c]), .c1 (sw6[2 * c + 1]), .crst (!sp6[x][c]), .wfb (wfb2[x][c]),
         .p0 (psum[x][2 * c]), .p1 (psum[x][2 * c + 1])
       );

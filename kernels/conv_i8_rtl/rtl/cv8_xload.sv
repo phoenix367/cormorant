@@ -592,8 +592,14 @@ module cv8_xload
   // still there (no other push between, pops only free entries); xp_in_ready
   // counts the entry being written
   assign xp_in_ready = xp_wr_ready && !xp_wr;
+`ifdef VERILATOR
+  // the FIFO checks hold from the first reset on: before it rst, a register, is
+  // not up yet, and a random initial state (+verilator+rand+reset+2) breaks them
+  logic sim_rst_seen = 1'b0;
+  always_ff @(posedge clk) if (rst) sim_rst_seen <= 1'b1;
   always_ff @(posedge clk)
-    if (!rst && xp_wr && !xp_wr_ready) $fatal(1, "cv8_xload: the piece FIFO overflows");
+    if (sim_rst_seen && !rst && xp_wr && !xp_wr_ready) $fatal(1, "cv8_xload: the piece FIFO overflows");
+`endif
   xpc_t   xp;
   logic [5:0] xp_n;
   cv8_fifo #(.W($bits(xpc_t)), .D(XS_RING), .BRAM(1'b0), .RREG(1'b1)) u_xp (
@@ -654,7 +660,7 @@ module cv8_xload
   );
 `ifdef VERILATOR
   always_ff @(posedge clk)
-    if (!rst && x1d_push && !x1d_in_ready) $fatal(1, "cv8_xload: the gmem1 δ FIFO overflows");
+    if (sim_rst_seen && !rst && x1d_push && !x1d_in_ready) $fatal(1, "cv8_xload: the gmem1 δ FIFO overflows");
 `endif
   logic [BW-1:0] x1d_w;                    // its word: the δ bytes
   always_comb begin

@@ -335,7 +335,7 @@ _I16_REGISTRY: Dict[str, KernelDesc] = {
 
 _I8_DRIVER = {   # name -> (driver prefix, C type, argument words from 0x10, the kernel's directory)
     "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 41, "vectorop_i8_rtl", "VectorOPKernel8"),
-    "ConvKernel":     ("xconvkernel8", "XConvkernel8", 60, "conv_i8_rtl", "ConvKernel8"),
+    "ConvKernel":     ("xconvkernel8", "XConvkernel8", 62, "conv_i8_rtl", "ConvKernel8"),   # to 0x107: the delta plane
     "PoolKernel":     ("xpoolingkernel8", "XPoolingkernel8", 43, "pool_i8_rtl", "PoolingKernel8"),
     "RowOpsKernel":   ("xrowopskernel8", "XRowopskernel8", 27, "rowops_i8_rtl", "RowOpsKernel8"),
 }

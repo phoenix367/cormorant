@@ -250,9 +250,11 @@ struct AxiWriteSlave {
 // AXI4-Lite master (blocking helpers call `tick` until the access completes).
 // ---------------------------------------------------------------------------
 struct AxiLiteMaster {
-  CData *awvalid, *awready, *awaddr, *wvalid, *wready, *wstrb, *bvalid, *bready;
+  CData *awvalid, *awready, *wvalid, *wready, *wstrb, *bvalid, *bready;
+  SData *awaddr;                // 9 bits: ConvKernel8's map reaches 0x104
   IData *wdata;
-  CData *arvalid, *arready, *araddr, *rvalid, *rready;
+  CData *arvalid, *arready, *rvalid, *rready;
+  SData *araddr;
   IData *rdata;
   std::function<void()> tick;
 
@@ -272,7 +274,7 @@ struct AxiLiteMaster {
     r_hs  = *rvalid && *rready;
     if (r_hs) r_data = *rdata;
   }
-  void write(uint8_t addr, uint32_t data) {
+  void write(uint16_t addr, uint32_t data) {
     *awvalid = 1; *awaddr = addr; *wvalid = 1; *wdata = data; *wstrb = 0xF; *bready = 1;
     for (int guard = 0; ; guard++) {
       if (guard > 1000) tb_fatal("AXI-Lite write %02x timed out", addr);
@@ -283,7 +285,7 @@ struct AxiLiteMaster {
     }
     *bready = 0;
   }
-  uint32_t read(uint8_t addr) {
+  uint32_t read(uint16_t addr) {
     *arvalid = 1; *araddr = addr; *rready = 1;
     for (int guard = 0; ; guard++) {
       if (guard > 1000) tb_fatal("AXI-Lite read %02x timed out", addr);

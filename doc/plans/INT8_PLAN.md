@@ -2903,6 +2903,37 @@ bit-exact with the specification.
   R5 driving (the 8-bit bitstream has no R5 BSP yet), the chat server on the 8-bit
   bitstream.
 
+**Step 2 done: ConvKernel8's weight-side block shifts (2026-12-20).**  Format bit b6: int8
+conv weights blocked along K, one δ per (output channel, 32-byte block of its weight row) in
+a plane at `wd` (0x100).  The accumulating DSPs take the combined code (7 − δx) + (7 − δw)
+as a one-hot 2^code on the B port, as the x-side shift alone did
+([CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md) §Blocked int8 weights).  In P4's
+roles these are activations blocked along K.
+- **The specification:** `int8_spec.py` (`wblk_operand`, `wblk_blocks`, `matmul_wblk`,
+  `matmul_ablk`, `ablk_acc_bound`, ...), checked by `test_int8_spec.TestBlockedWeights`.
+- **Verified:**
+  - 80 fixtures, 12 of them new, at random and fast timing;
+  - 4,800 random jobs on the RTL merged with §11.12's timing fixes, 722 of them with
+    blocked weights;
+  - the 68 earlier fixtures and the `--perf` set cycle for cycle as before;
+  - eight mutations, each caught;
+  - out of context WNS +0.045 ns at 300 MHz.
+- **The build:** the project's flow missed 285.714 MHz by 0.060 ns. All 426 failing
+  endpoints were outside the δ logic (ConvKernel8's x loader, RowOpsKernel8,
+  VectorOPKernel8), so this was placement.  Re-implemented from the same optimized netlist
+  with ConvKernel8 in clock regions X1–X2 (§11.12 step 2's region) and the Explore placer, it
+  closes: WNS +0.008 ns, WHS +0.010.  That is bitstream **`90bf8db25adc`** (core revision
+  106; the region and the script are archived beside it).
+- **On the board:**
+  - `wd` reads back through the block design;
+  - the six CNN gates are bit-exact, and SmolLM2-135M is 33 / 33 on all four prompts;
+  - the latencies are as on `74816554c9b2`: ResNet-18 11.33 ms, MobileNet v1 / v2
+    11.88 / 9.67 ms, YOLOv5n 33.87 ms, decode 24.72 ms/token, prefill 16 / 64 / 256
+    30 / 80 / 332 ms;
+  - the 37 benchmarks are within +0.7 % (baseline `kv260_i8-90bf8db25adc`).
+- **Not yet (step 3):** nothing emits fmt b6.  The scheduler's blocked-A linears and the
+  producers' block writers come next.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

@@ -63,7 +63,8 @@ The board's id is what gets measured; always pass it (`--bitstream-id
 $BID`).  **The 8-bit bitstreams** (INT8_PLAN §11.5–§11.10) have their own
 suite and baselines: `run_remote_perf.py --config perf_config_i8.json` (a local
 copy of `perf_config_i8.json.example`, 37 cases over the 8-bit drivers) and
-`$CMP ... --platform kv260_i8` (`baselines/kv260_i8-74816554c9b2.json`: the kernels at
+`$CMP ... --platform kv260_i8` (`baselines/kv260_i8-90bf8db25adc.json`: with ConvKernel8's
+blocked int8 weights, INT8_PLAN §11.11 step 2; `kv260_i8-74816554c9b2.json`: the kernels at
 285.714 MHz, INT8_PLAN §11.12; `kv260_i8-c22ce46493a5.json`: at 250 MHz, no
 MatmulKernel8, ConvKernel8 with 32 input lanes and the GEMV path, its gmem1 on HP3;
 `kv260_i8-5fe32857de1e.json`: 16 input lanes; `kv260_i8-9bba6431cc33.json`: with

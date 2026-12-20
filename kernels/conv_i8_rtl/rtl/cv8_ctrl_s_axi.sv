@@ -17,9 +17,11 @@
 //   0xC8 y_cs  0xD0 y_cn  0xD8 y_gs — the y channel pattern (RPU_PLAN §13.2;
 //   0 = the dense NCHW output of the HLS kernel)
 //   0xE0 fmt (b1:0 x: 0 int8, 1 int8 blocked, 2 int16; b2 y int16; b3 / b4 y blocked along
-//        pixels / channels; b5 conv weights int16)
+//        pixels / channels; b5 conv weights int16; b6 conv weights int8 blocked)
 //   0xE8 xpad (a tap outside the input, in the widened domain)  0xF0/F4 d (δ plane)
 //   0xF8/FC dy (the δ plane of a blocked y: fmt b3, blocks of 32 pixels; b4, of 32 channels)
+//   0x100/104 wd (the δ plane of blocked conv weights, fmt b6: INT8_PLAN §11.11) — past
+//        0xFF, so the address is 9 bits (an IP of the 8-bit map aliases 0x100 to ap_ctrl)
 //   (bias: the per-channel parameter records; has_bias is ignored)
 //
 // Like the HLS slave, AW and W are taken one after the other and every
@@ -35,7 +37,7 @@ module cv8_ctrl_s_axi (
 
   input  logic        awvalid,
   output logic        awready,
-  input  logic [7:0]  awaddr,
+  input  logic [8:0]  awaddr,
   input  logic        wvalid,
   output logic        wready,
   input  logic [31:0] wdata,
@@ -45,7 +47,7 @@ module cv8_ctrl_s_axi (
   output logic [1:0]  bresp,
   input  logic        arvalid,
   output logic        arready,
-  input  logic [7:0]  araddr,
+  input  logic [8:0]  araddr,
   output logic        rvalid,
   input  logic        rready,
   output logic [31:0] rdata,
@@ -87,24 +89,25 @@ module cv8_ctrl_s_axi (
   output logic [31:0] fmt,
   output logic [31:0] xpad,
   output logic [63:0] d,
-  output logic [63:0] dy
+  output logic [63:0] dy,
+  output logic [63:0] wd
 );
-  localparam logic [7:0] A_CTRL = 8'h00, A_GIE = 8'h04, A_IER = 8'h08, A_ISR = 8'h0C,
-                          A_X0 = 8'h10, A_X1 = 8'h14, A_WEIGHT0 = 8'h1C, A_WEIGHT1 = 8'h20,
-                          A_BIAS0 = 8'h28, A_BIAS1 = 8'h2C, A_Y0 = 8'h34, A_Y1 = 8'h38,
-                          A_BATCH = 8'h40, A_IN_CH = 8'h48, A_IN_H = 8'h50, A_IN_W = 8'h58,
-                          A_OUT_CH = 8'h60, A_OUT_H = 8'h68, A_OUT_W = 8'h70, A_KH = 8'h78,
-                          A_KW = 8'h80, A_STRIDE_H = 8'h88, A_STRIDE_W = 8'h90,
-                          A_DIL_H = 8'h98, A_DIL_W = 8'hA0, A_PAD_TOP = 8'hA8,
-                          A_PAD_LEFT = 8'hB0, A_HAS_BIAS = 8'hB8, A_IS_DW = 8'hC0,
-                          A_Y_CS = 8'hC8, A_Y_CN = 8'hD0, A_Y_GS = 8'hD8,
-                          A_FMT = 8'hE0, A_XPAD = 8'hE8, A_D0 = 8'hF0, A_D1 = 8'hF4,
-                          A_DY0 = 8'hF8, A_DY1 = 8'hFC;
+  localparam logic [8:0] A_CTRL = 9'h00, A_GIE = 9'h04, A_IER = 9'h08, A_ISR = 9'h0C,
+                          A_X0 = 9'h10, A_X1 = 9'h14, A_WEIGHT0 = 9'h1C, A_WEIGHT1 = 9'h20,
+                          A_BIAS0 = 9'h28, A_BIAS1 = 9'h2C, A_Y0 = 9'h34, A_Y1 = 9'h38,
+                          A_BATCH = 9'h40, A_IN_CH = 9'h48, A_IN_H = 9'h50, A_IN_W = 9'h58,
+                          A_OUT_CH = 9'h60, A_OUT_H = 9'h68, A_OUT_W = 9'h70, A_KH = 9'h78,
+                          A_KW = 9'h80, A_STRIDE_H = 9'h88, A_STRIDE_W = 9'h90,
+                          A_DIL_H = 9'h98, A_DIL_W = 9'hA0, A_PAD_TOP = 9'hA8,
+                          A_PAD_LEFT = 9'hB0, A_HAS_BIAS = 9'hB8, A_IS_DW = 9'hC0,
+                          A_Y_CS = 9'hC8, A_Y_CN = 9'hD0, A_Y_GS = 9'hD8,
+                          A_FMT = 9'hE0, A_XPAD = 9'hE8, A_D0 = 9'hF0, A_D1 = 9'hF4,
+                          A_DY0 = 9'hF8, A_DY1 = 9'hFC, A_WD0 = 9'h100, A_WD1 = 9'h104;
 
   // Write channel ------------------------------------------------------------------
   typedef enum logic [1:0] {WR_IDLE, WR_DATA, WR_RESP} wst_t;
   wst_t       wst;
-  logic [7:0] waddr;
+  logic [8:0] waddr;
   logic       w_hs;                        // the W handshake (inputs: wvalid)
   logic       w_do;                        // the write lands (first WR_RESP cycle)
   logic [31:0] wdata_q;                    // the W channel, registered at the handshake
@@ -124,7 +127,7 @@ module cv8_ctrl_s_axi (
       WR_RESP: if (bready)  wst <= WR_IDLE;
       default: wst <= WR_IDLE;
     endcase
-    if (awvalid && awready) waddr <= {awaddr[7:2], 2'b00};
+    if (awvalid && awready) waddr <= {awaddr[8:2], 2'b00};
     if (w_hs) begin
       wdata_q <= wdata;
       wstrb_q <= wstrb;
@@ -140,7 +143,7 @@ module cv8_ctrl_s_axi (
   logic [1:0] int_ier, int_isr;
   logic       ar_hs;                       // the AR handshake (inputs: arvalid)
   logic       rd_do;                       // the read is taken (the cycle after ar_hs)
-  logic [7:0] raddr;                       // araddr, registered at the handshake
+  logic [8:0] raddr;                       // araddr, registered at the handshake
   logic       task_ap_done, task_ap_ready, auto_restart_done;
 
   assign ar_hs             = arvalid && arready;
@@ -191,6 +194,7 @@ module cv8_ctrl_s_axi (
       xpad <= '0;
       d <= '0;
       dy <= '0;
+      wd <= '0;
     end else begin
       int_irq <= int_gie && (|int_isr);
 
@@ -254,6 +258,8 @@ module cv8_ctrl_s_axi (
           A_D1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) d[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_DY0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) dy[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           A_DY1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) dy[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_WD0: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) wd[8*k_ +: 8] <= wdata_q[8*k_ +: 8];
+          A_WD1: for (int k_ = 0; k_ < 4; k_++) if (wstrb_q[k_]) wd[32 + 8*k_ +: 8] <= wdata_q[8*k_ +: 8];
           default: ;
         endcase
       end
@@ -328,6 +334,8 @@ module cv8_ctrl_s_axi (
         A_D1: rdata <= d[63:32];
         A_DY0: rdata <= dy[31:0];
         A_DY1: rdata <= dy[63:32];
+        A_WD0: rdata <= wd[31:0];
+        A_WD1: rdata <= wd[63:32];
         default: ;
       endcase
     end
