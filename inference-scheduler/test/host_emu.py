@@ -462,8 +462,10 @@ static inline void XMatmulkernel_Start(XMatmulkernel *p)
 # kernels/conv_i8_rtl/tb/verilator/cv8_ref.h behind the 8-bit driver's API (bit-exact
 # with int8_spec): x int8 (x 2^(7 - δ)) or int16, xpad for a tap outside the input,
 # int8 weights in their layout, the channel records, acc wrapped at 40 bits,
-# y = sat(rne(acc / 2^s)) int16 or int8 through the y channel pattern.  Blocked y
-# (fmt b3 / b4) is not modelled: the scheduler does not emit it yet.
+# y = sat(rne(acc / 2^s)) int16 or int8 through the y channel pattern; int16 weights
+# read by the operand rule (fmt b5) or rounded on load into int8 blocks of two layout
+# words (fmt b5 + b6, int8_spec.w16blk_round).  Blocked y (fmt b3 / b4) and blocked
+# int8 weights (fmt b6 alone) are not modelled: the scheduler does not emit them yet.
 _CV8 = r"""
 #include "emu_common.h"
 #include <stdlib.h>
@@ -495,6 +497,7 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
 {
     const int xf = (t->fmt & 3u) == 3u ? 2 : (int)(t->fmt & 3u);
     const int y16 = (t->fmt & 4u) != 0;
+    const int wbr = (t->fmt & 96u) == 96u;   /* int16 rounded on load: int8_spec.w16blk_round */
     const int w16 = (t->fmt & 32u) != 0;     /* int16 conv weights (P4): int8_spec.w16_operand */
     const uint64_t hw = (uint64_t)t->in_h * t->in_w, ohw = (uint64_t)t->out_h * t->out_w;
     const uint64_t dws = ((uint64_t)t->kh * t->kw + 15u) / 16u * 16u;
@@ -504,7 +507,28 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
     uint32_t ni, c, m, oy, ox, khi, kwi;
     uint64_t pp, e;
     int64_t *xs;
+    uint8_t *bd = NULL;                                      /* wbr: each (channel, block)'s d */
+    const uint64_t nbw = (per_m / 16u + 1u) / 2u;
     if (!y16 && (t->fmt & 24u)) abort();                     /* blocked y: not modelled */
+    if ((t->fmt & 64u) && !wbr) abort();                     /* blocked int8 weights: not modelled */
+    if (wbr) {
+        bd = (uint8_t *)malloc((size_t)t->out_ch * nbw + 1u);
+        for (m = 0; m < t->out_ch; m++)
+            for (e = 0; e < nbw; e++) {
+                int64_t mx = 0, th;
+                int d = 0, dd;
+                for (pp = 32u * e; pp < 32u * e + 32u && pp < per_m; pp++) {
+                    const uint8_t *wb = (const uint8_t *)(uintptr_t)t->weight + 2u * ((uint64_t)m * per_m + pp);
+                    const int64_t v = (int16_t)(wb[0] | (wb[1] << 8));
+                    if ((v < 0 ? -v : v) > mx) mx = v < 0 ? -v : v;
+                }
+                for (dd = 1; dd <= 7; dd++) {
+                    th = 255 * ((int64_t)1 << (7 - dd)) - 1;
+                    if (mx <= th) d = dd;
+                }
+                bd[(size_t)m * nbw + e] = (uint8_t)d;
+            }
+    }
     xs = (int64_t *)malloc(sizeof(int64_t) * ((size_t)t->batch * t->in_ch * hw + 1u));
     for (ni = 0; ni < t->batch; ni++)
         for (c = 0; c < t->in_ch; c++)
@@ -544,7 +568,13 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
                                     : (uint64_t)m * per_m + (uint64_t)(c / 16u) * t->kh * t->kw * 16u
                                       + ((uint64_t)khi * t->kw + kwi) * 16u + c % 16u;
                                 int64_t wv;
-                                if (w16) {
+                                if (wbr) {
+                                    const uint8_t *wb = (const uint8_t *)(uintptr_t)t->weight + 2u * wi;
+                                    const int d = bd[(size_t)m * nbw + (wi - (uint64_t)m * per_m) / 32u];
+                                    int64_t q = emu_cv8_rne_shr((int16_t)(wb[0] | (wb[1] << 8)), 8 - d);
+                                    q = q > 127 ? 127 : q < -127 ? -127 : q;
+                                    wv = q * ((int64_t)1 << (7 - d));
+                                } else if (w16) {
                                     const uint8_t *wb = (const uint8_t *)(uintptr_t)t->weight + 2u * wi;
                                     wv = (int16_t)(wb[0] | (wb[1] << 8));
                                     wv = wv > 32639 ? 32639 : wv < -32639 ? -32639 : wv;
@@ -562,6 +592,7 @@ static inline void XConvkernel8_Start(XConvkernel8 *t)
                 }
         }
     free(xs);
+    free(bd);
 }
 """
 

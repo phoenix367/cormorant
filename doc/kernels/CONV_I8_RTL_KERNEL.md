@@ -19,7 +19,10 @@ two of the layout's 16-channel tiles ([32 input lanes](#32-input-lanes)).
   blocked like an activation (fmt b6, INT8_PLAN §11.11: P4 with a linear's int8 input
   blocked along K): a δ per 32 bytes of an output channel's weight row, read beside the
   weights, its `7 − δ` added to x's in the accumulating DSPs, at the int8 rate
-  ([Blocked int8 weights](#blocked-int8-weights-fmt-b6)).
+  ([Blocked int8 weights](#blocked-int8-weights-fmt-b6)).  Or int16 rounded into such
+  blocks as they are loaded (fmt b5 + b6, INT8_PLAN §11.11 step 3: P4 with the producer's
+  int16 activation, no δ plane) at the int8 rate
+  ([int16 weights rounded on load](#int16-weights-rounded-on-load-fmt-b5--b6)).
 - **Activations:** int8 (static, or in blocks of 32 channels with a δ plane) as they
   are, the 9-bit patch lanes on the B port.  Each pixel's 16-term sums are shifted by
   its block's `7 − δ` in the accumulating DSPs (`int8_spec`: the block sum enters the
@@ -38,24 +41,26 @@ two of the layout's 16-channel tiles ([32 input lanes](#32-input-lanes)).
 **Status (2026-12-20):** steps 1, 2a and 2b of §10.3, the area pass of §10.5, the
 packed datapath of §10.6, P4's kernel mode (§11.5 sub-step 2: int16 conv weights), the
 GEMV path of §11.10 (the x stream, the paired planes) and its step 2 (32 input lanes),
-§11.12's timing fixes, and the blocked int8 weights of §11.11 step 2 (fmt b6; bitstream
-`90bf8db25adc`).
+§11.12's timing fixes, the blocked int8 weights of §11.11 step 2 (fmt b6; bitstream
+`90bf8db25adc`) and its step 3, int16 weights rounded into blocks on load (fmt b5 + b6;
+bitstream `88c703d97c53`).
 - **Supported:** inputs int8 (static or blocked) and int16; int8 weights, or int16 ones
-  with an int8 x, or int8 ones blocked (fmt b6) with an int8 x; the per-channel records; static int8 / int16 outputs with the y channel
+  with an int8 x, or int8 ones blocked (fmt b6) — or int16 ones rounded into such blocks on
+  load (fmt b5 + b6) — with an int8 x; the per-channel records; static int8 / int16 outputs with the y channel
   pattern; the padding value; int8 outputs blocked along pixels (the attention's P·V, so
   the o_proj input is blocked) and along channels (a CNN conv that only convs read).
 - **Verified:** the testbench, the fixtures of the specification, the DSP48E2 check and
-  the random gate pass.  Out of context it closes 300 MHz (WNS +0.045 ns) in 28.1 k
-  LUT, 47.2 k FF, 71.5 BRAM tiles, 50 URAM and 582 DSP; with 16 input lanes 20.9 k LUT,
+  the random gate pass.  Out of context it closes 300 MHz (WNS +0.021 ns) in 29.8 k
+  LUT, 49.5 k FF, 71.5 BRAM tiles, 50 URAM and 582 DSP; with 16 input lanes 20.9 k LUT,
   32.9 k FF, 52.5 BRAM tiles and 294 DSP ([Resources and timing](#resources-and-timing)).
-  On the board in the 8-bit bitstreams (INT8_PLAN §11.10–§11.12, §11.11 step 2).
+  On the board in the 8-bit bitstreams (INT8_PLAN §11.10–§11.12, §11.11 steps 2–3).
 - **Not yet:** netlist equivalence (`tools/neteq`).
 
 ## Building and testing
 
 ```bash
 make TestConvI8Rtl            # Verilator testbench (build/kernels/conv_i8_rtl/vl/Vtb)
-ctest -R ConvI8               # TestConvI8Rtl: 80 fixtures + 200 random jobs (~30 s);
+ctest -R ConvI8               # TestConvI8Rtl: 86 fixtures + 200 random jobs (~30 s);
                               # ConvI8RtlFixtures: the fixtures are int8_spec's;
                               # ConvI8RtlDsp: cv8_mac_chain against Vivado's DSP48E2 model;
                               # ConvI8RtlDriver: the driver's register table vs the RTL
@@ -89,11 +94,11 @@ count on its upgrade.
 
 | offset | register |
 |---|---|
-| 0xE0 | fmt: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16, b3 / b4 y int8 blocked along pixels / channels (b2 over b3 over b4), b5 conv weights int16, b6 conv weights int8 blocked |
+| 0xE0 | fmt: b1:0 x (0 int8 static, 1 int8 blocked, 2 int16), b2 y int16, b3 / b4 y int8 blocked along pixels / channels (b2 over b3 over b4), b5 conv weights int16, b6 conv weights int8 blocked (with b5: int16 rounded into blocks on load) |
 | 0xE8 | xpad: a tap outside the input, as the accumulator sees it.  An int8 x: its byte · 2^7, 0 or −128 · 2^7 = −16384 for an offset (unsigned, `u − 128`) static x (the byte is bits 14:7; bits 15 and 6:0 are ignored); an int16 x: any value |
 | 0xF0 / 0xF4 | d: the δ plane of a blocked x |
 | 0xF8 / 0xFC | dy: the δ plane of a blocked y |
-| 0x100 / 0x104 | wd: the δ plane of blocked weights (fmt b6), 16-byte aligned |
+| 0x100 / 0x104 | wd: the δ plane of blocked weights (fmt b6 alone; not read with b5), 16-byte aligned |
 
 The map passes 0xFF with `wd`, so the AXI-Lite address is 9 bits; an IP of the 8-bit map
 (bitstreams before this one) decodes 0x100 as ap_ctrl, so a driver writes `wd` only for a
@@ -165,6 +170,37 @@ exponent folds into the channel's shift (`dwc`, INT8_PLAN §9.7).
 64); a job outside that writes nothing.  The other fmt bits keep their meaning.  An
 offset (unsigned) x's 128 · Σ w · 2^7 would in general not fit the int32 bias at 16-bit
 weights; P4's x, the LLM weight image, is signed.
+
+### int16 weights rounded on load (fmt b5 + b6)
+
+INT8_PLAN §11.11 step 3 (the maintainer's choice of design: the consumer rounds, not the
+producers): P4's A is the producer's int16 activation, as for fmt b5, and the weight loader
+rounds it into fmt b6's int8 blocks as it reads it — no δ plane in memory, no producer
+change.
+- **The contract:** fmt b5 and b6 set; fmt b6's otherwise (an int8 x, a standard conv,
+  `kh · kw ≤ 16`); the weights in the int16 layout (fmt b5's); `wd` is not read.  Outside
+  it the job writes nothing.
+- **The arithmetic** (`int8_spec.w16blk_round`, `matmul_w16blk`): per output channel and
+  block of two layout words (32 int16 of the row; a run's lone last word a block of its
+  own: the specification's short last block), d is the largest in [0, 7] with every
+  |w| ≤ 255 · 2^(7 − d) − 1 (the thresholds 32639, 16319, ..., 254: rne(w / 2^(8 − d)) then
+  lies in [−127, 127]), or 0 where none is (|w| > 32639: saturated); each weight becomes
+  `q = sat127(rne(w / 2^(8 − d)))` with the code `7 − d`, as fmt b6's weight and δ byte
+  would be.  The value `q · 2^(7 − d)` is A at the base e − 8 times 2^7, so in P4's roles
+  the records' shift is S − 1 (S = max_j e + f_w[j] − f_out[j]) and x's δ_j are fmt b5's.
+- **The loader** (`cv8_wload`, 8 stages, an entry every second beat): r1 the beat, r2 its
+  8 lanes' |w| (17 bits), r3 the block's maxima per lane and its first three beats held; at
+  the block's last beat (beat 3, or the run's last) k1–k3 the maximum over the lanes, k4 d
+  from the thresholds; then the word's 16 lanes rounded (a shift by 7 − d keeping the half
+  bit, the sticky bits below it, ties to even) and pushed with `~d`, the block's second word
+  the next cycle.  A run reserves half its beats of FIFO credit; no δ bursts.
+- **The rate:** the engine's int8 one (one instant a tap); the A read is fmt b5's (two
+  bytes an element).  A P4 call re-reads A once per chunk of output rows (65 536
+  accumulators: 4096 / (out_w · m_tiles) rows), so at many rows the int16 A's bytes
+  bound it, not the MACs: base's q (K = M = 416) at kw 2 takes 32 591 / 53 015 / 114 772 /
+  378 430 cycles at 128 / 256 / 512 / 1024 rows (Verilator, ideal memory), fmt b6's int8 A
+  248 282 at 1024.  The scheduler splits such calls into row pieces
+  (`matmul_conv8.row_pieces`).
 
 ### Blocked int8 weights (fmt b6)
 
@@ -689,16 +725,24 @@ the bench's random timing (every port's R at its own p_rvalid in [0.25, 1], late
 
 xck26-sfvc784-2LV-c, out of context (`make synth_conv_i8_rtl`; Vivado 2025.2, place and
 route at 3.333 ns, 2026-11-24; the int16 weights 2026-11-25; the GEMV path and the 32
-input lanes 2026-11-26; §11.12's timing fixes and the blocked weights 2026-12-20):
+input lanes 2026-11-26; §11.12's timing fixes, the blocked weights and the int16 weights
+rounded on load 2026-12-20):
 
-| | ConvKernel8 (blocked int8 weights, §11.11 step 2) | §11.12's timing fixes | 32 input lanes, §11.10 step 2 | the GEMV path, §11.10 | int16 weights, §11.5 | biases in BRAM, §10.7 | packed, §10.6 | after the area pass | steps 1 + 2 | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| LUT (of which LUTRAM) | 28.1 k (7.6 k) | 27.0 k (7.5 k) | 27.1 k (7.5 k) | 20.9 k (4.7 k) | 18.6 k (4.6 k) | 18.2 k (4.6 k) | 19.5 k (5.8 k) | 20.0 k | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
-| FF | 47.2 k | 46.0 k | 45.1 k | 32.9 k | 30.7 k | 30.4 k | 29.8 k | 38.0 k | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
-| BRAM tiles | 71.5 (48 RAMB36 + 47 RAMB18) | 71.5 | 71.5 (48 RAMB36 + 47 RAMB18) | 52.5 (12 RAMB36 + 81 RAMB18) | 52.5 | 52.5 | 44.5 (4 RAMB36 + 81 RAMB18) | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 46 | 60 |
-| URAM | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 48 |
-| DSP48E2 | 582 | 582 | 582 | 294 | 294 | 294 | 294 | 518 | 518 | 518 | 518 | 518 |
-| WNS at 300 MHz | +0.045 ns | +0.019 ns | +0.014 ns | +0.038 ns | +0.015 ns | +0.023 ns | +0.020 ns | +0.018 ns | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
+| | ConvKernel8 (int16 rounded on load, §11.11 step 3) | blocked int8 weights, §11.11 step 2 | §11.12's timing fixes | 32 input lanes, §11.10 step 2 | the GEMV path, §11.10 | int16 weights, §11.5 | biases in BRAM, §10.7 | packed, §10.6 | after the area pass | steps 1 + 2 | steps 1 + 2a | step 1 | ConvKernel (AREA_PLAN §6) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| LUT (of which LUTRAM) | 29.8 k (7.9 k) | 28.1 k (7.6 k) | 27.0 k (7.5 k) | 27.1 k (7.5 k) | 20.9 k (4.7 k) | 18.6 k (4.6 k) | 18.2 k (4.6 k) | 19.5 k (5.8 k) | 20.0 k | 23.8 k (5.8 k) | 22.1 k (5.1 k) | 18.8 k (5.1 k) | 13.7 k (3.9 k) |
+| FF | 49.5 k | 47.2 k | 46.0 k | 45.1 k | 32.9 k | 30.7 k | 30.4 k | 29.8 k | 38.0 k | 38.4 k | 37.9 k | 36.4 k | 36.2 k |
+| BRAM tiles | 71.5 (48 RAMB36 + 47 RAMB18) | 71.5 | 71.5 | 71.5 (48 RAMB36 + 47 RAMB18) | 52.5 (12 RAMB36 + 81 RAMB18) | 52.5 | 52.5 | 44.5 (4 RAMB36 + 81 RAMB18) | 46 (6 RAMB36 + 80 RAMB18) | 46 | 46 | 46 | 60 |
+| URAM | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 48 |
+| DSP48E2 | 582 | 582 | 582 | 582 | 294 | 294 | 294 | 294 | 518 | 518 | 518 | 518 | 518 |
+| WNS at 300 MHz | +0.021 ns | +0.045 ns | +0.019 ns | +0.014 ns | +0.038 ns | +0.015 ns | +0.023 ns | +0.020 ns | +0.018 ns | +0.037 ns | +0.050 ns | +0.031 ns | +0.001 ns |
+
+**int16 weights rounded on load (§11.11 step 3)** against the blocked weights' kernel (same
+flow): +1.7 k LUT (+0.35 k of them shift registers), +2.3 k FF, no block RAM, UltraRAM or DSP
+(WNS +0.021 ns, WHS +0.027 ns, no `Synth 8-4767`), nearly all in the weight loader (now
+2 551 LUT, 3 157 FF): each beat's eight |w| and the block's running maxima per lane, the
+block's first three beats held, the maximum tree and the threshold compares, the rounding of
+a word's 16 lanes.
 
 **Blocked int8 weights (§11.11 step 2)** against the kernel with §11.12's timing fixes (both
 routed the same day, same flow): +1 093 LUT (+105 as memory), +1 180 FF, no block RAM,
@@ -836,7 +880,7 @@ accumulators take 2 more URAM.
 ## Verification
 
 - **`TestConvI8Rtl`:**
-  - the 80 fixtures of `scripts/gen_fixtures.py`:
+  - the 86 fixtures of `scripts/gen_fixtures.py`:
     - layers built as the studies build them (`encode_weights`, `block_round_float`
       along channels, the output exponent from the result);
     - three raw ones: every shift 0–39, saturation, full-range biases;

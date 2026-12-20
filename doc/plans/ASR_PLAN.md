@@ -1001,3 +1001,9 @@ bit-exact with the specification under the study's policy
 `opt+i8a16+i8r1+i8p16+i8o16`, WER tiny 4.60 % / base 3.00 % (int16 4.58 / 2.93 %),
 RTF 0.051 / 0.086 (0.074 / 0.131), a decode step 6.3 / 10.4 ms, the DMA pools
 60.1 / 111.1 MiB.  The design and the numbers: [INT8_PLAN](INT8_PLAN.md) §11.11.
+
+Since bitstream `88c703d97c53` (INT8_PLAN §11.11 step 3) ConvKernel8 rounds the int16
+inputs of the encoder's linears and the cross K / V into int8 blocks as it loads them
+(formats `..._i8o16_i8eb`, the generator's default where `kernels.conv.w16blk` is on):
+200 / 200 bit-exact again, WER tiny 4.63 % / base 3.02 %, the 1024-frame encode
+470.6 → 403.4 ms / 834.7 → 653.2 ms, RTF 0.049 / 0.079, the decode step unchanged.

@@ -75,6 +75,14 @@ package cv8_pkg;
   localparam int WB_OUTS   = G1_OUTS;
   localparam int WCW       = 3;                // a weight vector's block code
 
+  // int16 weights rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3, int8_spec.w16blk_round): a block
+  // of two layout words (32 int16, four beats) becomes two int8 entries at the largest d in [0, 7] whose
+  // rne(w / 2^(8 - d)) all lie in [-127, 127] — |w| <= 255 * 2^(7 - d) - 1 (WBR_THRESH(d)) for the
+  // block's largest |w|; none fits: d = 0, saturated.  Inside fmt b6's contract (kh * kw <= WB_MAXPOS).
+  function automatic logic [16:0] WBR_THRESH(input int d);
+    return 17'(255 * (1 << (7 - d)) - 1);
+  endfunction
+
   localparam int DSEG = 256;           // drain segment (pixels per channel run)
 
   // The x stream (xs, the GEMV geometry: 1 x kw at stride kw, kw in {1, 2, 4}, no
@@ -91,8 +99,10 @@ package cv8_pkg;
     logic [WA-1:0] x_w, w_w, b_w, y_w, d_w; // 16-byte word addresses (b: the parameter records, d: the δ plane)
     logic [1:0]  xfmt;                 // 0 int8 static, 1 int8 blocked, 2 int16
     logic        x16, y16;             // x / y are int16
-    logic        w16;                  // conv weights int16 (fmt b5): two planes per tap, one window
-    logic        wblk;                 // conv weights int8 blocked (fmt b6): their δ plane at wd_w
+    logic        w16;                  // conv weights int16 (fmt b5 alone): two planes per tap, one window
+    logic        wblk;                 // conv weights int8 blocked (fmt b6): their δ plane at wd_w, or (wbr) rounded on load
+    logic        wbr;                  // fmt b5 + b6: int16 in memory (b5's layout), rounded into int8 blocks
+                                      // by the weight loader (no δ plane); the engine sees blocked int8
     logic [WA-1:0] wd_w;               // its 16-byte word address
     logic [11:0] wnb;                  // its bytes per output channel: ceil(ic_tiles * n_pos / 2)
     logic        pr;                   // int16 weights paired (out_ch <= 8): a tap's two planes on one
@@ -116,7 +126,7 @@ package cv8_pkg;
     logic [5:0]  lt_tiles;             // ceil(in_ch / LN): the sweeps' lane tiles
     logic [5:0]  n_pos;                // kh * kw
     logic [6:0]  n_win;                // instants per window: max(n_pos, 2), 2 * n_pos with int16 weights
-    logic [6:0]  wpos;                 // weight words per (output channel, tile): n_pos, 2 * n_pos (w16)
+    logic [6:0]  wpos;                 // weight words per (output channel, tile) in memory: n_pos, 2 * n_pos (w16, wbr)
     logic [3:0]  reach_h;              // (kh - 1) * dh  (< LBR)
     logic [12:0] row_words;            // out_w * m_tiles accumulator words per output row
     logic [12:0] per_m_words;          // weight words per output channel (standard): wpos * ic_tiles

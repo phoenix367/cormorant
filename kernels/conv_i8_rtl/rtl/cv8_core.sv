@@ -348,7 +348,7 @@ module cv8_core
   logic [WA-1:0] q_x, q_w, q_b, q_y, q_d, q_dy, q_wd;
   logic [31:0] q_ycs, q_ycn, q_ygs;
   logic [1:0]  q_xfmt;
-  logic        q_y16, q_yblk, q_ycblk, q_w16, q_wblk;
+  logic        q_y16, q_yblk, q_ycblk, q_w16, q_wblk, q_wbr;
   logic        w16_bad;                    // int16 weights outside their contract
   logic        wb_bad;                     // blocked weights outside theirs
   logic [15:0] q_xpad;
@@ -440,7 +440,7 @@ module cv8_core
       T_PB: case (ci)
         4'd0: begin ma = q_in_ch;                  mb = in_hw;                end
         4'd1: begin ma = q_out_ch;                 mb = out_hw;               end
-        4'd2: begin ma = q_w16 ? {n_pos[30:0], 1'b0} : n_pos;  mb = {25'b0, ic_tiles};  end
+        4'd2: begin ma = (q_w16 || q_wbr) ? {n_pos[30:0], 1'b0} : n_pos;  mb = {25'b0, ic_tiles};  end
         4'd3: begin ma = (q_in_ch + 32'd31) >> 5;  mb = in_hw;                end
         4'd4: begin ma = (q_out_ch + 32'd31) >> 5; mb = out_hw;               end
         default: ;
@@ -512,9 +512,10 @@ module cv8_core
   always_ff @(posedge clk)
     w16_bad <= q_w16 && ((q_xfmt == 2'd2) || q_dwm || (n_pos > 32'(W16_MAXPOS)));
 
-  // blocked int8 weights (fmt b6): int8 weights (b5 clear), an int8 x (static or
-  // blocked: x's code 7 - δ plus the weights' stays within 14), standard, kh * kw <=
-  // WB_MAXPOS (a run's δ bytes within two words; n_pos holds from T_PA's cycle 10).
+  // blocked int8 weights (fmt b6): int8 weights (b5 clear) or int16 ones rounded on
+  // load (b5 + b6: q_wbr, q_w16 clear), an int8 x (static or blocked: x's code 7 - δ
+  // plus the weights' stays within 14), standard, kh * kw <= WB_MAXPOS (a run's δ
+  // bytes within two words; n_pos holds from T_PA's cycle 10).
   // Their δ row: one byte per two weight words of a channel, ceil(pmw / 2) (pmw from
   // T_PB's cycle 6); an m-group's rows: mtpg of 16 (mtpg <= MPG, no multiplier).
   logic [11:0] wnb;
@@ -538,8 +539,9 @@ module cv8_core
       q_ycblk <= r_fmt[4] && !r_fmt[3] && !r_fmt[2];
       q_xfmt <= (r_fmt[1:0] == 2'd3) ? 2'd2 : r_fmt[1:0];
       q_y16  <= r_fmt[2];
-      q_w16  <= r_fmt[5];
+      q_w16  <= r_fmt[5] && !r_fmt[6];       // two planes in the engine
       q_wblk <= r_fmt[6];
+      q_wbr  <= r_fmt[5] && r_fmt[6];        // int16 in memory, blocked int8 in the engine
       q_wd   <= r_wd[WA+3:4];
       q_xpad <= r_xpad[15:0];
       {q_batch, q_in_ch, q_in_h, q_in_w} <= {r_batch, r_in_ch, r_in_h, r_in_w};
@@ -691,7 +693,7 @@ module cv8_core
       // (paired) one instant on a DSP's two fields
       j_n_win    <= (q_w16 && !q_pr) ? {n_pos[5:0], 1'b0}
                                      : ((n_pos[5:0] < 6'd2) ? 7'd2 : {1'b0, n_pos[5:0]});
-      j_wpos     <= q_w16 ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};
+      j_wpos     <= (q_w16 || q_wbr) ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};   // words in memory
       j_xs       <= q_xs;
       j_pr       <= q_pr;
       j_kwl      <= q_kwl;
@@ -703,7 +705,7 @@ module cv8_core
   always_comb begin
     j.x_w = q_x;  j.w_w = q_w;  j.b_w = q_b;  j.y_w = q_y;  j.d_w = q_d;
     j.xfmt = q_xfmt;  j.x16 = (q_xfmt == 2'd2);  j.y16 = q_y16;  j.xpad = q_xpad;  j.w16 = q_w16;
-    j.wblk = q_wblk;  j.wd_w = q_wd;  j.wnb = wnb;
+    j.wblk = q_wblk;  j.wbr = q_wbr;  j.wd_w = q_wd;  j.wnb = wnb;
     j.pr = j_pr;  j.xs = j_xs;  j.kwl = j_kwl;
     j.d_img = d_img;
     j.yblk = q_yblk;  j.ycblk = q_ycblk;  j.dy_w = q_dy;  j.dy_img = dy_img;

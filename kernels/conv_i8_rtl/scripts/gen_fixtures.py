@@ -42,6 +42,10 @@ the conv weight) are built as P4 builds them (``build_p4a8``: the LLM weight's i
 blocked by feature, one record shift S + 7) and checked in the generator against
 ``matmul_ablk``, the linear's own arithmetic; the others are convs whose weight rows are
 blocked (block_round_float along the layout's rows), plus raw ones at the shifts' extremes.
+The int16 weights rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3: ``w16blk_round``
+per block of two layout words, no δ plane) are P4 with an int16 A (``build_p4w16b``, one
+record shift S - 1, checked against ``matmul_w16blk``) and raw convs (``build_wbr_raw``:
+per-block magnitudes, the rule's thresholds, ties and -32768 planted, padded lanes).
 """
 import argparse
 import importlib.util
@@ -419,6 +423,101 @@ def build_p4a8(rng, label, K, N, M, kw, out_w=32, y16=True, plant=0.01):
     return c
 
 
+def wbr_round(c, w16):
+    """A conv's int16 weights [oc, ic, kh, kw] rounded on load as the kernel rounds them
+    (int8_spec.w16blk_round over each channel's layout row, zero lanes past ic, blocks of
+    two words): c["wq"] (int8, [-127, 127]) and c["wd"] (each block's d), the wblk path of
+    conv_spec; c["w16v"] the stored int16 values."""
+    oc, ic, kh, kw = w16.shape
+    nt = (ic + 15) // 16
+    row = np.zeros((oc, nt * 16, kh, kw), dtype=np.int64)
+    row[:, :ic] = w16
+    row = row.reshape(oc, nt, 16, kh, kw).transpose(0, 1, 3, 4, 2).reshape(oc, -1)
+    q, d = s8.w16blk_round(row)
+    q = q.reshape(oc, nt, kh, kw, 16).transpose(0, 1, 4, 2, 3).reshape(oc, nt * 16, kh, kw)[:, :ic]
+    if d.shape[1] != s8.wblk_blocks(ic, kh, kw):
+        raise AssertionError("w16blk_round's blocks differ from the layout's")
+    c["w16v"], c["wq"], c["wd"] = w16, q, d
+
+
+def wbr_values(rng, shape, frac=0.08):
+    """int16 values for rounding on load: rows at assorted magnitudes (a right shift of
+    0..15 per 32 of the last axis), a fraction at the rule's corners: each shift's threshold
+    and one past it, -32768, ties at each shift."""
+    v = rng.integers(-32768, 32768, size=shape) >> rng.integers(0, 16, size=shape[:-1] + (-(-shape[-1] // 32),)) \
+        .repeat(32, axis=-1)[..., :shape[-1]]
+    th = [255 * (1 << (7 - d)) - 1 for d in range(8)]
+    corners = np.array(th + [-t for t in th] + [min(t + 1, 32767) for t in th] + [-32768, 32767] +
+                       [((2 * j + 1) << (7 - d)) * sg for d in range(1, 8) for j in (3, 60) for sg in (1, -1)])
+    flat = v.reshape(-1)
+    pos = rng.choice(flat.size, size=max(1, int(frac * flat.size)), replace=False)
+    flat[pos] = rng.choice(corners, size=pos.size)
+    return flat.reshape(shape)
+
+
+def build_wbr_raw(rng, label, n=1, ic=16, h=6, w=6, oc=16, k=3, s=1, p=None, xfmt=XI8B, y16=False):
+    """A raw conv (every shift 0..39) with int16 weights rounded on load (fmt b5 + b6)."""
+    c = build_case(rng, label, n=n, ic=ic, h=h, w=w, oc=oc, k=k, s=s, p=p, xfmt=xfmt, y16=y16, raw=True)
+    wbr_round(c, wbr_values(rng, (c["oc"], c["ic"], c["kh"], c["kw"])))
+    c["wbr"] = c["wblk"] = True
+    if c["kh"] * c["kw"] > 16 or xfmt == XI16:
+        raise ValueError(f"{label}: rounding on load needs an int8 x and kh * kw <= 16")
+    lo, hi = (-32768, 32767) if y16 else (-128, 127)
+    acc, _g = conv_spec(c)
+    c["y"] = np.clip(s8.rne_shr(acc, c["shift"][None, :, None, None]), lo, hi)
+    return c
+
+
+def build_p4w16b(rng, label, K, N, M, kw, out_w=32, y16=True):
+    """P4 with an int16 A rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3): as
+    build_p4a8, but A is an int16 activation at one exponent e (the corners planted) in the
+    int16 layout; the kernel rounds each block of 32 along K (w16blk_round) and multiplies
+    at the base e - 8, so the record shift is S - 1 (S = max_j e + f_w - f_out).  Checked
+    against the linear's own arithmetic, matmul_w16blk at each column's exponent."""
+    if K % (16 * kw) or M % out_w:
+        raise ValueError(f"{label}: K % (16 kw) and M % out_w must be 0")
+    ic, oh = K // kw, M // out_w
+    bf = rng.standard_normal((K, M)) / np.sqrt(K) * rng.uniform(0.3, 3.0, size=(1, M))
+    bq, fw = s8.encode_weights(bf, axis=1)
+    af = rng.standard_normal((N, K)) * np.exp(rng.standard_normal((N, 1)) * 0.5)
+    af[rng.random((N, K)) < 0.01] *= 12.0
+    e = s8.base_exponent(float(np.abs(af).max())) + 8
+    a16 = np.clip(s8.rne_float(af * 2.0 ** e), -32768, 32767).astype(np.int64)
+    pl = rng.random((N, K)) < 0.03
+    a16[pl] = wbr_values(rng, (int(pl.sum()),), frac=1.0)
+    cf = (a16 * 2.0 ** -e) @ (bq * np.exp2(-fw)[None, :])
+    fo = np.array([s8.base_exponent(float(v)) for v in np.abs(cf).max(axis=0)]) + (8 if y16 else 0)
+    sh = e + fw - fo
+    S = int(sh.max())
+    sh = np.maximum(sh, S - 7)
+    fo = e + fw - sh
+    delta = 7 - (S - sh)
+    if not 1 <= S <= 40:
+        raise ValueError(f"{label}: the record shift {S - 1} is out of range")
+    c_ = np.arange(ic)[:, None]
+    t_ = np.arange(kw)[None, :]
+    kk = (c_ // 16) * 16 * kw + 16 * t_ + c_ % 16                       # [ic, kw]
+    x = bq[kk].reshape(ic, kw, oh, out_w).transpose(0, 2, 3, 1).reshape(1, ic, oh, out_w * kw)
+    dpix = np.repeat(delta.reshape(oh, out_w), kw, axis=1)
+    d = np.broadcast_to(dpix, (1, (ic + 31) // 32, oh, out_w * kw)).copy()
+    c = dict(label=label, n=1, ic=ic, h=oh, w=out_w * kw, oc=N, kh=1, kw=kw, sh=1, sw=kw, dh=1, dw=1,
+             pt=0, pl=0, oh=oh, ow=out_w, dwm=0, xfmt=XI8B, y16=y16, xpad=0, ypat=None, yblk=False,
+             ycblk=False, w16=False, wblk=True, wbr=True)
+    c["x"], c["d"], c["f_x"] = x, d, 0
+    wbr_round(c, a16[:, kk][:, :, None, :])                             # [N, ic, 1, kw]: A's layout
+    c["f_w"] = np.zeros(N, dtype=np.int64)
+    c["bias"] = np.zeros(N, dtype=np.int64)
+    c["shift"] = np.full(N, S - 1, dtype=np.int64)
+    lo, hi = (-32768, 32767) if y16 else (-128, 127)
+    acc, _g = conv_spec(c)
+    c["y"] = np.clip(s8.rne_shr(acc, S - 1), lo, hi)
+    acc2, g2 = s8.matmul_w16blk(a16, e, bq, fw)
+    y2 = s8.requant(acc2, g2[None, :], fo[None, :], lo, hi)
+    if not np.array_equal(c["y"].reshape(N, M), y2):
+        raise AssertionError(f"{label}: the kernel's arithmetic differs from matmul_w16blk")
+    return c
+
+
 def build(rng):
     cs = []
     a = cs.append
@@ -558,6 +657,15 @@ def build(rng):
                  extremes=True))
     a(build_case(rng, "wb_raw_extremes_1x1_i8_y16", ic=96, oc=24, h=3, w=4, k=1, xfmt=XI8, y16=True,
                  raw=True, wblk=True, extremes=True))
+    # int16 conv weights rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3): P4 with an
+    # int16 A (kw 2 at Moonshine-base's K, kw 1 with a lone last word, kw 4, m-groups, an
+    # int8 y) and raw convs (padded lanes, a blocked or plain x)
+    a(build_p4w16b(rng, "wr_p4_1x2_k416_n48_m128_y16", K=416, N=48, M=128, kw=2))
+    a(build_p4w16b(rng, "wr_p4_1x1_k80_n24_m64_y16_lone_word", K=80, N=24, M=64, kw=1))
+    a(build_p4w16b(rng, "wr_p4_1x4_k256_n40_m64_y8", K=256, N=40, M=64, kw=4, y16=False))
+    a(build_p4w16b(rng, "wr_p4_1x2_k288_n80_m96_y16_mgroups", K=288, N=80, M=96, kw=2))
+    a(build_wbr_raw(rng, "wr_raw_3x3_i8b_40_20", ic=40, oc=20, h=6, w=7))
+    a(build_wbr_raw(rng, "wr_raw_1x1_i8_y16_96_24", ic=96, oc=24, h=3, w=4, k=1, xfmt=XI8, y16=True))
     return cs
 
 
@@ -573,7 +681,7 @@ def emit(cases):
     files = {}
     for idx, c in enumerate(cases):
         fmt = c["xfmt"] | (4 if c["y16"] else 0) | (8 if c["yblk"] else 0) | (16 if c["ycblk"] else 0) | \
-            (32 if c["w16"] else 0) | (64 if c.get("wblk") else 0)
+            (32 if c["w16"] or c.get("wbr") else 0) | (64 if c.get("wblk") else 0)
         xb, yb = (2 if c["xfmt"] == XI16 else 1), (2 if c["y16"] else 1)
         x = (c["x"].astype(np.int64).reshape(-1) & (0xFFFF if xb == 2 else 0xFF)).astype(
             np.uint16 if xb == 2 else np.uint8).view(np.uint8)
@@ -581,7 +689,8 @@ def emit(cases):
         files[pre + "x.hex"] = hexlines(x)
         if c["xfmt"] == XI8B:
             files[pre + "d.hex"] = hexlines(c["d"].astype(np.uint8).reshape(-1))
-        files[pre + "w.hex"] = hexlines(w_image16(c["wq"], c["kh"], c["kw"]) if c["w16"]
+        files[pre + "w.hex"] = hexlines(w_image16(c["w16v"], c["kh"], c["kw"]) if c.get("wbr")
+                                        else w_image16(c["wq"], c["kh"], c["kw"]) if c["w16"]
                                         else w_image(c["wq"], c["dwm"], c["kh"], c["kw"]))
         files[pre + "b.hex"] = hexlines(records(c["bias"], c["shift"]))
         # y: dense NCHW (the job writes it with its y channel pattern)
@@ -591,7 +700,7 @@ def emit(cases):
         files[pre + "y.hex"] = hexlines(yby)
         if c["yblk"] or c["ycblk"]:
             files[pre + "dy.hex"] = hexlines(c["dy"].astype(np.uint8).reshape(-1))
-        if c.get("wblk"):                      # the weights' δ plane [out_ch][wblk_blocks]
+        if c.get("wblk") and not c.get("wbr"):   # the weights' δ plane [out_ch][wblk_blocks]
             files[pre + "wd.hex"] = hexlines(np.asarray(c["wd"]).astype(np.uint8).reshape(-1))
         man.append(" ".join(str(v) for v in (
             idx, c["n"], c["ic"], c["h"], c["w"], c["oc"], c["oh"], c["ow"], c["kh"], c["kw"],

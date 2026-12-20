@@ -149,8 +149,8 @@ module cv8_engine
     jq_kw        <= j.kw;
     jq_n_pos     <= j.n_pos;
     jq_n_win     <= j.n_win;
-    jq_n_tap     <= j.wpos;
-    jq_n_iss     <= (j.w16 && j.pr) ? {1'b0, j.n_pos} : j.wpos;
+    jq_n_tap     <= j.wbr ? {1'b0, j.n_pos} : j.wpos;      // (wbr: an int8 entry per position)
+    jq_n_iss     <= ((j.w16 && j.pr) || j.wbr) ? {1'b0, j.n_pos} : j.wpos;
     jq_w16       <= j.w16;
     jq_pr        <= j.w16 && j.pr;
     jq_pop2      <= j.w16 && !j.pr;

@@ -420,6 +420,45 @@ def matmul_ablk(aq, f_a: int, ad, wq, f_w, block: int = BLOCK, dmax: int = DELTA
     return matmul(aq, f_a, ad, wq, f_w, block, dmax, bias_acc, acc_bits)
 
 
+# ------------------------------------------------------------------ int16 conv weights rounded on load (P4's int16 A)
+# ConvKernel8's fmt b5 + b6 (INT8_PLAN §11.11 step 3): the conv weights int16 in memory (fmt b5's layout),
+# which the weight loader rounds into int8 blocks of two layout words (32 elements, fmt b6's blocks) as
+# it reads them — a producer's int16 at one exponent e read as the blocked int8 of base e - W16BLK_SHIFT,
+# without a δ plane.  Per block, d = the largest shift in [0, DELTA_MAX] at which every
+# rne_shr(w, W16BLK_SHIFT - d) lies in [-127, 127] (none: 0, saturated), the elements rne_shr(w, 8 - d)
+# saturated to [-127, 127] (block_round, lo = W8_LO): no -128, the packed pair's range.  Bounds: |w| <=
+# 255 * 2^(7 - d) - 1 fits at d (W16BLK_THRESH), so a block's largest |w| alone decides.
+W16BLK_SHIFT = 8
+W16BLK_THRESH = tuple(255 * (1 << (DELTA_MAX - d)) - 1 for d in range(DELTA_MAX + 1))   # d = 0 .. 7
+
+
+def w16blk_round(x16, block: int = BLOCK, dmax: int = DELTA_MAX) -> Tuple[np.ndarray, np.ndarray]:
+    """int16 values [..., K] (blocks of ``block`` consecutive elements along the last axis, a short last
+    one allowed — P4's A row-major [N][K], K a multiple of 16: a block is 32 consecutive k) as ConvKernel8's
+    weight loader rounds them (fmt b5 + b6): returns (q [..., K] in [-127, 127], d [..., ceil(K / block)]);
+    the value q * 2^-(e - W16BLK_SHIFT + d) for an input at 2^-e."""
+    x = np.asarray(x16, dtype=np.int64)
+    if x.size and (x.min() < -32768 or x.max() > 32767):
+        raise ValueError("w16blk_round: an input outside int16")
+    K = x.shape[-1]
+    kp = -(-K // block) * block
+    if kp != K:                                    # zeros past K: they do not move a block's maximum
+        x = np.concatenate([x, np.zeros(x.shape[:-1] + (kp - K,), np.int64)], axis=-1)
+    q, d = block_round(x, W16BLK_SHIFT, block, dmax, lo=W8_LO, hi=W8_HI)
+    return q[..., :K], d
+
+
+def matmul_w16blk(x16, f_x: int, wq, f_w, block: int = BLOCK, dmax: int = DELTA_MAX,
+                  bias_acc=None, acc_bits: int = ACC_BITS) -> Tuple[np.ndarray, np.ndarray]:
+    """P4 with an int16 A rounded on load (ConvKernel8 fmt b5 + b6): C = A B for A [..., N, K] int16 at
+    one exponent f_x, rounded by w16blk_round, times B = wq [K, M] int8 at the per-column exponents f_w:
+    ``matmul_ablk`` of the rounded A at the base f_x - W16BLK_SHIFT.  Returns (acc, g): value =
+    acc * 2^-g, g = f_x - W16BLK_SHIFT + dmax + f_w; the kernel's records shift S + dmax as fmt b6's,
+    S = max_j (f_x - W16BLK_SHIFT + f_w[j] - f_out[j])."""
+    aq, ad = w16blk_round(x16, block, dmax)
+    return matmul_ablk(aq, f_x - W16BLK_SHIFT, ad, wq, f_w, block, dmax, bias_acc, acc_bits)
+
+
 def ablk_acc_bound(wq, delta=None, dmax: int = DELTA_MAX) -> np.ndarray:
     """The largest |accumulator| (before the bias) of P4's ConvKernel8 call with an int8 blocked A
     (fmt b6) over the int8 weights wq [K, M] of B, per output column: every element of A at

@@ -101,7 +101,7 @@ static uint64_t d_bytes(const Case& t) {
   return cv8_xfmt(t) == 1 ? (uint64_t)t.n * cv8_nb(t.ic) * t.h * t.w : 0;
 }
 static uint64_t w_bytes(const Case& t) { return cv8_w_bytes(t); }
-static uint64_t wd_bytes(const Case& t) { return cv8_wblk(t) ? t.oc * cv8_wnb(t) : 0; }
+static uint64_t wd_bytes(const Case& t) { return cv8_wblk(t) && !cv8_wbr(t) ? t.oc * cv8_wnb(t) : 0; }
 static uint64_t b_bytes(const Case& t) { return 8ull * t.oc; }
 static uint64_t y_elems(const Case& t) { return (uint64_t)t.n * t.oc * t.oh * t.ow; }
 // bytes from dy to one past the last δ byte (a blocked y: one per 32 elements of y)
@@ -132,7 +132,8 @@ static bool in_contract(const Case& t) {
          t.ycn % 16 == 0 && t.ycn <= 1280 && (!y_pattern(t) || t.n == 1 || (!t.ycs && !t.ycn)) &&
          (!cv8_ycblk(t) || (!t.ycs && !t.ycn)) &&           // a y blocked along channels: dense
          cv8_w16_ok(t) &&                                   // int16 weights: int8 x, standard, <= 32 taps
-         cv8_wblk_ok(t);                                    // blocked weights: int8 x and weights, <= 16 taps
+         cv8_wblk_ok(t);                                    // blocked weights (int8, or int16 rounded on load):
+                                                            // int8 x, standard, <= 16 taps
 }
 
 // The kernel's own paths (cv8_core, for the coverage line): the x stream — the
@@ -142,10 +143,11 @@ static bool xs_path(const Case& t) {
   return in_contract(t) && !t.dwm && t.kh == 1 && (t.kw == 1 || t.kw == 2 || t.kw == 4) && t.sw == t.kw &&
          (t.kw == 1 || t.dw == 1) && t.pt == 0 && t.pl == 0 && t.sh == 1 && t.w % 16 == 0 &&
          (uint64_t)t.ow * t.kw <= t.w && t.oh <= t.h && cv8_xfmt(t) != 2 &&
-         (mt == 1 || (mt == 2 && t.kw != 1 && !cv8_w16(t)));
+         (mt == 1 || (mt == 2 && t.kw != 1 && !(cv8_w16(t) && !cv8_wbr(t))));
 }
-static bool pr_path(const Case& t) { return in_contract(t) && cv8_w16(t) && t.oc <= 8; }
-static bool wb_path(const Case& t) { return in_contract(t) && cv8_wblk(t); }
+static bool pr_path(const Case& t) { return in_contract(t) && cv8_w16(t) && !cv8_wbr(t) && t.oc <= 8; }
+static bool wb_path(const Case& t) { return in_contract(t) && cv8_wblk(t) && !cv8_wbr(t); }
+static bool wr_path(const Case& t) { return in_contract(t) && cv8_wbr(t); }
 
 // ---------------------------------------------------------------------------
 // Simulation harness
@@ -272,11 +274,38 @@ struct Tb {
     for (uint64_t i = 0; i < wd_bytes(t); i++)                     // the low 3 bits count
       mem.wr8(t.wdp + i, (uint8_t)(U(0, 3) == 0 ? U(0, 255) : U(0, 3) == 0 ? 7 * U(0, 1) : U(0, 7)));
     for (uint64_t i = 0; i < w_bytes(t); i++) mem.wr8(t.wt + i, 0);
+    // int16 weights rounded on load: each (channel, block) at its own magnitude (a right
+    // shift of 0-15), a tenth of the elements at the rule's corners (the shifts' thresholds,
+    // one past them, -32768, ties)
+    std::vector<int> wr_sh;
+    if (cv8_wbr(t)) {
+      wr_sh.resize((size_t)t.oc * cv8_wnb(t));
+      for (auto& v : wr_sh) v = U(0, 15);
+    }
     for (uint32_t m = 0; m < t.oc; m++)
       for (uint32_t c = (t.dwm ? m : 0); c < (t.dwm ? m + 1 : t.ic); c++)
         for (uint32_t khi = 0; khi < t.kh; khi++)
           for (uint32_t kwi = 0; kwi < t.kw; kwi++)
-            if (cv8_w16(t) && !t.dwm) {
+            if (cv8_wbr(t) && !t.dwm) {
+              const int bs = wr_sh[(size_t)m * cv8_wnb(t) + cv8_wblock(t, c, khi, kwi)];
+              int v;
+              if (U(0, 9) == 0) {
+                const int dd = U(0, 7);
+                const int th = (int)cv8_wbr_thresh(dd);
+                switch (U(0, 5)) {
+                  case 0:  v = th; break;
+                  case 1:  v = -th - U(0, 1); break;
+                  case 2:  v = th + 1; break;
+                  case 3:  v = -32768; break;
+                  case 4:  v = ((U(-127, 127) << 1) | 1) << (7 - dd); break;    // a tie at d
+                  default: v = 32767;
+                }
+                v = std::max(-32768, std::min(32767, v));
+              } else {
+                v = U(-32768, 32767) >> bs;
+              }
+              mem.wr16(t.wt + cv8_w_index(t, m, c, khi, kwi), (uint16_t)(int16_t)v);
+            } else if (cv8_w16(t) && !t.dwm) {
               // the operand rule's corners: saturation and a low byte 0x80
               static const int16_t corner[] = {-32768, -32767, -32641, -32640, -32639, -32638,
                                                32767, 32766, 32640, 32639, 32638, -128, 128, 0x80,
@@ -293,8 +322,8 @@ struct Tb {
     const double xmag = xf == 2 ? (t.data_mode ? 18000.0 : 300.0)
                                 : (t.data_mode ? 70.0 : 14.0) * (xf == 1 ? 16.0 : 128.0);
     const double taps = (double)(t.dwm ? 1 : t.ic) * t.kh * t.kw;
-    const double amag = std::sqrt(std::max(1.0, taps)) * xmag * (cv8_w16(t) ? 18900.0 : 73.0) *
-                        (cv8_wblk(t) ? 16.0 : 1.0);
+    const double amag = std::sqrt(std::max(1.0, taps)) * xmag *
+                        (cv8_wbr(t) ? 4000.0 : (cv8_w16(t) ? 18900.0 : 73.0) * (cv8_wblk(t) ? 16.0 : 1.0));
     const int cbits = cv8_yb(t) == 2 ? 15 : 7;
     const int s0 = std::max(0, (int)std::lround(std::log2(std::max(1.0, amag))) - cbits);
     const int bmode = U(0, 2);
@@ -649,6 +678,10 @@ static Case random_case(std::mt19937& rng) {
   if (!t.no_oracle) {
     const bool ok = !t.dwm && (t.fmt & 3) != 2 && !(t.fmt & 32) && t.kh * t.kw <= 16;
     if (ok ? U(0, gemv ? 1 : 2) == 0 : U(0, 29) == 0) t.fmt |= 64;
+    // int16 weights rounded on load (fmt b5 + b6, P4's int16 A read as int8 blocks): half
+    // the int16-weight jobs inside fmt b6's contract, a few outside it
+    const bool okr = !t.dwm && (t.fmt & 3) != 2 && t.kh * t.kw <= 16;
+    if ((t.fmt & 32) && (okr ? U(0, 1) == 0 : U(0, 9) == 0)) t.fmt |= 64;
   }
   switch (U(0, 5)) {
     case 0:  t.xpad = -16384; break;
@@ -708,7 +741,7 @@ static std::vector<Case> load_fixtures(const std::string& dir) {
     t.bv = read_hex(dir + pre + "b.hex");
     t.yv = read_hex(dir + pre + "y.hex");
     if (cv8_yblk(t) || cv8_ycblk(t)) t.dyv = read_hex(dir + pre + "dy.hex");
-    if (cv8_wblk(t)) t.wdv = read_hex(dir + pre + "wd.hex");
+    if (cv8_wblk(t) && !cv8_wbr(t)) t.wdv = read_hex(dir + pre + "wd.hex");
     out.push_back(std::move(t));
   }
   return out;
@@ -834,7 +867,7 @@ int main(int argc, char** argv) {
     cases.swap(sel);
   }
 
-  int pass = 0, fail = 0, n_xs = 0, n_pr = 0, n_wb = 0;
+  int pass = 0, fail = 0, n_xs = 0, n_pr = 0, n_wb = 0, n_wr = 0;
   for (auto& t : cases) {
     set_timing(perf ? "fast" : timing);
     place(t, crng);
@@ -845,11 +878,12 @@ int main(int argc, char** argv) {
       n_xs += xs_path(t);
       n_pr += pr_path(t);
       n_wb += wb_path(t);
+      n_wr += wr_path(t);
     }
   }
   std::printf("\n%d passed, %d failed  (%llu cycles simulated; %d jobs on the x stream, %d with paired "
-              "int16 weights, %d with blocked weights)\n", pass, fail, (unsigned long long)g_cycle, n_xs, n_pr,
-              n_wb);
+              "int16 weights, %d with blocked weights, %d with int16 weights rounded on load)\n", pass, fail,
+              (unsigned long long)g_cycle, n_xs, n_pr, n_wb, n_wr);
 #if VM_TRACE
   if (tb.tfp) tb.tfp->close();
 #endif

@@ -97,8 +97,11 @@ W16_POLICY = "opt+i8a16+i8r1+i8p16+i8o16"     # asr_study.W16_POLICY: the 8-bit 
 
 def default_formats(model: str) -> str:
     """demo/asr/<model>_<policy>_formats.json of asr_study.py formats: the opt policy's, or on
-    the 8-bit platform (AXI_PLATFORM=kv260_i8) the W8A16 policy's."""
-    policy = W16_POLICY if platform_config.is_i8() else "opt"
+    the 8-bit platform (AXI_PLATFORM=kv260_i8) the W8A16 policy's — with its i8eb (the linears
+    over the encoder frames on int8 blocks of their inputs, INT8_PLAN §11.11 step 3) where the
+    platform's ConvKernel8 rounds int16 conv weights on load (kernels.conv.w16blk)."""
+    from src import matmul_conv8
+    policy = (W16_POLICY + ("+i8eb" if matmul_conv8.blk_enabled() else "")) if platform_config.is_i8() else "opt"
     return os.path.join(REPO, "demo", "asr", f"{model}_{policy.replace('+', '_')}_formats.json")
 
 
@@ -246,7 +249,8 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", default=None, help="the checkpoint's directory (default demo/asr/assets/<model>)")
     ap.add_argument("--formats", default=None,
                     help="the calibrated exponents (default demo/asr/<model>_opt_formats.json; on the 8-bit "
-                         "platform, AXI_PLATFORM=kv260_i8, <model>_opt_i8a16_i8r1_i8p16_i8o16_formats.json)")
+                         "platform, AXI_PLATFORM=kv260_i8, <model>_opt_i8a16_i8r1_i8p16_i8o16_formats.json, "
+                         "..._i8o16_i8eb_formats.json where its ConvKernel8 has kernels.conv.w16blk)")
     ap.add_argument("--buckets", default=",".join(str(b) for b in BUCKETS),
                     help="encoder frames per encode entry: multiples of 64, at most 1024")
     ap.add_argument("--out-dir", default=None, help="default demo/asr/build/<model>_project")

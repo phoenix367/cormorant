@@ -17,10 +17,11 @@
 //   0xC8 y_cs  0xD0 y_cn  0xD8 y_gs — the y channel pattern (RPU_PLAN §13.2;
 //   0 = the dense NCHW output of the HLS kernel)
 //   0xE0 fmt (b1:0 x: 0 int8, 1 int8 blocked, 2 int16; b2 y int16; b3 / b4 y blocked along
-//        pixels / channels; b5 conv weights int16; b6 conv weights int8 blocked)
+//        pixels / channels; b5 conv weights int16; b6 conv weights int8 blocked; b5 + b6
+//        int16 conv weights rounded into int8 blocks on load: INT8_PLAN §11.11 step 3)
 //   0xE8 xpad (a tap outside the input, in the widened domain)  0xF0/F4 d (δ plane)
 //   0xF8/FC dy (the δ plane of a blocked y: fmt b3, blocks of 32 pixels; b4, of 32 channels)
-//   0x100/104 wd (the δ plane of blocked conv weights, fmt b6: INT8_PLAN §11.11) — past
+//   0x100/104 wd (the δ plane of blocked conv weights, fmt b6 alone: INT8_PLAN §11.11) — past
 //        0xFF, so the address is 9 bits (an IP of the 8-bit map aliases 0x100 to ap_ctrl)
 //   (bias: the per-channel parameter records; has_bias is ignored)
 //

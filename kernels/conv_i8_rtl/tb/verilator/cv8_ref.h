@@ -14,7 +14,11 @@
 //         int8_spec.w16_operand reads it: saturated to [−32 639, 32 639], a low byte
 //         0x80 read one higher, or (fmt b6, INT8_PLAN §11.11) a blocked int8 weight
 //         as int8_spec.matmul_wblk reads it: max(w, −127) · 2^(7 − δ), δ its block's
-//         (two words of the channel's row a block, a byte each at wd + m · wnb + word / 2)
+//         (two words of the channel's row a block, a byte each at wd + m · wnb + word / 2),
+//         or (fmt b5 + b6, INT8_PLAN §11.11 step 3) an int16 weight rounded on load: per
+//         block (the same two words, in the int16 layout) d = the largest in [0, 7] whose
+//         rne(w / 2^(8 − d)) all lie in [−127, 127] (none: 0), w' = that, saturated to
+//         [−127, 127], · 2^(7 − d) — int8_spec.w16blk_round
 //   acc = bias + Σ_taps x' · w            (40 bits, wrapping)
 //   y   = sat(rne(acc / 2^s))             (per output channel; int8 or int16)
 //   blocked y (fmt b3): per 32 pixels of a channel the largest d in [0, 7] at which
@@ -60,10 +64,15 @@ inline bool cv8_w16_ok(const Cv8Job& t) {
   return !cv8_w16(t) || (cv8_xfmt(t) != 2 && !t.dwm && t.kh * t.kw <= 32);
 }
 inline bool cv8_wblk(const Cv8Job& t) { return (t.fmt & 64) != 0; }
-// blocked int8 weights inside their contract: int8 weights, an int8 x, standard, kh * kw <= 16
+// fmt b5 + b6: int16 weights in memory, rounded into int8 blocks on load (no δ plane)
+inline bool cv8_wbr(const Cv8Job& t) { return (t.fmt & 96) == 96; }
+// blocked int8 weights inside their contract (int8 ones or int16 rounded on load): an int8 x,
+// standard, kh * kw <= 16
 inline bool cv8_wblk_ok(const Cv8Job& t) {
-  return !cv8_wblk(t) || (!cv8_w16(t) && cv8_xfmt(t) != 2 && !t.dwm && t.kh * t.kw <= 16);
+  return !cv8_wblk(t) || (cv8_xfmt(t) != 2 && !t.dwm && t.kh * t.kw <= 16);
 }
+// the largest |w| of a block that rounds into [-127, 127] at shift d (int8_spec.W16BLK_THRESH)
+inline int64_t cv8_wbr_thresh(int d) { return 255 * ((int64_t)1 << (7 - d)) - 1; }
 inline uint32_t cv8_wb(const Cv8Job& t) { return cv8_w16(t) && !t.dwm ? 2 : 1; }   // weight bytes
 inline uint32_t cv8_ic_tiles(uint32_t ic) { return (ic + 15) / 16; }
 inline uint32_t cv8_nb(uint32_t ic) { return (ic + 31) / 32; }
@@ -117,7 +126,8 @@ template <class Mem>
 void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                    std::vector<uint8_t>* dout = nullptr) {
   const int xf = cv8_xfmt(t);
-  const bool y16 = (t.fmt & 4) != 0, w16 = cv8_w16(t) && !t.dwm, wblk = cv8_wblk(t);
+  const bool y16 = (t.fmt & 4) != 0, wbr = cv8_wbr(t) && !t.dwm, w16 = cv8_w16(t) && !t.dwm && !wbr,
+             wblk = cv8_wblk(t) && !wbr;
   const uint64_t hw = (uint64_t)t.h * t.w, ohw = (uint64_t)t.oh * t.ow;
   out.assign((size_t)t.n * t.oc * ohw, 0);
   const bool yblk = cv8_yblk(t), ycblk = cv8_ycblk(t);
@@ -125,6 +135,24 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
   if (dout) dout->assign(ycblk ? (size_t)t.n * nbc * ohw : (size_t)t.n * t.oc * cv8_nyb(t), 0);
   std::vector<int64_t> accs((size_t)t.oc * ohw);   // one image's accumulators, [m][pixel]
   std::vector<int> sh(t.oc);
+  // int16 weights rounded on load: each (channel, block)'s d from the largest |w| of its two
+  // words in memory (all 16 lanes of each, as the loader reads them)
+  const uint64_t nwords = (uint64_t)cv8_ic_tiles(t.ic) * t.kh * t.kw, nbw = (nwords + 1) / 2;
+  std::vector<uint8_t> wbr_d(wbr ? (size_t)t.oc * nbw : 0);
+  for (uint32_t m = 0; wbr && m < t.oc; m++)
+    for (uint64_t b = 0; b < nbw; b++) {
+      int64_t mx = 0;
+      for (uint64_t wi = 2 * b; wi < std::min(nwords, 2 * b + 2); wi++)
+        for (int l = 0; l < 16; l++) {
+          const uint64_t a = t.wt + m * cv8_per_m(t) + (wi * 16 + l) * 2;
+          const int64_t v = (int16_t)(mem.rd8(a) | (mem.rd8(a + 1) << 8));
+          mx = std::max<int64_t>(mx, v < 0 ? -v : v);
+        }
+      int d = 0;
+      for (int dd = 1; dd <= 7; dd++)
+        if (mx <= cv8_wbr_thresh(dd)) d = dd;
+      wbr_d[(size_t)m * nbw + b] = (uint8_t)d;
+    }
   // the widened input, [ni][c][ih][iw]
   std::vector<int32_t> xs((size_t)t.n * t.ic * hw);
   for (uint32_t ni = 0; ni < t.n; ni++)
@@ -177,6 +205,12 @@ void cv8_reference(Mem& mem, const Cv8Job& t, std::vector<int32_t>& out,
                 if (wblk)                          // max(w, -127) * 2^(7 - δ)
                   wv = std::max<int64_t>(wv, -127) *
                        (1 << (7 - (mem.rd8(t.wdp + m * cv8_wnb(t) + cv8_wblock(t, c, khi, kwi)) & 7)));
+                if (wbr) {                         // rne(w / 2^(8 - d)) in [-127, 127], * 2^(7 - d)
+                  const int d = wbr_d[(size_t)m * nbw + cv8_wblock(t, c, khi, kwi)];
+                  int64_t q = cv8_rne_shr((int16_t)(mem.rd8(wa) | (mem.rd8(wa + 1) << 8)), 8 - d);
+                  q = std::min<int64_t>(127, std::max<int64_t>(-127, q));
+                  wv = q * (1 << (7 - d));
+                }
                 acc += xv * wv;
               }
           accs[(size_t)m * ohw + (uint64_t)oy * t.ow + ox] = cv8_wrap40(acc);

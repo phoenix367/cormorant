@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -224,18 +225,89 @@ class TestMoonshine8(unittest.TestCase):
             self.assertGreater(len(ids), 0)
 
 
+EB_POLICY = "opt+i8a16+i8r1+i8p16+i8o16+i8eb"
+
+
+@mock.patch.dict(os.environ, {"AXI_CONV_W16BLK": "1"})
+class TestMoonshine8Blk(unittest.TestCase):
+    """The policy's i8_eb (INT8_PLAN §11.11 step 3): the encoder's six linears and the cross
+    K / V read their int16 input as int8 blocks, ConvKernel8 rounding it on load (fmt b5 + b6,
+    axi.numeric ablk) — o_proj's blocks over P.V's head-padded layout (head dim 20 -> 32 here);
+    the decoder's own linears W8A16 as before.  The encoder output and the first logits equal
+    the specification's (QM with i8_eb), the encode entry's C on the software kernels its
+    simulation."""
+    T = 64
+
+    def _fe(self):
+        cfg, W, _, js = setup8()
+        return MoonshineFrontend(cfg, W, MoonshineFormats(dict(js, policy=EB_POLICY), cfg), i8=True)
+
+    def test_simulation_matches_specification(self):
+        from src.nodes import MatmulConvNode
+        cfg, W, _, js = setup8()
+        spec = mq.QM(TM.CFG, {k.removeprefix("model."): v.astype(np.float64) for k, v in W.items()},
+                     pol=dict(POLICY8, i8_eb=True), fmt=mq.load_formats_dict(js))
+        fe = self._fe()
+        ge = OnnxGraph(fe.encode_entry(self.T, output_xf=True))
+        p4 = [sn for sn in ge.nodes if isinstance(sn, MatmulConvNode)]
+        self.assertEqual(sum(sn.p4_blk for sn in p4), 6 * 2 + 2 * 2)       # 6 L + 2 Ld, every one
+        self.assertTrue(all(sn.fmt8 == 101 for sn in p4))
+        gd = OnnxGraph(fe.decode_entry())
+        self.assertFalse(any(sn.p4_blk for sn in gd.nodes if isinstance(sn, MatmulConvNode)))
+        cge = CodeGenerator(ge, model_path="enc.onnx")
+        cgd = CodeGenerator(gd, model_path="dec.onnx")
+        states = cge.initial_states()
+        for k, v in cgd.initial_states().items():
+            states.setdefault(k, v)
+        pcm = TM.audio(0.9, 3)
+        nf = stem_frames(len(pcm))[2]
+        xf = TestMoonshine8._encode(self, cge, pcm, states)
+        xs = spec.encode(pcm)
+        np.testing.assert_array_equal(xf[:nf], xs)
+        ref = setup8()[2].encode(pcm)                                       # the W8A16 encoder
+        self.assertFalse(np.array_equal(xs, ref))                           # i8_eb changes the numbers
+        spec.start(xs)
+        tok = TM.CFG["decoder_start_token_id"]
+        for i, nxt in enumerate([7, 40]):
+            o = cgd._forward_pass({"decode.ids": np.array([tok]), "decode.pos": np.array([i]),
+                                   "decode.xpos": np.array([nf - 1])}, states=states, keep=["decode.logits"])
+            np.testing.assert_array_equal(np.asarray(o["decode.logits"]).reshape(-1), spec.step(tok),
+                                          err_msg=f"step {i}")
+            tok = nxt
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_generated_c_matches_simulation(self):
+        cg = CodeGenerator(OnnxGraph(self._fe().encode_entry(self.T, output_xf=True)), model_path="m.onnx")
+        self.assertIn(", 101u,", cg.generate_source())
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = host_emu.build_and_run(cg, os.path.join(td, "p"), timeout=1800, incoherent=True)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertEqual(host_emu.failures(out), [])
+        self.assertIn("test_inference PASSED", out)
+
+
 _TINY_FMT8 = os.path.join(TM._REPO, "demo", "asr", "moonshine-tiny_opt_i8a16_i8r1_i8p16_i8o16_formats.json")
+_TINY_FMT8EB = os.path.join(TM._REPO, "demo", "asr", "moonshine-tiny_opt_i8a16_i8r1_i8p16_i8o16_i8eb_formats.json")
 _TINY_OK = os.path.exists(os.path.join(TM._TINY, "model.safetensors")) and os.path.exists(_TINY_FMT8)
+_TINY_EB_OK = _TINY_OK and os.path.exists(_TINY_FMT8EB)
 
 
 @unittest.skipUnless(_TINY_OK, "needs the moonshine-tiny assets and its W8A16 formats (asr_study.py fetch, "
                                "formats --policy opt+i8a16+i8r1+i8p16+i8o16)")
 class TestMoonshineTiny8(unittest.TestCase):
     def test_encoder_and_first_steps_match_specification(self):
+        self._check(_TINY_FMT8)
+
+    @unittest.skipUnless(_TINY_EB_OK, "needs its i8eb formats (asr_study.py formats --policy ...+i8eb)")
+    @mock.patch.dict(os.environ, {"AXI_CONV_W16BLK": "1"})
+    def test_i8eb_matches_specification(self):
+        self._check(_TINY_FMT8EB)
+
+    def _check(self, path):
         import asr_study
         from src.checkpoint import load_safetensors
         cfgd, W64 = TM.mn.load(TM._TINY)
-        fdoc = json.load(open(_TINY_FMT8))
+        fdoc = json.load(open(path))
         spec = mq.QM(cfgd, W64, pol=asr_study.POLICIES[fdoc["policy"]], fmt=mq.load_formats_dict(fdoc))
         cfg = MoonshineConfig.from_dict(cfgd)
         fe = MoonshineFrontend(cfg, load_safetensors(os.path.join(TM._TINY, "model.safetensors")),
@@ -276,7 +348,7 @@ class TestMoonshine8Refused(unittest.TestCase):
 if ON_I8:
     del TestMoonshine8Refused
 else:
-    del TestMoonshine8, TestMoonshineTiny8
+    del TestMoonshine8, TestMoonshine8Blk, TestMoonshineTiny8
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -287,7 +359,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=3600)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn(f"{6 + int(_TINY_OK)} passed", r.stdout)
+        self.assertIn(f"{8 + int(_TINY_OK) + int(_TINY_EB_OK)} passed", r.stdout)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ ON_I8 = platform_config.is_i8()
 vi = oh.make_tensor_value_info
 
 
-def _model(n, k, m, ea, fo, seed=0):
+def _model(n, k, m, ea, fo, seed=0, ablk=False):
     rng = np.random.default_rng(seed)
     w = (rng.standard_normal((k, m)) * 0.05 * rng.uniform(0.5, 2.0, m)).astype(np.float32)
     g = oh.make_graph([oh.make_node("MatMul", ["A", "W"], ["Y"], name="lin")], "t",
@@ -47,7 +47,10 @@ def _model(n, k, m, ea, fo, seed=0):
     mo.ir_version = 8
     p = mo.metadata_props.add()
     p.key = numeric.METADATA_KEY
-    p.value = json.dumps({"exp": {"A": int(ea), "Y": [int(v) for v in fo]}})
+    meta = {"exp": {"A": int(ea), "Y": [int(v) for v in fo]}}
+    if ablk:
+        meta["ablk"] = ["Y"]
+    p.value = json.dumps(meta)
     return mo
 
 
@@ -201,9 +204,113 @@ class TestP4ColumnChunks(unittest.TestCase):
         self.assertIn("test_inference PASSED", out)
 
 
+def _a16(n, k, seed):
+    """int16 rows with whole blocks at each shift's threshold, one past it, -32768, ties."""
+    rng = np.random.default_rng(seed)
+    a = (rng.integers(-32768, 32768, (n, k)) >> rng.integers(0, 16, (n, 1, 1))
+         .repeat(-(-k // 32), 1).repeat(32, 2).reshape(n, -1)[:, :k])
+    for i, d in enumerate(range(8)):
+        th = 255 * (1 << (7 - d)) - 1
+        a[i, :32] = 0
+        a[i, :4] = [th, -th, (2 * 3 + 1) << (7 - d) if d < 8 else 0, -((2 * 5 + 1) << (7 - d))]
+        a[8 + i, :32] = 0
+        a[8 + i, :2] = [min(th + 1, 32767), -32768 if d == 0 else -th - 1]
+    return a
+
+
+@mock.patch.dict(os.environ, {"AXI_CONV_W16": "1", "AXI_CONV_W16BLK": "1"})
+class TestP4Blk(unittest.TestCase):
+    """A MatMul listed under axi.numeric ablk (INT8_PLAN §11.11 step 3): its int16 A rounded
+    into int8 blocks of 32 on load (fmt b5 + b6) — kw 2, the records' shift S - 1, the
+    simulation int8_spec.matmul_w16blk, the C on the software kernels equal to it, refused
+    where the platform's ConvKernel8 lacks the mode."""
+    N, K, M, EA = 48, 128, 96, 10
+
+    def _graph(self, n=None, k=None, m=None):
+        from src.graph import OnnxGraph
+        n, k, m = n or self.N, k or self.K, m or self.M
+        fo = _fo(k, m, self.EA, 7)
+        return OnnxGraph(_model(n, k, m, self.EA, fo, ablk=True)), fo
+
+    def _want(self, sn, a16, fo):
+        b = sn.inputs[1]
+        fw = np.asarray(b.wexp8, np.int64)
+        wq = np.rint(np.asarray(b.data, np.float64).reshape(sn.k, sn.m) * 2.0 ** fw)
+        acc, gg = s8.matmul_w16blk(a16, self.EA, wq.astype(np.int64), fw)
+        return s8.requant(acc, gg[None, :], fo[None, :], -32768, 32767) / 2.0 ** fo[None, :]
+
+    def test_simulation_is_w16blk(self):
+        from src.codegen import CodeGenerator
+        from src.nodes import MatmulConvNode
+        g, fo = self._graph()
+        sn, = [s for s in g.nodes if isinstance(s, MatmulConvNode)]
+        self.assertTrue(sn.k8 and sn.p4_blk and sn.kw == 2 and sn.fmt8 == 1 | 4 | 32 | 64)
+        rec = np.rint(np.asarray(sn.inputs[2].data, np.float64) * 256).astype("<i2").view(np.uint8).reshape(-1, 8)
+        self.assertEqual(int(rec[0, 4]), sn.p4_shift - 1)              # A' at the base e - 8
+        a16 = _a16(self.N, self.K, 3)
+        got = CodeGenerator(g, model_path="t.onnx").simulate({"A": a16 / 2.0 ** self.EA})["Y"]
+        np.testing.assert_array_equal(np.asarray(got).reshape(self.N, self.M), self._want(sn, a16, fo))
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulation(self):
+        from src.codegen import CodeGenerator
+        g, _ = self._graph()
+        cg = CodeGenerator(g, model_path="p4b.onnx")
+        self.assertIn("1u, 2u, 1u, 2u, 1u, 1u, 0u, 0u, 0u, 101u", cg.generate_source())
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("test_inference PASSED", out)
+
+    def test_refused_without_the_mode(self):
+        from src.nodes import SchedulerError
+        with mock.patch.dict(os.environ, {"AXI_CONV_W16BLK": "0"}):
+            with self.assertRaisesRegex(SchedulerError, "kernels.conv.w16blk"):
+                self._graph()
+
+    def test_row_pieces(self):
+        """600 rows of K = M = 288 (tiny's q at a long bucket): two calls of 304 and 296 rows
+        (matmul_conv8.row_pieces), A's and y's offsets advancing, B and its δ plane shared;
+        the simulation and the C on the software kernels as one call's."""
+        from src.codegen import CodeGenerator
+        from src.matmul_conv8 import p4_cycles, row_pieces
+        from src.nodes import MatmulConvNode
+        self.assertEqual(row_pieces(1024, 416, 416, 2, 32, True), 352)
+        self.assertEqual(row_pieces(256, 576, 1536, 2, 32, False), 256)     # SmolLM2's 256 bucket: one call
+        self.assertAlmostEqual(p4_cycles(1024, 416, 416, 2, 32, True) / 378430, 1.0, delta=0.05)  # Verilator
+        self.assertAlmostEqual(p4_cycles(1024, 1664, 416, 4, 32, False) / 2993298, 1.0, delta=0.05)
+        n, k, m = 600, 288, 288
+        g, fo = self._graph(n, k, m)
+        sn, = [s for s in g.nodes if isinstance(s, MatmulConvNode)]
+        self.assertEqual((sn.p4_rows, sn.calls, sn.conv_n), (304, 2, 304))
+        self.assertEqual([(c.count, c.fields["out_ch"]) for c in sn.kernel_calls({})], [(1, 304), (1, 296)])
+        a16 = _a16(n, k, 5)
+        got = CodeGenerator(g, model_path="t.onnx").simulate({"A": a16 / 2.0 ** self.EA})["Y"]
+        np.testing.assert_array_equal(np.asarray(got).reshape(n, m), self._want(sn, a16, fo))
+        if not host_emu.which_cc():
+            self.skipTest("C compiler not available on host")
+        cg = CodeGenerator(g, model_path="p4r.onnx")
+        src = cg.generate_source()
+        self.assertEqual(src.count("run_conv8_at(" + sn.inputs[1].c_name), 2)
+        self.assertIn(f"{304 * k * 2}u", src)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("test_inference PASSED", out)
+
+
 if not ON_I8:
     del TestP4
     del TestP4ColumnChunks
+    del TestP4Blk
+
+
+class TestAblkMetadata(unittest.TestCase):
+    @unittest.skipIf(ON_I8, "the int16 platform's refusal")
+    def test_needs_the_8bit_platform(self):
+        from src.graph import OnnxGraph
+        with self.assertRaisesRegex(numeric.NumericError, "ablk.*8-bit platform"):
+            OnnxGraph(_model(16, 64, 32, 10, [6] * 32, ablk=True))
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -214,7 +321,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("6 passed", r.stdout)
+        self.assertIn("10 passed", r.stdout)
 
 
 if __name__ == "__main__":

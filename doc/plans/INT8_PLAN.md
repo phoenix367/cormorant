@@ -2934,6 +2934,104 @@ roles these are activations blocked along K.
 - **Not yet (step 3):** nothing emits fmt b6.  The scheduler's blocked-A linears and the
   producers' block writers come next.
 
+**Step 3: Moonshine's encoder linears on int8 blocks, rounded on load (2026-12-20).**
+- **Priced first** (Verilator, ideal memory, base at 1024 rows): fmt b6's int8 A at kw 2 is
+  37–47 % faster than W8A16 (q 408 821 → 248 282 cycles, fc2 1 521 079 → 937 301; kw 1
+  gains nothing, kw 4 re-reads A per ow-tile of 16 pixels).  Base's encode_1024 spends about
+  168 ms in its linears: ~−84 ms (−10 %).  Tiny's study with the linears over the encoder
+  frames on int8 blocks of their int16 inputs (`moonshine_q.QM.kmm8w`'s `i8_eb`, the W8A16
+  formats unchanged): WER 4.60 → 4.63 %.
+- **The maintainer's choice: the consumer rounds** (design B), not the producers' block
+  writers of the plan above.  ConvKernel8's weight loader rounds the int16 A into fmt b6's
+  blocks as it reads it (fmt b5 + b6, `int8_spec.w16blk_round` / `matmul_w16blk`: per 32
+  elements of K, d the largest shift in [0, 7] that keeps rne(A / 2^(8 − d)) in [−127, 127]);
+  no producer RTL, no δ planes in DDR, no new tensor kind, and o_proj and the cross K / V
+  get it too ([CONV_I8_RTL_KERNEL](../kernels/CONV_I8_RTL_KERNEL.md) §int16 weights rounded
+  on load).
+- **What rounding on load does not halve: A's bytes.**  A P4 call re-reads its A rows once
+  per chunk of output rows (ConvKernel8's 65 536 accumulators hold out_w · 16 · m_tiles a
+  row: base's q at 1024 rows takes 7 chunks), so at 1024 rows the int16 A's reads bound the
+  call: base q 378 430 cycles (W8A16 390 709), fc2 1 496 416 (1 521 079).  At 128–256 rows
+  A is read once or twice and the gain is whole: base q 32 591 at 128 rows (W8A16 52 310),
+  tiny fc2 at 256 rows 111 331 (223 167).  So the scheduler splits long P4 calls into row
+  pieces (`matmul_conv8.row_pieces`: the model max(MAC cycles, A's beats) plus 10 000 a
+  call, within 5 % of Verilator on the Moonshine shapes, a split taken where it is ≥ 5 %
+  faster): base q at 1024 rows as 2 × 352 + 320 rows, 383 k → 203 k cycles modelled.  The
+  split is bit-identical and also takes W8A16's kw-4 fc2 at 512 and 1024 rows (base 2.99 M
+  → 1.41 M cycles at 1024); SmolLM2's buckets (16 / 64 / 256 rows) keep one call.
+- **o_proj's blocks** follow P·V's head-padded layout (tiny's head dim 36 → 48, base's
+  52 → 64: the frontend's `head_map`), so the specification pads each head before rounding
+  (`kmm8w`) — the blocks the kernel sees.
+- **The study** (`asr_study.py study --policies opt+i8a16+i8r1+i8p16+i8o16+i8eb`, the 200
+  evaluation utterances): tiny WER 4.63 % (174 / 200 transcripts as float's, teacher-forced
+  top-1 0.9952), base 3.02 % (188 / 200, 0.9979); W8A16 4.60 / 3.00 %, float 4.49 / 3.02 %.  Formats
+  `demo/asr/moonshine-<size>_opt_i8a16_i8r1_i8p16_i8o16_i8eb_formats.json` (the W8A16
+  exponents, the policy recorded).
+- **The scheduler:** `axi.numeric` `ablk` lists the MatMuls (by output) whose A is rounded
+  on load; `src/moonshine.py` writes it for its encoder's six linears and the cross K / V
+  where the formats' policy has `i8eb`; `matmul_conv8` takes them at kw 2 (`kw_for_blk`),
+  fmt 101, the records' shift S − 1, `simulate` by `matmul_w16blk`, and refuses them where
+  the platform's ConvKernel8 lacks the mode (`kernels.conv.w16blk`, `AXI_CONV_W16BLK`).
+  `generate_asr_project.py` picks the `i8eb` formats where the platform has it.  The host
+  emulation's ConvKernel8 models the mode.
+- **Verified:**
+  - `test_int8_spec.TestW16Blk` (the rule, the thresholds, a short last block, the linear
+    exact against the dyadic product);
+  - 86 fixtures (6 new: P4 at kw 1 / 2 / 4 with a lone last word, m-groups, int8 y; raw
+    convs with padded lanes) and 486 + 680 random jobs, 113 of them rounding on load;
+  - seven mutations of the loader (the threshold, ties to odd, a wrong sticky mask, saturation at
+    −128, a block not closed at a run's end — the job hangs —, the code not inverted, one lane's
+    maximum), each caught;
+  - `test_matmul_conv8` (the simulation = `matmul_w16blk`, the C on the software kernels,
+    row pieces with a short last piece, the refusal) and `test_moonshine8` (the small
+    model's encoder and first logits with `i8_eb` = the specification, its encode entry's C
+    = its simulation, the real tiny's = the specification); the scheduler suite, 2022 tests;
+  - the tiny library (`generate_asr_project.py` with `AXI_CONV_W16BLK=1`: 268 calls in fmt
+    101, pool 60.0 MiB; base 356, 110.9 MiB) on the host emulation, four utterances of
+    every bucket, token ids bit-exact with the specification;
+  - out of context at 300 MHz: WNS +0.021 ns, +1.7 k LUT and +2.3 k FF against step 2's
+    kernel, nearly all in the weight loader, no block RAM, UltraRAM or DSP.
+- **The build:** the project's flow missed 285.714 MHz by 0.015 ns (WHS +0.010): ten failing
+  endpoints, all in RowOpsKernel8 (the transpose and write paths) and PoolingKernel8, none
+  in ConvKernel8.  Step 2's recipe did not work this time: ConvKernel8 in clock regions
+  X1–X2 with the Explore placer stalled at −0.15 ns (congestion level 5), and five post-route
+  `phys_opt_design` passes on the project's result left it at −0.015 ns.  Re-placed from
+  the same optimized netlist without a region, with the AltSpreadLogic_high placer, it
+  closes: WNS +0.013 ns, WHS +0.008, 3,209 endpoints within 0.2 ns.  That is bitstream
+  **`88c703d97c53`** (core revision 107; the scripts are archived beside it).  Two
+  bitstreams in a row closed only after re-placement, so at 285.714 MHz the margin depends
+  on placement, and a change to any 8-bit kernel should plan for the placer sweep.
+- **On the board:**
+  - the six CNN gates are bit-exact, and SmolLM2-135M is 33 / 33 on all four prompts;
+  - the latencies are as on `90bf8db25adc`: ResNet-18 11.34 ms, MobileNet v1 / v2
+    11.88 / 9.68 ms, YOLOv5n 33.86 ms, decode 24.73 ms/token, prefill 16 / 64 / 256
+    30 / 80 / 332 ms;
+  - the 37 benchmarks are within ±2 %, the largest +1.7 % (P4-576to1536; baseline
+    `kv260_i8-88c703d97c53`);
+  - Moonshine tiny and base with `i8eb`: every token id of the 200 utterances bit-exact
+    with the specification, WER 4.63 / 3.02 % (the study's).
+
+  | encode (median, ms) | tiny W8A16 | tiny `i8eb` | base W8A16 | base `i8eb` |
+  |---|---:|---:|---:|---:|
+  | 128 frames | 43.6 | 39.9 (−8 %) | 79.3 | 70.8 (−11 %) |
+  | 256 frames | 87.0 | 80.1 (−8 %) | 152.4 | 135.2 (−11 %) |
+  | 512 frames | 173.6 | 160.4 (−8 %) | 308.5 | 270.1 (−12 %) |
+  | 1024 frames | 470.6 | 403.4 (−14 %) | 834.7 | 653.2 (−22 %) |
+  | decode step | 6.28 | 6.30 | 10.39 | 10.39 |
+  | RTF | 0.051 | 0.049 | 0.086 | 0.079 |
+
+  The W8A16 columns are step 1's libraries on `74816554c9b2` (the same clock), built
+  before the row pieces.  The model (`p4_cycles`, ideal memory) puts base's linears at
+  1024 frames at 187 ms in one call each, 143 ms in row pieces and 74 ms rounded on load
+  in pieces: about 40 % of the modelled gain at 1024 frames is the split, which W8A16
+  libraries would get as well; at 128–256 frames the split changes nothing.  The board
+  gains more than the model at 1024 frames (base −182 ms against −113, tiny −67 against
+  −41): the int16 A's re-reads cost more against DDR than the model charges.  The
+  pricing above expected base's encode_1024 at about 750 ms; it is 653.
+- **Not yet:** the chat server still serves the int16 Moonshine; the 8-bit bitstream has
+  no R5 BSP, so its libraries stay on the A53; base's host emulation was not run (the
+  board's 200 / 200 covers it).
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

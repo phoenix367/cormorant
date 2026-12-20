@@ -19,7 +19,8 @@
       "max_acc_persist_entries": 65536,
       "max_m_per_group":         4,
       "y_pattern":               true,
-      "w16":                     true
+      "w16":                     true,
+      "w16blk":                  true
     },
     "matmul": {
       "present": false,

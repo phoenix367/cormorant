@@ -258,7 +258,13 @@ class QM:
             raise ValueError("W8A16 is i8 with i8_a16, i8_r1, i8_p16 and i8_o16 together "
                              "(the 8-bit platform's one dataflow)")
         self.i8w = self.i8 and all(w16)
-        self.i8cal = None                                  # an llm_study.I8Sse: the 8-bit calibration's pass 2
+        # i8_eb (INT8_PLAN §11.11 step 3): the linears over the encoder frames (the encoder's six, the
+        # decoder's cross K / V) read their int16 input as int8 blocks of 32 along K, rounded from its
+        # 2^-e grid at the base e - 8 into [-127, 127] (ConvKernel8 fmt b6's arithmetic, kmm8w)
+        if self.pol.get("i8_eb") and not self.i8w:
+            raise ValueError("i8_eb is a W8A16 modifier")
+        self.i8eb = self.i8w and bool(self.pol.get("i8_eb"))
+        self.i8cal = None                                 # an llm_study.I8Sse: the 8-bit calibration's pass 2
         d = cfg["hidden_size"]
         self.d = d
         self.H = cfg["encoder_num_attention_heads"]
@@ -469,6 +475,19 @@ class QM:
         x16 = rne(x * 2.0 ** e)
         if not np.array_equal(x16, x * 2.0 ** e):        # the producer writes at e: no second rounding
             raise ValueError(f"W8A16 input {ci}@{scope} is not on its 2^-{e} grid")
+        if self.i8eb and (key[0] == "e" or key[2] in CROSS):
+            x16 = x16.astype(np.int64)
+            if key[2] == "o":
+                # P.V's output as the kernel reads it: each head padded to a multiple of 16
+                # channels (src/moonshine.py head_map, HDp), so the blocks of 32 follow that layout
+                H, hd = self.nheads(scope), self.hd
+                hp = -(-hd // 16) * 16
+                x16 = np.pad(x16.reshape(-1, H, hd), ((0, 0), (0, 0), (0, hp - hd))).reshape(-1, H * hp)
+                wq = np.pad(np.asarray(wq).reshape(H, hd, -1), ((0, 0), (0, hp - hd), (0, 0))).reshape(H * hp, -1)
+            acc, g = s8.matmul_w16blk(x16, e, wq, fw, acc_bits=63)
+            if bias is not None:
+                acc = acc + s8.bias_raw(bias, g)[None, :]
+            return self.out16(acc, g, co, scope)
         acc, g = s8.matmul_w8a16(x16.astype(np.int64), e, wq, fw, acc_bits=63, clamp=key[0] != "s")
         if bias is not None:
             acc = acc + s8.bias_raw(bias, g)[None, :]

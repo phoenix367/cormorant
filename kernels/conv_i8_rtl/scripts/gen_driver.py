@@ -59,6 +59,8 @@ g.REGS = [
     ("y_cn",         0xD0, 32, ("A_Y_CN",)),
     ("y_gs",         0xD8, 32, ("A_Y_GS",)),
     # the 8-bit kernel's (doc/plans/INT8_PLAN.md §10.3)
+    # fmt: b1:0 x, b2 y int16, b3 / b4 y blocked, b5 conv weights int16, b6 int8 blocked,
+    # b5 + b6 int16 rounded into blocks on load (doc/kernels/CONV_I8_RTL_KERNEL.md)
     ("fmt",          0xE0, 32, ("A_FMT",)),
     ("xpad",         0xE8, 32, ("A_XPAD",)),
     ("d",            0xF0, 64, ("A_D0", "A_D1")),

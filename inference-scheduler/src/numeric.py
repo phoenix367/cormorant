@@ -15,7 +15,8 @@ a JSON object
      "test_fill": {tensor: int},
      "dma":       {tensor: "i32" | "f32" | "i8"},
      "u8":        [tensor, ...],
-     "engine":    {MatMul output: "conv" | "matmul"}}
+     "engine":    {MatMul output: "conv" | "matmul"},
+     "ablk":      [MatMul output, ...]}
 
 (``dma``: a DMA tensor stored wider than Data_t, int32 or float32, or narrower,
 int8, one byte an element; ``i8`` only on the 8-bit platform,
@@ -61,6 +62,12 @@ doc/plans/INT8_PLAN.md §11.2.  ``u8``: ``i8`` tensors of unsigned values u in
   cost model says (src/matmul_lowering.py): the row pieces of a linear
   split between the two kernels, which then read one image of the weight
   (src/vit.py's row pieces).
+* ``ablk`` — MatMuls (by output) whose int16 A ConvKernel8 rounds into int8 blocks
+  of 32 along K as it reads it (the 8-bit platform's P4, fmt b5 + b6,
+  src/matmul_conv8.py; doc/plans/INT8_PLAN.md §11.11 step 3: Moonshine's linears
+  over the encoder frames with the policy's ``i8_eb``).  The numbers change (the
+  specification's int8_spec.matmul_w16blk), so a listed MatMul is refused where
+  the platform's ConvKernel8 lacks the mode (``kernels.conv.w16blk``).
 
 Models without the key are unaffected (every generated project of a model
 without it is byte-identical to before).
@@ -91,7 +98,7 @@ DMA_KINDS = ("i32", "f32", "i8")
 
 def empty() -> dict:
     return {"exp": {}, "chexp": {}, "host": {}, "state": [], "test_fill": {}, "layout": {}, "dma": {},
-            "u8": [], "engine": {}}
+            "u8": [], "engine": {}, "ablk": []}
 
 
 def parse(model) -> dict:
@@ -179,6 +186,11 @@ def apply(tensors: dict, meta: dict, dtype) -> None:
             t.packed_data = None
     for name in meta["test_fill"]:
         _get(tensors, name, "test_fill")
+    for name in meta.get("ablk", []):
+        _get(tensors, name, "ablk")
+        if not platform_config.is_i8():
+            raise NumericError(f"ablk MatMul '{name}': int8 blocks of its A need the 8-bit platform "
+                               f"(AXI_PLATFORM={platform_config.name()})")
     for name, e in meta.get("engine", {}).items():
         _get(tensors, name, "engine")
         if e not in ("conv", "matmul"):

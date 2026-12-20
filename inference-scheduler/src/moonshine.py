@@ -242,6 +242,13 @@ class MoonshineFrontend(GraphBuilder):
         # ConvKernel8 (src/attn8.py), P at 2^-14, P.V's int16 output at pv16 / cpv16, every
         # linear and stem conv W8A16 on ConvKernel8 (their inputs at one exponent: the formats')
         self.i8 = bool(i8)
+        # i8eb (the policy's i8_eb, INT8_PLAN §11.11 step 3): the linears over the encoder frames —
+        # the encoder's six, the decoder's cross K / V — read their int16 input as int8 blocks
+        # of 32 along K (ConvKernel8 rounds it on load: axi.numeric ablk, src/matmul_conv8.py);
+        # o_proj's blocks follow P.V's head-padded layout, as moonshine_q.QM.kmm8w's
+        self.eb = "i8eb" in formats.policy.split("+")
+        if self.eb and not self.i8:
+            raise ValueError(f"formats policy {formats.policy}: i8eb is an 8-bit (i8) modifier")
         self.Q = 16 if self.i8 else KEY_Q             # the key quantum (i8: the V caches not interleaved)
         self.mq = head_map(cfg, rope=True)            # q / k of the self attentions
         self.mp = head_map(cfg, rope=False)           # v, the cross q / k / v
@@ -264,6 +271,14 @@ class MoonshineFrontend(GraphBuilder):
 
     def _w(self, name) -> np.ndarray:
         return np.asarray(self.W[name], np.float32)
+
+    def _mm_eb(self, *args) -> str:
+        """_matmul of a linear over the encoder frames: its A rounded into int8 blocks on load
+        where the policy has i8eb (axi.numeric ablk)."""
+        y = self._matmul(*args)
+        if self.eb:
+            self._meta["ablk"].append(y)
+        return y
 
     def _cache8(self, name, rows, exp):
         """An int8 attention cache [rows][DP] (i8): a DMA state stored head-major, its rows not
@@ -345,11 +360,11 @@ class MoonshineFrontend(GraphBuilder):
             el = f"{e}.l{li}"
             sc = ("e", li)
             x = self._ln(h, lw + "input_layernorm.weight", T, f"{el}.x", fm.get("x", *sc, d), f"{el}.ln1")
-            q0 = self._matmul(x, f"w.enc.l{li}.q", map_cols(self._w(lw + "self_attn.q_proj.weight").T, self.mq), T,
+            q0 = self._mm_eb(x, f"w.enc.l{li}.q", map_cols(self._w(lw + "self_attn.q_proj.weight").T, self.mq), T,
                               f"{el}.q0", map_exp(fm.get("q0", *sc, d), self.mq, P), f"{el}.q_proj")
-            k0 = self._matmul(x, f"w.enc.l{li}.k", map_cols(self._w(lw + "self_attn.k_proj.weight").T, self.mq), T,
+            k0 = self._mm_eb(x, f"w.enc.l{li}.k", map_cols(self._w(lw + "self_attn.k_proj.weight").T, self.mq), T,
                               f"{el}.k0", map_exp(fm.get("k0", *sc, d), self.mq, P), f"{el}.k_proj")
-            v0 = self._matmul(x, f"w.enc.l{li}.v", map_cols(self._w(lw + "self_attn.v_proj.weight").T, self.mp), T,
+            v0 = self._mm_eb(x, f"w.enc.l{li}.v", map_cols(self._w(lw + "self_attn.v_proj.weight").T, self.mp), T,
                               f"{el}.v", map_exp(fm.get("v", *sc, d), self.mp, P), f"{el}.v_proj")
             fq, fk = fm.heads("q", *sc), fm.heads("k", *sc)
             fvc = map_exp(fm.get("vc", *sc, d), self.mp, P)
@@ -386,13 +401,13 @@ class MoonshineFrontend(GraphBuilder):
                 o.append(o_)
             pv = self._t(f"{el}.pv", [T, DP], exp=fo16 if self.i8 else pv_exp(fp, fvc, c.H, P))
             self._node("LlmAttnMerge", o, [pv], f"{el}.attn_merge", num_heads=c.H, num_kv_heads=c.H, head_dim=P)
-            ov = self._matmul(pv, f"w.enc.l{li}.o", map_rows(self._w(lw + "self_attn.o_proj.weight").T, self.mp), T,
+            ov = self._mm_eb(pv, f"w.enc.l{li}.o", map_rows(self._w(lw + "self_attn.o_proj.weight").T, self.mp), T,
                               f"{el}.o", fm.get("o", *sc, d), f"{el}.o_proj")
             h1 = self._res(f"{el}.h1", T)
             self._node("LlmResAdd", [h, ov], [h1], f"{el}.res_attn")
             x2 = self._ln(h1, lw + "post_attention_layernorm.weight", T, f"{el}.x2", fm.get("x2", *sc, d),
                           f"{el}.ln2")
-            fv = self._matmul(x2, f"w.enc.l{li}.f1", self._w(lw + "mlp.fc1.weight").T, T, f"{el}.f",
+            fv = self._mm_eb(x2, f"w.enc.l{li}.f1", self._w(lw + "mlp.fc1.weight").T, T, f"{el}.f",
                               fm.get("f", *sc, c.ff), f"{el}.fc1")
             a = self._t(f"{el}.a", [T, c.ff], exp=8)
             from .vit import _gelu_vop_rows
@@ -403,7 +418,7 @@ class MoonshineFrontend(GraphBuilder):
             self._node("VitGelu", [fv, b1, self._init(f"enc.l{li}.gelu_ba", vop[0]),
                                    self._init(f"enc.l{li}.gelu_sc", vop[1])], [a], f"{el}.gelu",
                        approximate="none")
-            dd = self._matmul(a, f"w.enc.l{li}.f2", self._w(lw + "mlp.fc2.weight").T, T, f"{el}.d",
+            dd = self._mm_eb(a, f"w.enc.l{li}.f2", self._w(lw + "mlp.fc2.weight").T, T, f"{el}.d",
                               fm.get("d", *sc, d), f"{el}.fc2")
             h2 = self._res(f"{el}.h2", T)
             self._node("VitResAdd", [h1, dd, self._init(f"b.enc.l{li}.f2", self.W[lw + "mlp.fc2.bias"])], [h2],
@@ -415,9 +430,9 @@ class MoonshineFrontend(GraphBuilder):
             sc = ("d", li)
             fck = map_exp(fm.get("ck", *sc, d), self.mp, P)
             fcv = map_exp(fm.get("cv", *sc, d), self.mp, P)
-            k0 = self._matmul(xf, f"w.dec.l{li}.ck", map_cols(self._w(lw + "encoder_attn.k_proj.weight").T, self.mp),
+            k0 = self._mm_eb(xf, f"w.dec.l{li}.ck", map_cols(self._w(lw + "encoder_attn.k_proj.weight").T, self.mp),
                               T, f"{e}.ck{li}", fck, f"{e}.cross_k{li}")
-            v0 = self._matmul(xf, f"w.dec.l{li}.cv", map_cols(self._w(lw + "encoder_attn.v_proj.weight").T, self.mp),
+            v0 = self._mm_eb(xf, f"w.dec.l{li}.cv", map_cols(self._w(lw + "encoder_attn.v_proj.weight").T, self.mp),
                               T, f"{e}.cv{li}", fcv, f"{e}.cross_v{li}")
             ckc, cvc = self._cross_caches(li, written=True)
             self._node("AsrCrossPrep", [k0, v0, cvc], [ckc], f"{e}.cross_prep{li}", num_heads=c.H, head_dim=P)

@@ -231,12 +231,18 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
   - `pool.lp: false` (PoolingKernel8 has no Lp);
   - `rowops.i8: true` (RowOpsKernel8's int8 C kind `K_I8`);
   - `conv.w16: true`, ConvKernel8's int16-weight mode (P4, INT8_PLAN §11.5; bitstreams
-    `9bba6431cc33` and later), which every linear and P·V need (`AXI_CONV_W16` overrides).
+    `9bba6431cc33` and later), which every linear and P·V need (`AXI_CONV_W16` overrides);
+  - `conv.w16blk`, ConvKernel8's rounding of int16 conv weights into int8 blocks as it
+    loads them (fmt b5 + b6, INT8_PLAN §11.11 step 3): the MatMuls a model lists under
+    `axi.numeric` `ablk` (Moonshine's linears over the encoder frames with the `i8eb`
+    formats) need it and are refused without it; `true` since bitstream `88c703d97c53`
+    (`AXI_CONV_W16BLK=0` models the older 8-bit bitstreams).
 - **The same kernel names, lanes, AXI bases and UIO names** (MatmulKernel's left out), with
   the 8-bit drivers (`make driver_<k>_i8_rtl`).
-- **Its bitstream** (`90bf8db25adc`, the kernels at 285.714 MHz: `"kernel_mhz"`, INT8_PLAN
-  §11.12, with ConvKernel8's blocked int8 weights, §11.11 step 2; `74816554c9b2` before it,
-  `c22ce46493a5` at 250 MHz before that) has no `bitstream_config_kv260_i8.json` in
+- **Its bitstream** (`88c703d97c53`, the kernels at 285.714 MHz: `"kernel_mhz"`, INT8_PLAN
+  §11.12, with ConvKernel8's blocked int8 weights, §11.11 step 2, and its int16 weights
+  rounded into them on load, step 3; `90bf8db25adc` without step 3, `74816554c9b2` without
+  step 2, `c22ce46493a5` at 250 MHz before that) has no `bitstream_config_kv260_i8.json` in
   the tree (its upload config is local) and no `perf_models/kv260_i8/`, so `--plan`
   refuses and the R5 policy uses its analytic estimates.
 

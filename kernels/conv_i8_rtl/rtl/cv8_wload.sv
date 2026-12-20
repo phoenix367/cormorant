@@ -32,6 +32,16 @@
 // each weight beat b of the run goes into the FIFO with its block's code 7 - δ
 // (byte b / 2 of the run) beside its lanes, -128 read as -127 (wblk_operand).
 // Up to WB_OUTS bursts are in flight (a run is two).  Other jobs push code 0.
+//
+// int16 weights rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3,
+// int8_spec.w16blk_round): the runs as int16 weights' (two beats a word, no δ
+// burst), each block of two words (four beats; a run's last block one word when
+// the run's word count is odd) held until its last beat, its largest |w| taken
+// (per lane over the beats, then over the lanes), d = the largest shift in [0, 7]
+// with that |w| <= WBR_THRESH(d) (none: 0), and each of its words pushed as one
+// int8 entry, rne(w / 2^(8 - d)) saturated to [-127, 127], with the code 7 - d —
+// what a blocked int8 weight and its δ byte would give.  An entry per two beats:
+// a run reserves half its beats.
 // ---------------------------------------------------------------------------
 module cv8_wload
   import cv8_pkg::*;
@@ -115,8 +125,11 @@ module cv8_wload
   logic [4:0] d_end;                       // the δ run's last byte from the word's start
   logic       d_two, d_split;              // it takes two words; across 4 KiB
   assign r_first = jwb ? (s_dph && !s_dsec) : !s_second;
+  logic       jwr;                         // the job's int16 weights are rounded on load
+  logic [7:0] r_ent;                       // FIFO entries of run s_r: its beats, half of them (jwr)
+  assign r_ent   = jwr ? {1'b0, s_len[7:1]} : s_len;
   assign issue   = s_act && (!arvalid || arready) && (outs != outs_max) &&
-                   (!r_first || (rq_in_ready && credit >= FW'(s_len)));
+                   (!r_first || (rq_in_ready && credit >= FW'(r_ent)));
   assign d_end   = {1'b0, s_dbyte[3:0]} + s_dlen - 5'd1;
   assign d_two   = d_end[4];
   assign d_split = d_two && (s_dbyte[11:4] == 8'hFF);
@@ -171,7 +184,7 @@ module cv8_wload
           end
         end
       end
-      credit <= credit - ((issue && r_first) ? FW'(s_len) : '0) + (fifo_pop ? FW'(1) : '0);
+      credit <= credit - ((issue && r_first) ? FW'(r_ent) : '0) + (fifo_pop ? FW'(1) : '0);
       outs   <= outs + (issue ? OW'(1) : '0) - ((rvalid && rlast) ? OW'(1) : '0);
     end
   end
@@ -261,14 +274,129 @@ module cv8_wload
     end
   end
 
+  // ---- int16 weights rounded on load (jwr) ------------------------------------------
+  // beat stages: r1 the beat; r2 its lanes' |w|; r3 the block's lane maxima and its
+  // beats held, captured at the block's last beat (c_*).  Block stages (a block every
+  // second cycle at most, one cycle each): k1..k3 the maximum over the lanes, k4 d;
+  // then the sequencer rounds word 0, and word 1 the next cycle (u_*), into the push.
+  localparam int RL = TIC / 2;             // int16 lanes per beat
+  logic          r1_v, r1_end, r2_v, r2_end;
+  logic [1:0]    r1_bb, r2_bb;
+  logic [BW-1:0] r1_d, r2_d;
+  logic [16:0]   r2_a [RL];                // |w| (17 bits: |-32768|)
+  logic [16:0]   r3_m [RL];                // the block's maxima per lane so far
+  logic [BW-1:0] r3_h [3];                 // its beats 0-2
+  logic          c_v, c_two;
+  logic [4*BW-1:0] c_d;                    // a block: beats 0-3 (one word: 0-1)
+  logic [16:0]   c_m [RL];
+  logic          k1_v, k2_v, k3_v, k4_v, k1_two, k2_two, k3_two, k4_two;
+  logic [4*BW-1:0] k1_d, k2_d, k3_d, k4_d;
+  logic [16:0]   k1_m [4];
+  logic [16:0]   k2_m [2];
+  logic [16:0]   k3_m;
+  logic [2:0]    k4_dl;                    // the block's d
+  logic          u_v, u_pend;              // a word is rounded this cycle; word 1 is next
+  logic [2:0]    u_dl, u_pdl;
+  logic [2*BW-1:0] u_w, u_pw;              // the word (beats 2i, 2i + 1), word 1 held
+  logic [TIC*WLW-1:0] u_q;                 // the word rounded
+
+  function automatic logic [16:0] abs17(input logic [15:0] v);
+    return v[15] ? (17'd0 - {1'b1, v}) : {1'b0, v};
+  endfunction
+  function automatic logic [16:0] max17(input logic [16:0] a, input logic [16:0] b);
+    return (a > b) ? a : b;
+  endfunction
+  // rne(v / 2^(8 - d)) saturated to [-127, 127]: t = v >>> (7 - d) keeps the half bit
+  // (|t| <= 256 at the block's d), the bits below it are the sticky part
+  function automatic logic [7:0] rnd8(input logic [15:0] v, input logic [2:0] d);
+    logic signed [15:0] t;
+    logic [6:0]  low;
+    logic        st;
+    logic signed [9:0] q;
+    t   = $signed(v) >>> (3'd7 - d);
+    low = v[6:0] & ((7'd1 << (3'd7 - d)) - 7'd1);
+    st  = |low;
+    q   = {t[9], t[9:1]};                  // floor(v / 2^(8 - d)), 10 bits
+    q   = q + 10'(t[0] && (st || t[1]));   // round half to even
+    if (q > 10'sd127)       return 8'd127;
+    else if (q < -10'sd127) return 8'h81;
+    else                    return q[7:0];
+  endfunction
+
+  always_ff @(posedge clk) begin
+    // r1: the beat
+    r1_v   <= rvalid && jwr;
+    r1_end <= (d_b[1:0] == 2'd3) || (d_b + 8'd1 == run_out.len);
+    r1_bb  <= d_b[1:0];
+    r1_d   <= rdata;
+    // r2: its lanes' |w|
+    r2_v   <= r1_v;
+    r2_end <= r1_end;
+    r2_bb  <= r1_bb;
+    r2_d   <= r1_d;
+    for (int i = 0; i < RL; i++) r2_a[i] <= abs17(r1_d[16 * i +: 16]);
+    // r3: the block's lane maxima; at its last beat the block is captured
+    c_v <= 1'b0;
+    if (r2_v) begin
+      for (int i = 0; i < RL; i++) begin
+        r3_m[i] <= (r2_bb == 2'd0) ? r2_a[i] : max17(r3_m[i], r2_a[i]);
+        c_m[i]  <= (r2_bb == 2'd0) ? r2_a[i] : max17(r3_m[i], r2_a[i]);
+      end
+      if (r2_bb != 2'd3) r3_h[r2_bb] <= r2_d;
+      if (r2_end) begin
+        c_v   <= 1'b1;
+        c_two <= r2_bb[1];
+        c_d   <= r2_bb[1] ? {r2_d, r3_h[2], r3_h[1], r3_h[0]} : {{(2*BW){1'b0}}, r2_d, r3_h[0]};
+      end
+    end
+    // k1..k3: the maximum over the lanes; k4: d
+    k1_v <= c_v;  k1_two <= c_two;  k1_d <= c_d;
+    for (int i = 0; i < 4; i++) k1_m[i] <= max17(c_m[2 * i], c_m[2 * i + 1]);
+    k2_v <= k1_v;  k2_two <= k1_two;  k2_d <= k1_d;
+    for (int i = 0; i < 2; i++) k2_m[i] <= max17(k1_m[2 * i], k1_m[2 * i + 1]);
+    k3_v <= k2_v;  k3_two <= k2_two;  k3_d <= k2_d;
+    k3_m <= max17(k2_m[0], k2_m[1]);
+    k4_v <= k3_v;  k4_two <= k3_two;  k4_d <= k3_d;
+    k4_dl <= 3'd0;
+    for (int dd = 1; dd < 8; dd++)
+      if (k3_m <= WBR_THRESH(dd)) k4_dl <= 3'(dd);
+    // the sequencer: word 0 now, word 1 (a two-word block) next cycle
+    if (k4_v) begin
+      u_v    <= 1'b1;
+      u_w    <= k4_d[2*BW-1:0];
+      u_dl   <= k4_dl;
+      u_pend <= k4_two;
+      u_pw   <= k4_d[4*BW-1:2*BW];
+      u_pdl  <= k4_dl;
+    end else if (u_pend) begin
+      u_v    <= 1'b1;
+      u_w    <= u_pw;
+      u_dl   <= u_pdl;
+      u_pend <= 1'b0;
+    end else begin
+      u_v    <= 1'b0;
+    end
+    if (rst) begin
+      r1_v <= 1'b0;  r2_v <= 1'b0;  c_v <= 1'b0;
+      k1_v <= 1'b0;  k2_v <= 1'b0;  k3_v <= 1'b0;  k4_v <= 1'b0;
+      u_v <= 1'b0;  u_pend <= 1'b0;
+    end
+  end
+  always_comb
+    for (int i = 0; i < TIC; i++) u_q[WLW * i +: WLW] = rnd8(u_w[16 * i +: 16], u_dl);
+
   logic          push_q;
   logic [VW-1:0] push_data_q;
   always_ff @(posedge clk) begin
     jw16 <= j.w16;
-    jwb  <= j.wblk;
-    outs_max <= j.wblk ? OW'(WB_OUTS) : OW'(W_OUTS);
+    jwb  <= j.wblk && !j.wbr;              // the δ bursts: blocked weights from memory
+    jwr  <= j.wbr;
+    outs_max <= (j.wblk && !j.wbr) ? OW'(WB_OUTS) : OW'(W_OUTS);
     if (rst) begin
       push_q  <= 1'b0;
+      lo_pend <= 1'b0;
+    end else if (jwr) begin
+      push_q  <= u_v;
       lo_pend <= 1'b0;
     end else if (!jw16) begin
       push_q  <= rvalid && !d_dbeat;
@@ -277,7 +405,8 @@ module cv8_wload
       push_q  <= (rvalid && d_b[0]) || lo_pend;
       lo_pend <= rvalid && d_b[0];
     end
-    if (jwb)        push_data_q <= {~d_dl, rd_wb};
+    if (jwr)        push_data_q <= {~u_dl, u_q};
+    else if (jwb)   push_data_q <= {~d_dl, rd_wb};
     else if (!jw16) push_data_q <= {3'b0, rdata};
     else if (rvalid && d_b[0]) push_data_q <= {3'b0, bh, hold_hi};
     else                        push_data_q <= {3'b0, lo_q};
@@ -296,7 +425,8 @@ module cv8_wload
   );
   assign fifo_pop = wv_valid && wv_ready;
 
-  assign idle = !s_act && !s_ld && !arvalid && (outs == '0) && !push_q && !lo_pend && !wv_valid;
+  assign idle = !s_act && !s_ld && !arvalid && (outs == '0) && !push_q && !lo_pend && !wv_valid &&
+                !r1_v && !r2_v && !c_v && !k1_v && !k2_v && !k3_v && !k4_v && !u_v && !u_pend;
 
   logic unused;
   assign unused = fifo_in_ready ^ ^fifo_n ^ ^run_n ^ ^j ^ ^sq;

@@ -903,8 +903,8 @@ class OnnxGraph:
             perf_model=perf_model, plan_log=self.plan_log,
             engine=self.numeric.get("engine"))
         # the 8-bit platform's P4 (src/matmul_conv8.py): the prefill linears on ConvKernel8
-        self.matmul_p4_stats = (matmul_conv8.lower(self._nodes, matmul_gemv_kw) if matmul_conv8.enabled()
-                                else {"lowered": 0, "kept": 0})
+        self.matmul_p4_stats = (matmul_conv8.lower(self._nodes, matmul_gemv_kw, self.numeric.get("ablk"))
+                                if matmul_conv8.enabled() else {"lowered": 0, "kept": 0})
         self.matmul_gemv_stats = choose_gemv(
             self._nodes, mode=matmul_gemv,
             is_ap_fixed_16_8=(_dtype.name == AP_FIXED_16_8.name),

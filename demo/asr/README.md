@@ -133,11 +133,15 @@ the chat server's [Speech to text](../chat/doc/SPEECH_TO_TEXT.md) guide.
   chat server's `--rpu`), the library's policy puts the encode entries on
   the R5 and the A53 sleeps meanwhile; `INFERENCE_RPU=0` / `1` overrides it.
 - **The 8-bit configuration.**  With `AXI_PLATFORM=kv260_i8` the generator builds the
-  W8A16 entries from `<model>_opt_i8a16_i8r1_i8p16_i8o16_formats.json`
-  (`asr_study.py formats --policy opt+i8a16+i8r1+i8p16+i8o16`); pass the 8-bit kernels'
-  drivers in `--driver-dirs` and load the 8-bit bitstream before `asr_board.py`.  Both
-  models are bit-exact on the board there, WER 4.60 / 3.00 %, RTF 0.051 / 0.086
-  ([INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11).
+  entries from `<model>_opt_i8a16_i8r1_i8p16_i8o16_i8eb_formats.json` (`asr_study.py
+  formats --policy opt+i8a16+i8r1+i8p16+i8o16+i8eb`): W8A16, with the encoder's linears
+  and the cross K / V rounding their int16 inputs into int8 blocks on load, the platform's
+  `kernels.conv.w16blk` (bitstream `88c703d97c53` and later).  `AXI_CONV_W16BLK=0` builds
+  the plain W8A16 entries from `<model>_opt_i8a16_i8r1_i8p16_i8o16_formats.json` for the
+  older 8-bit bitstreams.  Pass the 8-bit kernels' drivers in `--driver-dirs` and load the
+  8-bit bitstream before `asr_board.py`.  Both models are bit-exact on the board there,
+  WER 4.63 / 3.02 %, RTF 0.049 / 0.079 (W8A16: 4.60 / 3.00 %, 0.051 / 0.086;
+  [INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11).
 - **The phrase check** (`asr_last_logits`): the decoder fed a given phrase,
   then greedy on — Miranda's key-phrase detection uses it through the
   server's `kv260_wake_phrase` field (ASR_PLAN §8).

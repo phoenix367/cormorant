@@ -460,6 +460,9 @@ POLICIES = {
 # int16 output at one exponent (moonshine_q.QM.kmm8w / attention8w, i8_formats_w16)
 W16_POLICY = "opt+i8a16+i8r1+i8p16+i8o16"
 POLICIES[W16_POLICY] = dict(POLICIES["opt"], i8=True, i8_a16=True, i8_r1=True, i8_p16=True, i8_o16=True)
+# ... with the linears over the encoder frames on int8 blocks of their int16 inputs (INT8_PLAN §11.11 step 3;
+# moonshine_q.QM.kmm8w's i8_eb): the W8A16 formats unchanged
+POLICIES[W16_POLICY + "+i8eb"] = dict(POLICIES[W16_POLICY], i8_eb=True)
 ABLATE = [("c1", "t", "gn"), ("c2", "g2", "c3", "g3"), ("x", "x2", "xf"), ("q0", "k0", "q", "k"),
           ("s", "p"), ("v", "vc", "pv", "o"), ("f", "a", "d"), ("y", "y2", "y3", "yf"),
           ("cq", "ck", "cs", "cp", "cv", "cpv", "co"), ("u", "ub", "gb"), ("logits",)]

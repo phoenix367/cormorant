@@ -1729,8 +1729,11 @@ class MatmulConvNode:
     c_call_stride: int = 0
     b_relayout:  bool = False   # B was emitted in the kw > 1 x layout
     # the 8-bit platform's P4 (src/matmul_conv8.py): ConvKernel8 with the int16 A as the
-    # conv weights, B's int8 image (the decode GEMV's) blocked — run_conv8_at
+    # conv weights, B's int8 image (the decode GEMV's) blocked — run_conv8_at; p4_blk: A
+    # rounded into int8 blocks on load; p4_rows: the rows of a call (row pieces: < n)
     k8:          bool = False
+    p4_blk:      bool = False
+    p4_rows:     int = 0
 
     # Engine choice (cost_model.py cycles, for the report)
     est_conv_cycles:   float = 0.0
@@ -1802,13 +1805,21 @@ class MatmulConvNode:
         ])
 
     def kernel_calls(self, layouts: dict) -> list:  # noqa: ARG002
-        """The ConvKernel call(s) emit_call() issues (perf_calls.py)."""
+        """The ConvKernel call(s) emit_call() issues (perf_calls.py); P4's row pieces
+        (src/matmul_conv8.py row_pieces): the full pieces, then the rest."""
         from .perf_calls import KernelCall
-        return [KernelCall.of("ConvKernel", count=self.calls, batch=self.conv_batch,
-                              in_ch=self.in_ch, in_h=self.in_h, in_w=self.in_w,
-                              out_ch=self.conv_n, out_h=self.out_h, out_w=self.out_w,
-                              kh=1, kw=self.kw, stride_h=1, stride_w=self.kw,
-                              dilation_h=1, dilation_w=1)]
+
+        def call(count, out_ch):
+            return KernelCall.of("ConvKernel", count=count, batch=self.conv_batch,
+                                 in_ch=self.in_ch, in_h=self.in_h, in_w=self.in_w,
+                                 out_ch=out_ch, out_h=self.out_h, out_w=self.out_w,
+                                 kh=1, kw=self.kw, stride_h=1, stride_w=self.kw,
+                                 dilation_h=1, dilation_w=1)
+        rp = self.p4_rows or self.n
+        if self.k8 and rp < self.n:
+            full, rest = divmod(self.n, rp)
+            return [call(full, rp)] + ([call(1, rest)] if rest else [])
+        return [call(self.calls, self.conv_n)]
 
 
 # ------------------------------------------------------------------ #

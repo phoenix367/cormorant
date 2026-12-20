@@ -364,6 +364,65 @@ class TestBlockedWeights(unittest.TestCase):
         self.assertLess(s8.WBLK_K_SAFE * 127 * 128 << (2 * s8.DELTA_MAX), 1 << (s8.ACC_BITS - 1))
 
 
+class TestW16Blk(unittest.TestCase):
+    """ConvKernel8's int16 conv weights rounded into int8 blocks on load (fmt b5 + b6, INT8_PLAN
+    §11.11 step 3): the rule, its thresholds (the RTL's), and the linear as matmul_ablk of it."""
+
+    def test_rule(self):
+        rng = np.random.default_rng(41)
+        x = rng.integers(-32768, 32768, size=(40, 96)) >> rng.integers(0, 16, size=(40, 1))
+        x[0, :32] = -32768
+        x[1, :32] = 0
+        q, d = s8.w16blk_round(x)
+        self.assertTrue((q >= -127).all() and (q <= 127).all())
+        for r in range(x.shape[0]):
+            for b in range(3):
+                blk = x[r, 32 * b: 32 * b + 32]
+                m = int(np.abs(blk).max())
+                want = max([dd for dd in range(8) if m <= s8.W16BLK_THRESH[dd]], default=0)
+                self.assertEqual(int(d[r, b]), want)           # the largest fitting shift (the RTL's rule)
+                fits = [dd for dd in range(8)
+                        if (np.abs(s8.rne_shr(blk, s8.W16BLK_SHIFT - dd)) <= 127).all()]
+                self.assertEqual(want, max(fits, default=0))   # = block_round's definition
+                np.testing.assert_array_equal(
+                    q[r, 32 * b: 32 * b + 32], np.clip(s8.rne_shr(blk, s8.W16BLK_SHIFT - want), -127, 127))
+        self.assertEqual(int(d[1, 0]), s8.DELTA_MAX)            # zeros: the finest grid
+        self.assertEqual(int(d[0, 0]), 0)                       # -32768: saturated to -127
+        self.assertEqual(int(q[0, 0]), -127)
+
+    def test_thresholds(self):
+        for dd, t in enumerate(s8.W16BLK_THRESH):
+            k = s8.W16BLK_SHIFT - dd
+            self.assertEqual(int(s8.rne_shr(np.int64(t), k)), 127)
+            self.assertEqual(int(s8.rne_shr(np.int64(t + 1), k)), 128)
+            self.assertEqual(int(s8.rne_shr(np.int64(-t), k)), -127)
+            self.assertEqual(int(s8.rne_shr(np.int64(-t - 1), k)), -128)
+
+    def test_short_last_block(self):
+        rng = np.random.default_rng(42)
+        x = rng.integers(-3000, 3000, size=(5, 80))
+        q, d = s8.w16blk_round(x)
+        self.assertEqual(d.shape, (5, 3))
+        q2, d2 = s8.w16blk_round(np.pad(x, ((0, 0), (0, 16))))
+        np.testing.assert_array_equal(q, q2[:, :80])
+        np.testing.assert_array_equal(d, d2)
+
+    def test_linear(self):
+        rng = np.random.default_rng(43)
+        K, N, M, e = 96, 6, 9, 11
+        x = rng.integers(-32639, 32640, size=(N, K)) >> rng.integers(0, 12, size=(N, K // 32)).repeat(32, 1)
+        bq, f_w = s8.encode_weights(rng.standard_normal((K, M)) * 0.05, axis=1)
+        acc, g = s8.matmul_w16blk(x, e, bq, f_w)
+        np.testing.assert_array_equal(g, e - s8.W16BLK_SHIFT + s8.DELTA_MAX + f_w)
+        q, d = s8.w16blk_round(x)
+        av = q * np.exp2(-(e - s8.W16BLK_SHIFT + np.repeat(d, 32, axis=1)))
+        np.testing.assert_array_equal(acc * np.exp2(-g), av @ (bq * np.exp2(-f_w)))
+        err = np.abs(av - x * np.exp2(-e))                     # unsaturated: half a step of its block's grid
+        self.assertTrue((err <= np.exp2(-(e - s8.W16BLK_SHIFT + np.repeat(d, 32, axis=1)) - 1)).all())
+        with self.assertRaises(ValueError):
+            s8.w16blk_round([[40000]])
+
+
 class TestPackedPair(unittest.TestCase):
 
     def test_chain_bound(self):
