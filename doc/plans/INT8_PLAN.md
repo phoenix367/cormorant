@@ -3028,9 +3028,56 @@ roles these are activations blocked along K.
   gains more than the model at 1024 frames (base −182 ms against −113, tiny −67 against
   −41): the int16 A's re-reads cost more against DDR than the model charges.  The
   pricing above expected base's encode_1024 at about 750 ms; it is 653.
-- **Not yet:** the chat server still serves the int16 Moonshine; the 8-bit bitstream has
-  no R5 BSP, so its libraries stay on the A53; base's host emulation was not run (the
-  board's 200 / 200 covers it).
+- **Not yet:** base's host emulation was not run (the board's 200 / 200 covers it).
+
+**The R5 and the chat server (2026-12-20).**  The 8-bit bitstream gets its R5 firmware, and
+the board's chat server moves onto it with the three models that have 8-bit libraries.
+- **The BSP:** the 8-bit block design packages the 8-bit kernels under the int16 kernels'
+  VLNVs, so the device tree names them `xlnx,ConvKernel-1.0` and so on, while their
+  drivers declared only `xlnx,ConvKernel8-1.0`: the BSP of `88c703d97c53`'s XSA bound no
+  driver and gave the firmware no kernel.  The 8-bit driver generators now list both
+  names (`ALSO_COMPATIBLE` in `kernels/matmul_rtl/scripts/gen_driver.py`; the int16
+  drivers are byte-identical), the BSP names the kernels `XPAR_XCONVKERNEL8_0_*`, and the
+  firmware's lane table takes those names too (`runtime/rpu/rpu_irq.c`): four lanes,
+  VectorOP, Conv, Pool and RowOps (`0x1d`; no MatmulKernel).  The BSP of `88c703d97c53`
+  was built from its XSA with the compatible strings patched (archived beside the
+  bitstream, `tools/rpu/README.md`).
+- **The R5 gates** on `88c703d97c53` (`rpu_board.py --mode both`, 20 runs each; the
+  libraries with `--rpu r5`):
+  - the six CNNs bit-exact with the A53, no interrupt missed:
+
+    | | R5 (ms) | A53 (ms) | A53 CPU, R5 / A53 driving (ms) |
+    |---|---:|---:|---:|
+    | ResNet-18 | 11.10 | 11.36 | 0.51 / 2.25 |
+    | MobileNet v1 | 11.69 | 11.88 | 0.53 / 5.25 |
+    | MobileNet v2 | 9.63 | 9.68 | 0.56 / 5.74 |
+    | YOLOv5n | 33.40 | 34.05 | 17.2 / 25.2 |
+    | LeNet | 1.00 | 0.99 | 0.09 / 0.26 |
+
+  - SmolLM2-135M and SmolLM2-360M (the fine-tuned checkpoints of §9.5 / §9.9) 33 / 33 on
+    all four prompts with the R5 driving every run: 135M decode 24.41 ms/token, prefill
+    16 / 64 / 256 tokens 28 / 79 / 325 ms; 360M decode 55.14 ms/token (63.2 on
+    `c22ce46493a5` at 250 MHz), prefill 61 / 190 / 776 ms; CMA 174.9 / 440.4 MB;
+  - Moonshine base `i8eb`: 200 / 200 bit-exact with the specification.  With the R5
+    driving encode and decode, 690 ms an utterance (RTF 0.082); on the A53 660 ms
+    (0.079) with the interrupt waits, 633 ms (0.075) polling.  The library's policy puts
+    the encode entries on the R5 and decode on the A53 (8.3 % overhead), as for the int16
+    library (ASR_PLAN §4: the encode call returns while the R5's batch still runs, so
+    `encode_ms` / `decode_ms` split the total differently).  Polled waits are again 4 %
+    faster than the interrupt waits on this bitstream, as for the CNNs (§11.12).
+- **The chat server** (`demo/chat/doc/DEPLOY.md` §The 8-bit configuration): `deploy.py`
+  takes the platform (`"platform": "kv260_i8"`: the preflight looks for the 8-bit
+  design's kernels) and deploys no BERT project when `bert-squad` is not served; the
+  8-bit set lives in `/root/kv260_chat_i8` beside the int16 install, and the firmware in
+  `/lib/firmware/rpu_firmware_i8.elf` beside the int16 one.  Deployed on 2026-12-20:
+  SmolLM2-360M (the default), Moonshine base and SmolLM2-135M resident, the R5 firmware
+  running, 469 MB of CMA free; through the HTTP API the two chat models answer and
+  Moonshine transcribes a LibriSpeech test utterance (10.4 s of audio) in 2.2 s on its
+  first request.  Going back: the int16 bitstream and a deploy with the int16 config
+  (DEPLOY.md).
+- **Not yet:** Piper, BERT-SQuAD, SmolVLM, stories15M and Gemma 3 have no 8-bit libraries,
+  so the server on the 8-bit bitstream serves without them and Miranda (Piper's voice)
+  needs the int16 server; Moonshine tiny is not served (the int16 server served base only).
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 

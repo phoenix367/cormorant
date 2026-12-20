@@ -33,6 +33,7 @@ g.PREFIX = "XRowopskernel8"
 g.FILE = "xrowopskernel8"
 g.MACRO = "XROWOPSKERNEL8"
 g.GENERATOR = "kernels/rowops_i8_rtl/scripts/gen_driver.py"
+g.ALSO_COMPATIBLE = ["xlnx,RowOpsKernel-1.0"]   # packaged under the int16 VLNV in the 8-bit design
 
 # Arguments in register order: name, offset, bits, RTL localparams (lo[, hi]).
 g.REGS = [

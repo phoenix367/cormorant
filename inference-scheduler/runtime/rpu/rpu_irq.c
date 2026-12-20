@@ -48,22 +48,32 @@
 typedef struct { uint32_t id; UINTPTR base; uint32_t spi; } rpu_kernel_t;
 
 /* The bitstream's kernels, as the BSP names them (a lane this bitstream lacks
- * is absent: the control block's lane mask tells the library). */
+ * is absent: the control block's lane mask tells the library).  The 8-bit
+ * configuration's kernels (doc/plans/INT8_PLAN.md) take the same lanes; their
+ * drivers name them X<Kernel>8. */
 static const rpu_kernel_t s_kernels[] = {
-#ifdef XPAR_XVECTOROPKERNEL_0_BASEADDR
+#if defined(XPAR_XVECTOROPKERNEL_0_BASEADDR)
     { RPU_LANE_VECTOROP, XPAR_XVECTOROPKERNEL_0_BASEADDR, XPAR_FABRIC_XVECTOROPKERNEL_0_INTR },
+#elif defined(XPAR_XVECTOROPKERNEL8_0_BASEADDR)
+    { RPU_LANE_VECTOROP, XPAR_XVECTOROPKERNEL8_0_BASEADDR, XPAR_FABRIC_XVECTOROPKERNEL8_0_INTR },
 #endif
 #ifdef XPAR_XMATMULKERNEL_0_BASEADDR
     { RPU_LANE_MATMUL,   XPAR_XMATMULKERNEL_0_BASEADDR,   XPAR_FABRIC_XMATMULKERNEL_0_INTR },
 #endif
-#ifdef XPAR_XCONVKERNEL_0_BASEADDR
+#if defined(XPAR_XCONVKERNEL_0_BASEADDR)
     { RPU_LANE_CONV,     XPAR_XCONVKERNEL_0_BASEADDR,     XPAR_FABRIC_XCONVKERNEL_0_INTR },
+#elif defined(XPAR_XCONVKERNEL8_0_BASEADDR)
+    { RPU_LANE_CONV,     XPAR_XCONVKERNEL8_0_BASEADDR,    XPAR_FABRIC_XCONVKERNEL8_0_INTR },
 #endif
-#ifdef XPAR_XPOOLINGKERNEL_0_BASEADDR
+#if defined(XPAR_XPOOLINGKERNEL_0_BASEADDR)
     { RPU_LANE_POOL,     XPAR_XPOOLINGKERNEL_0_BASEADDR,  XPAR_FABRIC_XPOOLINGKERNEL_0_INTR },
+#elif defined(XPAR_XPOOLINGKERNEL8_0_BASEADDR)
+    { RPU_LANE_POOL,     XPAR_XPOOLINGKERNEL8_0_BASEADDR, XPAR_FABRIC_XPOOLINGKERNEL8_0_INTR },
 #endif
-#ifdef XPAR_XROWOPSKERNEL_0_BASEADDR
+#if defined(XPAR_XROWOPSKERNEL_0_BASEADDR)
     { RPU_LANE_ROWOPS,   XPAR_XROWOPSKERNEL_0_BASEADDR,   XPAR_FABRIC_XROWOPSKERNEL_0_INTR },
+#elif defined(XPAR_XROWOPSKERNEL8_0_BASEADDR)
+    { RPU_LANE_ROWOPS,   XPAR_XROWOPSKERNEL8_0_BASEADDR,  XPAR_FABRIC_XROWOPSKERNEL8_0_INTR },
 #endif
 };
 #define N_KERNELS (sizeof s_kernels / sizeof s_kernels[0])

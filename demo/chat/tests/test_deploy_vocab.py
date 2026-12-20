@@ -100,5 +100,48 @@ class TestDeployVocab(unittest.TestCase):
         self.assertEqual(order, [])
 
 
+@unittest.skipIf(deploy is None, "deploy.py needs the scheduler venv (numpy, paramiko)")
+class TestDeployPlatform(unittest.TestCase):
+    """A server without BERT-SQuAD (the 8-bit configuration's) deploys no BERT
+    project; the preflight looks for the platform's kernels only."""
+
+    UIO = {"VectorOPKernel": "fabric_vecop", "MatmulKernel": "fabric_matmul",
+           "ConvKernel": "fabric_conv", "PoolKernel": "fabric_pool", "RowOpsKernel": "fabric_rowops"}
+
+    def test_bert_served_by_default(self):
+        self.assertTrue(deploy.uses_bert({"_bert": {}}))
+        self.assertTrue(deploy.uses_bert({"server": {"backends": ["smollm2", "bert-squad"]}}))
+        self.assertFalse(deploy.uses_bert({"server": {"backends": ["smollm2-360m", "moonshine"]}}))
+
+    def test_main_without_bert_skips_the_project(self):
+        order = []
+        cfg = {"_bert": {}, "server": {"backends": ["smollm2", "moonshine"]}}
+
+        def rec(name):
+            def f(*a, **k):
+                order.append(name)
+                if name == "connect":
+                    raise SystemExit(7)
+            return f
+
+        with mock.patch.object(deploy, "load_config", return_value=cfg), \
+                mock.patch.object(deploy, "ensure_vocab", rec("vocab")), \
+                mock.patch.object(deploy, "ensure_project", rec("project")), \
+                mock.patch.object(deploy, "board_lock", mock.MagicMock()), \
+                mock.patch.object(deploy, "lock_path", return_value=None), \
+                mock.patch.object(deploy, "connect", rec("connect")), \
+                self.assertRaises(SystemExit):
+            deploy.main([])
+        self.assertEqual(order, ["vocab", "connect"])
+
+    def test_preflight_kernels_follow_the_platform(self):
+        cfg = {"_bert": {"remote": {"uio_devices": dict(self.UIO)}}}
+        got = deploy.platform_checks_cfg(dict(cfg, platform="kv260"))["remote"]["uio_devices"]
+        self.assertEqual(got, self.UIO)
+        got = deploy.platform_checks_cfg(dict(cfg, platform="kv260_i8"))["remote"]["uio_devices"]
+        self.assertEqual(set(got), {"VectorOPKernel", "ConvKernel", "PoolKernel", "RowOpsKernel"})
+        self.assertEqual(cfg["_bert"]["remote"]["uio_devices"], self.UIO)     # the BERT config untouched
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -177,6 +177,10 @@ def load_config(path: Optional[str]) -> dict:
                  ("max_windows", 8), ("doc_stride", 128), ("queue_timeout", 120), ("max_queue", 16),
                  ("launcher", "systemd"), ("env", {}), ("resident", "auto")):
         srv.setdefault(k, v)
+    # the platform of the bitstream the server runs (platforms/<name>.json): kv260 (int16) or
+    # kv260_i8 (the 8-bit configuration, doc/plans/INT8_PLAN.md); it names the kernels the
+    # preflight looks for, and every served library must be built for it
+    cfg.setdefault("platform", "kv260")
     fpga = cfg.setdefault("fpga", {})
     fpga.setdefault("bitstream_config", "../../inference-scheduler/bitstream_config_kv260.json")
     if fpga["bitstream_config"]:
@@ -331,6 +335,25 @@ def uses_asr(cfg: dict) -> bool:
     return any(b in MOONSHINE for b in cfg["server"]["backends"])
 
 
+def uses_bert(cfg: dict) -> bool:
+    """BERT-SQuAD served (load_config's default backends): its project, weights and
+    libbert_squad.so are deployed only then."""
+    return "bert-squad" in cfg.get("server", {}).get("backends", ["bert-squad"])
+
+
+def platform_checks_cfg(cfg: dict) -> dict:
+    """The BERT config's prerequisites with the UIO devices of the platform's kernels
+    only (kernels.registry: the 8-bit configuration has no MatmulKernel)."""
+    from src import kernels, platform_config
+    present = set(kernels.registry(platform_config.config(cfg["platform"])))
+    present.add("PoolingKernel")                     # run_remote_perf.py's name for PoolKernel
+    bcfg = json.loads(json.dumps(cfg["_bert"]))
+    uio = bcfg["remote"].get("uio_devices")
+    if uio:
+        bcfg["remote"]["uio_devices"] = {k: v for k, v in uio.items() if k in present}
+    return bcfg
+
+
 def sudo(cfg: dict) -> str:
     return "sudo -n " if cfg["_bert"].get("run", {}).get("use_sudo", True) else ""
 
@@ -384,7 +407,7 @@ def build_stamp(files: List[Path], proj: Path, defs: str) -> str:
 
 def preflight(session: RemoteSession, cfg: dict) -> bool:
     print(_bold("\nPreflight (remote)"))
-    ok = check_prerequisites(session, cfg["_bert"], label_width=36)
+    ok = check_prerequisites(session, platform_checks_cfg(cfg), label_width=36)
     out, _, rc = session.exec("python3 -c 'import sys; print(sys.version.split()[0]); "
                               "sys.exit(sys.version_info < (3, 8))'", timeout=15)
     good = rc == 0
@@ -394,7 +417,8 @@ def preflight(session: RemoteSession, cfg: dict) -> bool:
     print(f"    {_dim('info   ')} {'systemctl':<36} {_dim(out.strip())}")
     out, _, _ = session.exec("grep -E 'CmaFree|CmaTotal' /proc/meminfo | tr -s ' ' | tr '\\n' ' '",
                              timeout=15)
-    print(f"    {_dim('info   ')} {'CMA':<36} {_dim(out.strip())}  (the BERT pool BO needs ~216 MiB)")
+    print(f"    {_dim('info   ')} {'CMA':<36} {_dim(out.strip())}"
+          + ("  (the BERT pool BO needs ~216 MiB)" if uses_bert(cfg) else ""))
     # A core in the PSCI core power-down idle state can be parked forever by a
     # lost TF-A / PMU firmware handshake (doc/plans/CHAT_PLAN.md §18): every task
     # queued on it stalls, then all-CPU cross-calls hang the board.  Keep the
@@ -1132,7 +1156,8 @@ def main(argv=None) -> int:
 
     if not args.check_only and not args.start:
         ensure_vocab(cfg)                       # before the board work: a download error stops here
-    summary = ensure_project(cfg, args.regenerate, args.plan) if not (args.check_only or args.start) else None
+    summary = (ensure_project(cfg, args.regenerate, args.plan)
+               if uses_bert(cfg) and not (args.check_only or args.start) else None)
     lock = None if args.no_lock else lock_path(cfg)
     stop_on_exit = started = False
     with board_lock(lock):
@@ -1159,12 +1184,15 @@ def main(argv=None) -> int:
                     return 1
                 stop_server(session, cfg, quiet=True)
                 t0 = time.monotonic()
-                w = sync_weights(session, Path(summary["project_dir"]) / "weights",
-                                 cfg["remote"]["weights_dir"])
-                if not step("weights", w.ok, t0, w.output):
-                    return 1
-                if not upload_and_build(session, cfg, summary, args.rebuild, args.verbose):
-                    return 1
+                if summary is None:
+                    step("bert", True, t0, "not served: no BERT project, weights or libbert_squad.so")
+                else:
+                    w = sync_weights(session, Path(summary["project_dir"]) / "weights",
+                                     cfg["remote"]["weights_dir"])
+                    if not step("weights", w.ok, t0, w.output):
+                        return 1
+                    if not upload_and_build(session, cfg, summary, args.rebuild, args.verbose):
+                        return 1
                 upload_server(session, cfg)
                 build_sampler(session, cfg)
                 if cfg["rpu"]["enabled"] and not stage_rpu(session, cfg):

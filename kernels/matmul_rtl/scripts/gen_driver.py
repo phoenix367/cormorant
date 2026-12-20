@@ -37,6 +37,11 @@ MACRO = "XMATMULKERNEL"
 # The script named in the generated files (kernels/vectorop_rtl/scripts/gen_driver.py
 # reuses this generator with its own kernel name and register table).
 GENERATOR = "kernels/matmul_rtl/scripts/gen_driver.py"
+# More device-tree compatible strings the system-device-tree BSP binds this driver to:
+# the 8-bit kernels' generators name the int16 kernel's, since the 8-bit block design
+# packages them under the int16 VLNVs (doc/plans/INT8_PLAN.md §10.11; the R5 BSP,
+# tools/rpu/README.md).  Empty: the IP's own xlnx,<NAME>-1.0 alone.
+ALSO_COMPATIBLE = []
 
 # Control registers: name, offset, RTL localparam in mm_ctrl_s_axi.sv.
 CTRL = [("AP_CTRL", 0x00, "A_CTRL"), ("GIE", 0x04, "A_GIE"),
@@ -457,6 +462,12 @@ proc generate {{drv_handle}} {{
         "C_S_AXI_CTRL_HIGHADDR"
 }}
 """
+    if ALSO_COMPATIBLE:
+        compatible = ("        OneOf:\n            - items:\n                - enum:\n"
+                      + "".join(f"                    - {c}\n"
+                                for c in [f"xlnx,{NAME}-1.0"] + list(ALSO_COMPATIBLE)))
+    else:
+        compatible = f"        items:\n            - const: xlnx,{NAME}-1.0\n"
     yaml = f"""\
 %YAML 1.2
 ---
@@ -465,9 +476,7 @@ title: {NAME} driver
 type: driver
 properties:
     compatible:
-        items:
-            - const: xlnx,{NAME}-1.0
-config:
+{compatible}config:
     - {PREFIX}_Config
 required:
     - compatible

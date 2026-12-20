@@ -36,6 +36,7 @@ usage: inference-scheduler/.venv/bin/python demo/asr/scripts/asr_board.py
            [--project demo/asr/build/moonshine-tiny_project] [--utts all | auto | N | UID,...]
            [--reps 2] [--profile] [--skip-build] [--install-only] [--remote-dir /root/kv260_chat]
            [--weights-dir /root/<lib>_weights] [--jobs-spec 8] [--out results.json] [--spec-only]
+           [--rpu auto | off | r5]
 """
 
 from __future__ import annotations
@@ -191,6 +192,10 @@ def main(argv=None) -> int:
     ap.add_argument("--spec-only", action="store_true",
                     help="only compute (and cache) the specification's ids; no board")
     ap.add_argument("--out", default=None, help="write the results JSON here")
+    ap.add_argument("--rpu", choices=("auto", "off", "r5"), default="auto",
+                    help="when the Cortex-R5 firmware runs (inference-scheduler/rpu_board.py "
+                         "--start-only): the library's policy (auto), the A53 (off) or the R5 for "
+                         "every run (r5) drives the kernels (INFERENCE_RPU, RPU_PLAN §9)")
     args = ap.parse_args(argv)
     if args.install_only and args.skip_build:
         ap.error("--install-only builds; it cannot be combined with --skip-build")
@@ -254,7 +259,10 @@ def main(argv=None) -> int:
                 sftp.put(os.path.join(project, "utts_prof.bin"), f"{RUN_DIR}/utts_prof.bin")
                 runs.append(("build_prof", "prof", "utts_prof.bin", 1, False))
             for bdir, rtag, utts_bin, reps, reopen in runs:
-                cmd = (f"cd {RUN_DIR} && {remote_proj}/{bdir}/asr_bench -i {utts_bin} -o ids_{rtag}.bin "
+                # who drives the kernels when the R5 firmware runs (as llm_board.py --rpu)
+                env = {"off": "INFERENCE_RPU=0 ", "r5": "INFERENCE_RPU=1 INFERENCE_RPU_TIMEOUT_S=10 "}.get(
+                    args.rpu, "")
+                cmd = (f"cd {RUN_DIR} && {env}{remote_proj}/{bdir}/asr_bench -i {utts_bin} -o ids_{rtag}.bin "
                        f"-R {reps} {'-r' if reopen else ''}")
                 t0 = time.monotonic()
                 out, err, rc = _stream_exec(session, cmd, timeout=7200,

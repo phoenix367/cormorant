@@ -15,6 +15,17 @@ vitis -s tools/rpu/make_r5_bsp.py $TMPDIR/rpu/cormorant.xsa $TMPDIR/rpu/ws      
 # -> $TMPDIR/rpu/ws/cormorant_r5/psu_cortexr5_0/standalone_r5/bsp
 ```
 
+**The 8-bit configuration** (`doc/plans/INT8_PLAN.md`): its block design packages
+the 8-bit kernels under the int16 kernels' VLNVs, so the device tree names them
+`xlnx,ConvKernel-1.0` and so on.  Their drivers (`kernels/<k>_i8_rtl/scripts/gen_driver.py`)
+list that name beside their own (`ALSO_COMPATIBLE`), so the BSP binds them and names
+the kernels `XPAR_XCONVKERNEL8_0_BASEADDR` / `XPAR_FABRIC_XCONVKERNEL8_0_INTR`, which
+the firmware's lane table takes as well (`runtime/rpu/rpu_irq.c`; the 8-bit design has
+no MatmulKernel lane).  An XSA written with older 8-bit drivers (only
+`xlnx,ConvKernel8-1.0`) gives a BSP without those names, and a firmware without lanes.
+Bitstream `88c703d97c53`'s BSP was built from its XSA with the compatible strings
+patched (`/mnt/data/bitstreams/kv260_286_i8_88c703d97c53/cormorant_r5_compat.xsa`).
+
 Then, with the chat server stopped (`demo/chat/deploy.py --stop`), gate any
 generated projects with DMA inputs and outputs (the demos' `build/projects`):
 

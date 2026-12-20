@@ -32,6 +32,7 @@ g.PREFIX = "XPoolingkernel8"
 g.FILE = "xpoolingkernel8"
 g.MACRO = "XPOOLINGKERNEL8"
 g.GENERATOR = "kernels/pool_i8_rtl/scripts/gen_driver.py"
+g.ALSO_COMPATIBLE = ["xlnx,PoolingKernel-1.0"]   # packaged under the int16 VLNV in the 8-bit design
 
 # Arguments in register order: name, offset, bits, RTL localparams (lo[, hi]).
 g.REGS = [

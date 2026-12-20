@@ -30,6 +30,7 @@ g.PREFIX = "XConvkernel8"
 g.FILE = "xconvkernel8"
 g.MACRO = "XCONVKERNEL8"
 g.GENERATOR = "kernels/conv_i8_rtl/scripts/gen_driver.py"
+g.ALSO_COMPATIBLE = ["xlnx,ConvKernel-1.0"]   # packaged under the int16 VLNV in the 8-bit design
 
 # Arguments in register order: name, offset, bits, RTL localparams (lo[, hi]).
 g.REGS = [

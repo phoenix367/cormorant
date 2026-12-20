@@ -141,7 +141,9 @@ the chat server's [Speech to text](../chat/doc/SPEECH_TO_TEXT.md) guide.
   older 8-bit bitstreams.  Pass the 8-bit kernels' drivers in `--driver-dirs` and load the
   8-bit bitstream before `asr_board.py`.  Both models are bit-exact on the board there,
   WER 4.63 / 3.02 %, RTF 0.049 / 0.079 (W8A16: 4.60 / 3.00 %, 0.051 / 0.086;
-  [INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11).
+  [INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11).  The chat server on the 8-bit
+  bitstream serves base this way ([DEPLOY.md](../chat/doc/DEPLOY.md) §The 8-bit
+  configuration).
 - **The phrase check** (`asr_last_logits`): the decoder fed a given phrase,
   then greedy on — Miranda's key-phrase detection uses it through the
   server's `kv260_wake_phrase` field (ASR_PLAN §8).

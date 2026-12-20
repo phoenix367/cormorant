@@ -34,6 +34,7 @@ g.PREFIX = "XVectoropkernel8"
 g.FILE = "xvectoropkernel8"
 g.MACRO = "XVECTOROPKERNEL8"
 g.GENERATOR = "kernels/vectorop_i8_rtl/scripts/gen_driver.py"
+g.ALSO_COMPATIBLE = ["xlnx,VectorOPKernel-1.0"]   # packaged under the int16 VLNV in the 8-bit design
 
 # Arguments in register order: name, offset, bits, RTL localparams (lo[, hi]).
 g.REGS = [

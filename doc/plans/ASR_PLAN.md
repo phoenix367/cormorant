@@ -1007,3 +1007,7 @@ inputs of the encoder's linears and the cross K / V into int8 blocks as it loads
 (formats `..._i8o16_i8eb`, the generator's default where `kernels.conv.w16blk` is on):
 200 / 200 bit-exact again, WER tiny 4.63 % / base 3.02 %, the 1024-frame encode
 470.6 → 403.4 ms / 834.7 → 653.2 ms, RTF 0.049 / 0.079, the decode step unchanged.
+
+The chat server serves the 8-bit base library since 2026-12-20, with the R5 firmware of
+the 8-bit bitstream driving the encode entries (200 / 200 bit-exact with the R5 driving;
+INT8_PLAN §11.11, `demo/chat/doc/DEPLOY.md` §The 8-bit configuration).
