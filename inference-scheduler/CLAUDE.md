@@ -309,6 +309,11 @@ src/
                          shift per block of 32, the producers' block rule), the exact block-shifted
                          MatMul and its 40-bit accumulator, requantization, the packed DSP pair,
                          the unsigned offset — the studies' i8 policies load it (llm_study.py)
+  bert8.py               BERT-SQuAD on the 8-bit platform (../doc/plans/INT8_PLAN.md §11.11 step 5):
+                         rewrite() turns bertsquad-12 into the 8-bit library's graph (W8A16 linears,
+                         the int8-cache attention of Piper's 8-bit encoder, the token type a Gather)
+                         and its host op BertMaskLen (the mask's valid length) — demo/bert_squad's
+                         scripts write it into build_kv260_i8/ (test_bert8.py)
   rowops_spec.py         the row-ops unit's integer specification (rne / sat16, rsqrt and sigmoid
                          tables, layer_norm / rms_norm / silu_mul / rope, fold, the register constants,
                          the parameter block and the 64 KiB table image)
@@ -364,7 +369,7 @@ test/
                          VectorOP / Matmul / Conv / RowOps kernels and runs test_inference
   models/                Generated ONNX models (single_add.onnx, etc.)
   c/                     C harness for test_profiler_overlap.py
-  test_*.py              108 pytest modules, 2024 tests, all pass (test_bert_base.py
+  test_*.py              109 pytest modules, 2028 tests, all pass (test_bert_base.py
                          downloads bertsquad-12, 435 MB, on its first run) — includes
                          test_dag.py (DAG correctness), test_parallel_waits.py (split
                          start/wait emission), test_nop_corner_cases.py (NOP-layer

@@ -57,11 +57,11 @@ from src.remote import (_bold, _dim, _green, _red, _yellow,  # noqa: E402
 LOG_DIR = BUILD_DIR / "logs"
 KINDS = ("MatMul linear", "MatMul attention", "VectorOP", "LayerNorm", "GELU",
          "Softmax", "Transpose", "other")
-_REQUIRED_DRIVER_HEADERS = {
-    "VectorOPKernel": ["xvectoropkernel.h", "xvectoropkernel_hw.h"],
-    "MatmulKernel":   ["xmatmulkernel.h", "xmatmulkernel_hw.h"],
-    "ConvKernel":     ["xconvkernel.h", "xconvkernel_hw.h"],
-}
+def _required_driver_headers(kernel: str) -> List[str]:
+    """The kernel's driver headers on the current platform (x<kernel>.h / _hw.h; the 8-bit
+    configuration's x<kernel>8.h, src/kernels.py)."""
+    from src.kernels import KERNEL_REGISTRY
+    return [f for f in KERNEL_REGISTRY[kernel].driver_files if f.endswith(".h")]
 
 
 @dataclass
@@ -105,7 +105,7 @@ def preflight_local(cfg: dict, summary: dict, feats: dict) -> bool:
     proj = Path(summary["project_dir"])
     ok &= _check("project", proj.is_dir(), str(proj))
     for kernel in summary["active"]:
-        for h in _REQUIRED_DRIVER_HEADERS.get(kernel, []):
+        for h in _required_driver_headers(kernel):
             ok &= _check(f"driver/{h}", (proj / "driver" / h).exists(), kernel)
         ok &= _check(f"remote.uio_devices.{kernel}",
                      kernel in cfg["remote"].get("uio_devices", {}),
@@ -124,7 +124,13 @@ def preflight_local(cfg: dict, summary: dict, feats: dict) -> bool:
 
 def preflight_remote(session: RemoteSession, cfg: dict) -> bool:
     print(_bold("\nPreflight (remote)"))
-    ok = check_prerequisites(session, cfg, label_width=36)
+    # the UIO devices of the platform's kernels only (the 8-bit configuration has no MatmulKernel)
+    from src.kernels import registry
+    pcfg = json.loads(json.dumps(cfg))
+    uio = pcfg["remote"].get("uio_devices")
+    if uio:
+        pcfg["remote"]["uio_devices"] = {k: v for k, v in uio.items() if k in registry()}
+    ok = check_prerequisites(session, pcfg, label_width=36)
     for d in (cfg["remote"]["work_dir"], cfg["remote"]["weights_dir"]):
         parent = str(Path(d).parent)
         out, _, rc = session.exec(f"test -w {shlex.quote(parent)} && df -m {shlex.quote(parent)} "

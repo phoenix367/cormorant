@@ -36,6 +36,23 @@
     "_driver_dirs_note": "Kernel driver sources, copied into the project. Build them in build/ with make driver_vectorop_rtl driver_matmul_rtl driver_conv_rtl driver_rowops_rtl."
   },
 
+  "platforms": {
+    "kv260_i8": {
+      "local": {
+        "driver_dirs": {
+          "VectorOPKernel": "../../build/kernels/vectorop_i8_rtl/driver/VectorOPKernel8_v1_0/src",
+          "ConvKernel":     "../../build/kernels/conv_i8_rtl/driver/ConvKernel8_v1_0/src",
+          "RowOpsKernel":   "../../build/kernels/rowops_i8_rtl/driver/RowOpsKernel8_v1_0/src"
+        }
+      },
+      "remote": {"weights_dir": "/root/bert_squad_weights_i8"}
+    }
+  },
+  "_platforms_note": "Per platform (AXI_PLATFORM; the scripts' build/ is then build_<platform>/): settings merged over the ones above. kv260_i8 is the 8-bit configuration (doc/plans/INT8_PLAN.md §11.11): its kernels' drivers (make driver_vectorop_i8_rtl driver_conv_i8_rtl driver_rowops_i8_rtl) and its own weights directory on the board.",
+
+  "i8": {"formats": "bertsquad-12_w8_formats.json", "eb": true},
+  "_i8_note": "The 8-bit library (AXI_PLATFORM=kv260_i8; inference-scheduler/src/bert8.py): the calibrated formats (scripts/bert_study.py --save-formats) and eb, the linears' int16 input rounded into int8 blocks of 32 on load (kernels.conv.w16blk; false: int16 input, bert_study.py policy sched+vsmx+iln+w8).",
+
   "model": "assets/models/bertsquad-12-simplified.onnx",
   "_model_note": "bertsquad-12 from the ONNX model zoo with pinned input shapes, see README.md.",
 

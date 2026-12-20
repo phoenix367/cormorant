@@ -15,6 +15,11 @@ test_inference.c expectations come from; its host ops mirror the generated C
 original ONNX graph op by op in numpy (LayerNorm and GELU as their 12 / 8
 separate nodes) with its own region / quantisation rules.
 
+On the 8-bit platform (AXI_PLATFORM=kv260_i8; doc/plans/INT8_PLAN.md §11.11 step 5) the
+scheduler runs the graph of inference-scheduler/src/bert8.py (the formats of
+demo/bert_squad/bertsquad-12_w8_formats.json, --formats) and the study the policy
+"sched+vsmx+iln+w8" ("...+w8eb" with --eb: the linears' input rounded into int8 blocks on load).
+
 usage:  inference-scheduler/.venv/bin/python demo/bert_squad/scripts/bert_sched_check.py [--n 3]
         (BERT_SQUAD_MODEL / BERT_SQUAD_ASSETS override the model / asset paths)
 """
@@ -36,6 +41,9 @@ from src.graph import OnnxGraph                          # noqa: E402
 from src.codegen import CodeGenerator                    # noqa: E402
 from src.rowops_nodes import enabled as rowops_unit      # noqa: E402
 from src.smx_nodes import enabled as softmax_unit        # noqa: E402
+from src import bert8, platform_config                   # noqa: E402
+
+FORMATS = os.path.join(HERE, "..", "bertsquad-12_w8_formats.json")
 
 OUTS = ("unstack:0", "unstack:1")
 
@@ -43,6 +51,14 @@ OUTS = ("unstack:0", "unstack:1")
 def scheduler_sim(model_path):
     g = OnnxGraph(model_path, fuse_act=True, s2d_stem=True, fuse_patterns=True)
     return g, CodeGenerator(g, model_path=model_path)
+
+
+def model8(src, formats, eb, out_dir):
+    """The 8-bit library's graph (src/bert8.py) written to ``out_dir``; its path."""
+    import onnx
+    path = os.path.join(out_dir, f"bertsquad-12_w8{'eb' if eb else ''}.onnx")
+    onnx.save(bert8.rewrite(onnx.load(src), bert8.load_formats(formats), eb=eb), path)
+    return path
 
 
 def compare(cg, bert, feeds):
@@ -68,15 +84,25 @@ def compare(cg, bert, feeds):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=3, help="SQuAD examples (study selection)")
+    ap.add_argument("--formats", default=FORMATS, help="the 8-bit platform: the formats JSON")
+    ap.add_argument("--eb", action="store_true", help="the 8-bit platform: the linears' input rounded on load")
     args = ap.parse_args()
     t0 = time.time()
     fetch_assets.ensure_all(bs.MODEL, bs.HERE)
     tok, pick = bs.pick_examples(args.n)
-    g, cg = scheduler_sim(bs.MODEL)
-    pol = "sched+vsmx" if softmax_unit() else "sched"
-    if rowops_unit():                                   # the LayerNorms on the row-ops unit
-        pol += "+iln"
-    bert = bs.Bert(bs.MODEL, bs.POLS[pol])
+    i8 = platform_config.is_i8()
+    if i8:
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="bert8_")
+        g, cg = scheduler_sim(model8(bs.MODEL, args.formats, args.eb, tmp))
+        pol = "sched+vsmx+iln+w8" + ("eb" if args.eb else "")
+        bert = bs.Bert(bs.MODEL, bs.POLS[pol], i8fmt=bs.w8_formats_load(args.formats))
+    else:
+        g, cg = scheduler_sim(bs.MODEL)
+        pol = "sched+vsmx" if softmax_unit() else "sched"
+        if rowops_unit():                               # the LayerNorms on the row-ops unit
+            pol += "+iln"
+        bert = bs.Bert(bs.MODEL, bs.POLS[pol])
     print(f"setup {time.time() - t0:.0f} s  (scheduler: {len(g.nodes)} nodes, "
           f"fusion {g.fusion_counts}; policy {pol})", flush=True)
     bad = 0

@@ -29,9 +29,29 @@ REPO_ROOT   = DEMO_DIR.parent.parent
 SCHED_DIR   = REPO_ROOT / "inference-scheduler"
 CONFIG      = DEMO_DIR / "bert_squad_config.json"
 EXAMPLE     = DEMO_DIR / "bert_squad_config.json.example"
-BUILD_DIR   = DEMO_DIR / "build"
+# The scheduler's platform (AXI_PLATFORM, platforms/<name>.json): kv260 (int16) builds in build/,
+# another one — kv260_i8, the 8-bit configuration — in build_<name>/, so neither overwrites the
+# other's project, reference cache or results; set_platform() switches (demo/chat/deploy.py).
+PLATFORM    = os.environ.get("AXI_PLATFORM") or "kv260"
+
+
+def _build_dir(platform: str) -> Path:
+    return DEMO_DIR / ("build" if platform == "kv260" else f"build_{platform}")
+
+
+BUILD_DIR   = _build_dir(PLATFORM)
 PROJECT_DIR = BUILD_DIR / "project"
 PROJECT_SUMMARY = BUILD_DIR / "project.json"
+
+
+def set_platform(platform: str) -> None:
+    """Target ``platform`` from here on: AXI_PLATFORM for the scheduler, and this module's
+    build paths (modules that import them by name afterwards see the new ones)."""
+    global PLATFORM, BUILD_DIR, PROJECT_DIR, PROJECT_SUMMARY
+    os.environ["AXI_PLATFORM"] = PLATFORM = platform
+    BUILD_DIR = _build_dir(platform)
+    PROJECT_DIR = BUILD_DIR / "project"
+    PROJECT_SUMMARY = BUILD_DIR / "project.json"
 
 for _p in (str(SCRIPTS_DIR), str(SCHED_DIR)):
     if _p not in sys.path:
@@ -84,10 +104,22 @@ def load_config(path: Optional[str] = None) -> dict:
         sys.exit(2)
     with open(p) as f:
         cfg = json.load(f)
+    # the platform's own settings (its drivers, the board's weights directory) over the rest
+    over = (cfg.get("platforms") or {}).get(PLATFORM)
+    if over:
+        _merge(cfg, over)
     io = dict(DEFAULT_IO)
     io.update({k: v for k, v in (cfg.get("io") or {}).items() if not k.startswith("_")})
     cfg["io"] = io
     return cfg
+
+
+def _merge(dst: dict, src: dict) -> None:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _merge(dst[k], v)
+        else:
+            dst[k] = v
 
 
 def demo_path(value: str) -> Path:
@@ -113,6 +145,42 @@ def ensure_asset(name: str, path: Path) -> Path:
     except fetch_assets.FetchError as e:
         log(f"error: {e}")
         sys.exit(1)
+
+
+# ── the 8-bit platform ──────────────────────────────────────────────────────
+
+def is_i8() -> bool:
+    """The scheduler targets the 8-bit platform (AXI_PLATFORM=kv260_i8)."""
+    from src import platform_config
+    return platform_config.is_i8()
+
+
+def i8_options(cfg: dict):
+    """(formats JSON, eb) of the 8-bit library (config "i8": "formats", "eb"): the
+    calibration of bert_study.py --save-formats; eb, the linears' input rounded into int8
+    blocks on load (bert_study.py policy sched+vsmx+iln+w8eb, else ...+w8)."""
+    o = cfg.get("i8", {})
+    return demo_path(o.get("formats", "bertsquad-12_w8_formats.json")), bool(o.get("eb", True))
+
+
+def sched_model(cfg: dict) -> Path:
+    """The model the scheduler takes: the ONNX model, or on the 8-bit platform its 8-bit
+    library graph (inference-scheduler/src/bert8.py), written under build/ and rewritten when
+    the model, the formats or bert8.py is newer."""
+    src = model_path(cfg)
+    if not is_i8():
+        return src
+    formats, eb = i8_options(cfg)
+    out = BUILD_DIR / f"{src.stem}_w8{'eb' if eb else ''}.onnx"
+    deps = [src, formats, SCHED_DIR / "src" / "bert8.py"]
+    if not out.exists() or any(p.stat().st_mtime > out.stat().st_mtime for p in deps):
+        import onnx
+        from src import bert8
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".tmp")
+        onnx.save(bert8.rewrite(onnx.load(str(src)), bert8.load_formats(formats), eb=eb), str(tmp))
+        os.replace(tmp, out)
+    return out
 
 
 # ── study module ─────────────────────────────────────────────────────────────

@@ -3149,6 +3149,64 @@ weights per output channel, int16 activations, no new RTL.
   0.12–0.24 for 3.5–12.5 s of audio, bit-exact with the host.  Miranda can run against
   it again (not started).
 
+**Step 5: BERT-SQuAD (2026-12-21).**  `bertsquad-12` on the 8-bit bitstream: int8 weights
+per output column, the linears' Q8.8 input rounded into int8 blocks on load, the
+attention of Piper's 8-bit encoder; no new RTL.
+- **The graph** (`inference-scheduler/src/bert8.py`, `rewrite`; the demo writes it into
+  `build_kv260_i8/` from the ONNX model and the formats):
+  - the 73 Gemms as MatMul (+ the bias Add) in P4's roles, each in the `ablk` list
+    (`kernels.conv.w16blk`, step 3); the span head padded from 2 to 8 columns, the two
+    sliced back; an unannotated fixed-point A is Q8.8 to `matmul_conv8` (its
+    `_one_exp`: exponent 8, an integer tensor still refused);
+  - per layer `VitAttnPrep` `i8` (q + bq at f_q into the int16 q image, K and V + their
+    biases into int8 caches at the per-head k8 / v8), per head `LlmAttnScores` `i8`
+    (q·Kᵀ at f_l − 3: the 1/√64 is an exponent), `TtsAttnSoftmax` `vsmx` (the softmax
+    unit over the n valid keys, P at 2^-14), `LlmAttnPV` `i8` (P·V at f_o) through
+    ConvKernel8's y pattern into the merged rows (`LlmAttnMerge`), the o projection's input;
+  - the additive mask's subgraph replaced by the host op `BertMaskLen` (n = the mask's
+    ones; a SQuAD feature's mask is a prefix); the one-hot token-type MatMul a `Gather`
+    (exact).
+- **The specification:** `bert_study.py`'s policies `sched+vsmx+iln+w8` (int16 input) and
+  `...+w8eb` (rounded on load), with `w8_calibrate` (per layer q / l / o the finest
+  exponent at which twice the calibration maximum fits int16, at most 14; k8 / v8 per head
+  as for `i8`); the
+  formats `demo/bert_squad/bertsquad-12_w8_formats.json` (`--save-formats`, 16 calibration
+  examples outside the evaluation set).
+- **Accuracy** (`bert_study.py --n 60 --calib 16`, the BERT_PLAN §0 selection):
+
+  | policy | EM / F1 | same span as float | mean max \|logit err\| |
+  |---|---|---:|---:|
+  | float | 93.3 / 96.5 | – | – |
+  | int16 (`sched+vsmx+iln`) | 93.3 / 97.1 | 59 / 60 | 1.298 |
+  | W8A16 (`...+w8`) | 95.0 / 97.1 | 59 / 60 | 1.154 |
+  | rounded on load (`...+w8eb`, the library) | 95.0 / 97.1 | 59 / 60 | 1.170 |
+
+  The 8-bit attention is finer than the int16 library's (q and the logits at their own
+  exponents, P at 2^-14), which is why its logits come closer to float.
+- **The gates, all bit-exact:**
+  - `bert_sched_check.py` on the 8-bit platform (the scheduler's simulation against the
+    specification; both variants, every DDR tensor they share);
+  - `test_bert8.py`: the partition, the simulation against `...+w8eb` on a SQuAD example,
+    the generated C on the software kernels;
+  - the board (`deploy_and_run.py`, the first 50 examples): 50 / 50 against the
+    emulation, 3 / 3 against the simulation, the A53 and then the R5 driving;
+  - the chat server (`tests/board_gate.py`): the demo's 50 / 50 spans.
+- **The board** (`88c703d97c53`), against the int16 library (`04259a7af917`, BERT_PLAN):
+
+  | | int16 | 8-bit |
+  |---|---:|---:|
+  | per inference (the R5 driving) | 267.1 ms | 144.6 ms (−46 %) |
+  | the A53 driving | | 146.2 ms |
+  | EM / F1, the first 50 | 88.0 / 90.3 | 88.0 / 90.3 |
+  | weights | 208 MB | 136 MB |
+
+  The scheduler's analytic model predicted 220.7 ms (no performance model of this
+  bitstream).
+- **The chat server** serves `bert-squad` on the 8-bit bitstream since 2026-12-21 (the
+  project in `demo/bert_squad/build_kv260_i8/`, the weights in
+  `/root/bert_squad_weights_i8`): 145 ms per 256-token window, the long-document check
+  EM / F1 90.0 / 94.2 (as int16) in 1.2–1.4 s for 8 windows.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

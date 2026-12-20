@@ -38,12 +38,13 @@ import json
 import multiprocessing as mp
 import sys
 import time
+from typing import Optional
 from pathlib import Path
 
 import numpy as np
 
 from _common import (BUILD_DIR, SCHED_DIR, SCRIPTS_DIR, ensure_asset, feeds_for, import_study,
-                     load_config, load_features, load_inputs, log, model_path,
+                     load_config, load_features, load_inputs, log, model_path, sched_model, is_i8, i8_options,
                      sha1_of_files)
 
 REF_DIR = BUILD_DIR / "reference"
@@ -61,12 +62,15 @@ def _worker_init(cfg: dict) -> None:
     _W["cfg"] = cfg
 
 
-def emu_policy() -> str:
+def emu_policy(cfg: Optional[dict] = None) -> str:
     """The study policy the scheduler's partition computes: its Softmax on
     VectorOPKernel's softmax unit where the platform has it, its LayerNorms on
-    the row-ops unit where the platform has that (bert_study.py POLS)."""
+    the row-ops unit where the platform has that (bert_study.py POLS); on the 8-bit
+    platform the 8-bit library's (src/bert8.py): sched+vsmx+iln+w8, or ...+w8eb."""
     from src.rowops_nodes import enabled as rowops
     from src.smx_nodes import enabled
+    if is_i8():
+        return "sched+vsmx+iln+w8" + ("eb" if i8_options(cfg or _W["cfg"])[1] else "")
     pol = "sched+vsmx" if enabled() else "sched"
     if rowops():
         if not enabled():
@@ -80,7 +84,8 @@ def _study():
         bs = import_study(_W["cfg"])
         _W["bs"] = bs
         _W["float"] = bs.Bert(bs.MODEL)
-        _W["sched"] = bs.Bert(bs.MODEL, bs.POLS[emu_policy()], base=_W["float"])
+        fmt = bs.w8_formats_load(i8_options(_W["cfg"])[0]) if is_i8() else None
+        _W["sched"] = bs.Bert(bs.MODEL, bs.POLS[emu_policy()], base=_W["float"], i8fmt=fmt)
     return _W["bs"], _W["float"], _W["sched"]
 
 
@@ -88,7 +93,7 @@ def _scheduler():
     if "cg" not in _W:
         from src.codegen import CodeGenerator
         from src.graph import OnnxGraph
-        m = str(model_path(_W["cfg"]))
+        m = str(sched_model(_W["cfg"]))
         g = OnnxGraph(m, fuse_act=True, s2d_stem=True, fuse_patterns=True)
         _W["cg"] = CodeGenerator(g, model_path=m)
     return _W["cg"]
@@ -119,8 +124,10 @@ def code_keys(cfg: dict) -> dict:
     model_id = f"{m.resolve()}:{st.st_size}:{int(st.st_mtime)}"
     study = sha1_of_files([SCRIPTS_DIR / "bert_study.py"])
     sched = sha1_of_files(sorted((SCHED_DIR / "src").rglob("*.py")))
-    return {"study": hashlib.sha1(f"{model_id}|{study}|{emu_policy()}".encode()).hexdigest()[:16],
-            "sim": hashlib.sha1(f"{model_id}|{sched}".encode()).hexdigest()[:16]}
+    fmt = sha1_of_files([i8_options(cfg)[0]]) if is_i8() else ""     # the 8-bit library's formats
+    pol = emu_policy(cfg)
+    return {"study": hashlib.sha1(f"{model_id}|{study}|{pol}|{fmt}".encode()).hexdigest()[:16],
+            "sim": hashlib.sha1(f"{model_id}|{sched}|{pol}|{fmt}".encode()).hexdigest()[:16]}
 
 
 def compute(cfg: dict, n: int, k: int, workers: int, emulation: bool = True) -> dict:

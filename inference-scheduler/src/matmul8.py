@@ -119,7 +119,7 @@ def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
 def refuse(nodes) -> None:
     """The 8-bit platform has no MatmulKernel8: a MatMul still a MatmulNode here (not one of
     the lowered kinds above) is refused, with what kept it off ConvKernel8."""
-    from .matmul_conv8 import plan
+    from .matmul_conv8 import _one_exp, plan
     from .nodes import MatmulNode
     for sn in nodes:
         if type(sn) is not MatmulNode:
@@ -127,8 +127,7 @@ def refuse(nodes) -> None:
         a, b = sn.inputs[0], sn.inputs[1]
         name = sn.onnx_node.name or sn.output.onnx_name
         why = ("B is not a constant" if b.data is None else
-               "A is not an int16 tensor at one exponent" if (a.dma is not None or a.exp is None
-                                                              or np.ndim(a.exp) != 0) else
+               "A is not an int16 tensor at one exponent" if (a.dma is not None or _one_exp(a) is None) else
                "a batch, or P4's bounds / shift spread (src/matmul_conv8.py plan)" if plan(sn) is None
                else "unknown")
         raise Matmul8Error(f"MatMul '{name}' [{sn.n}][{sn.k}]x[{sn.k}][{sn.m}]: the 8-bit platform has no "

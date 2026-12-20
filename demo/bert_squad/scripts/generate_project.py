@@ -44,7 +44,7 @@ from typing import Dict, List
 
 from _common import (DEMO_DIR, INPUT_ROLES, OPTIONAL_ROLES, OUTPUT_ROLES,
                      PROJECT_DIR, PROJECT_SUMMARY, demo_path, ensure_asset, load_config,
-                     log, model_path)
+                     log, model_path, sched_model)
 
 from src.codegen import CodeGenerator          # noqa: E402
 from src.graph import OnnxGraph                # noqa: E402
@@ -320,7 +320,7 @@ def main(argv=None) -> int:
         log("preflight: ok")
         return 0
 
-    model = model_path(cfg)
+    model = sched_model(cfg)            # the 8-bit platform: src/bert8.py's graph
     out = Path(args.out_dir)
     t0 = time.time()
     log(f"scheduling {model.name} -> {out}")

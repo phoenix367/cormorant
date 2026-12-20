@@ -164,6 +164,8 @@ def load_config(path: Optional[str]) -> dict:
               file=sys.stderr)
         sys.exit(2)
     cfg = json.loads(p.read_text())
+    # the BERT project, its config's platform block and the scheduler follow the server's platform
+    bert_common.set_platform(cfg.get("platform") or "kv260")
     bpath = chat_path(cfg.get("bert_squad_config", "../bert_squad/bert_squad_config.json"))
     cfg["_bert_path"] = str(bpath)
     bcfg = bert_common.load_config(str(bpath))

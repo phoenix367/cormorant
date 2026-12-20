@@ -151,8 +151,12 @@ def kw_for(k: int) -> Optional[int]:
 
 
 def _one_exp(t) -> Optional[int]:
+    """A's one exponent: its annotation's, or Q8.8's 8 for an unannotated fixed-point tensor
+    (an ONNX model's, BERT-SQuAD's: src/bert8.py); None for several, or an integer tensor."""
+    if t.exp is None:
+        return None if t.is_int else 8
     e = np.asarray(t.exp_channels(8), np.int64)
-    return int(e[0]) if t.exp is not None and (e == e[0]).all() else None
+    return int(e[0]) if (e == e[0]).all() else None
 
 
 def _out_w(m: int) -> int:

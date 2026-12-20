@@ -322,13 +322,13 @@ libraries drive the kernels from the A53.
 The 8-bit bitstream ([INT8_PLAN](../../../doc/plans/INT8_PLAN.md) §11.11) runs only
 libraries built for it (`AXI_PLATFORM=kv260_i8`, the 8-bit kernels' drivers), so a
 server on it serves the models that have one: SmolLM2-135M, SmolLM2-360M (the
-fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9), Moonshine base and Piper.  The keys that
-differ from the int16 server's:
+fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9), Moonshine base, Piper and BERT-SQuAD.  The
+keys that differ from the int16 server's:
 
 ```json
 "platform": "kv260_i8",
 "remote": {"dir": "/root/kv260_chat_i8"},
-"server": {"backends": ["smollm2-360m", "moonshine", "smollm2", "piper"]},
+"server": {"backends": ["smollm2-360m", "moonshine", "smollm2", "bert-squad", "piper"]},
 "moonshine": {"weights_dir": "/root/kv260_chat_i8/moonshine_base_weights"},
 "piper": {"weights_dir": "/root/kv260_chat_i8/piper_weights"},
 "fpga": {"bitstream_config": "<the 8-bit bitstream's upload_bitstream.py config>"},
@@ -336,7 +336,12 @@ differ from the int16 server's:
 ```
 
 - **`platform`** makes the preflight look for the 8-bit design's kernels (no
-  MatmulKernel); without `bert-squad` in the backends no BERT project is built.
+  MatmulKernel), and the BERT project follow it: `deploy.py` generates it with
+  `AXI_PLATFORM` set to the platform, into `demo/bert_squad/build_kv260_i8/` (the int16
+  one stays in `build/`), with the BERT config's `platforms.kv260_i8` block — the 8-bit
+  drivers and the weights in `/root/bert_squad_weights_i8`
+  ([its README](../../bert_squad/README.md#the-8-bit-configuration)).  Without
+  `bert-squad` in the backends no BERT project is built.
 - **Its own `remote.dir`** keeps the int16 install (`/root/kv260_chat`, its
   libraries and weights) as it is: going back is `upload_bitstream.py` with the int16
   bitstream and a deploy with the int16 config (`deploy.py --config FILE`).
@@ -359,11 +364,15 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
 # asr_board.py --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/moonshine_base_weights
 # Piper: demo/tts/scripts/generate_tts_project.py (its "encoder8" exponents on this platform), then
 # tts_board.py --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/piper_weights
+# BERT-SQuAD: deploy.py builds it (above); gate it first with the demo's
+# AXI_PLATFORM=kv260_i8 scripts/deploy_and_run.py
 ```
 
-BERT-SQuAD, SmolVLM, stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is
-there since 2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this
-server again.
+SmolVLM, stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is there since
+2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this server again;
+BERT-SQuAD's since the same day (step 5): 145 ms per 256-token window, the demo's 50 / 50
+spans through the server (`tests/board_gate.py --results
+../bert_squad/build_kv260_i8/results.json`).
 
 ## Several models on one FPGA
 

@@ -2,7 +2,8 @@
 
 The `bert-squad` model answers questions about a document you send.  It is
 BERT-base fine-tuned on SQuAD, the model of the [`bert_squad/`](../../bert_squad/README.md)
-demo, running on the FPGA: 266 ms per 256-token window, with logits
+demo, running on the FPGA: 266 ms per 256-token window (145 ms on the 8-bit
+configuration, [INT8_PLAN](../../../doc/plans/INT8_PLAN.md) §11.11 step 5), with logits
 bit-exact with the scheduler simulation.
 
 BERT is an **extractive** model: it cannot write free text.  The answer is

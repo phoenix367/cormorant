@@ -560,7 +560,7 @@ facts:
     - {file: inference-scheduler/perf_config.json.example, regex: '"VectorOPKernel": "\.\./build/([^"]+)"'}
     - {file: inference-scheduler/remote_config.json.example, regex: '"VectorOPKernel": "\.\./build/([^"]+)"'}
     - {file: inference-scheduler/remote_config.json.example, regex: '\\"VectorOPKernel\\": \\"\.\./build/([^\\]+)\\"'}
-    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"VectorOPKernel": +"\.\./\.\./build/([^"]+)"'}
+    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"VectorOPKernel": +"\.\./\.\./build/(kernels/vectorop_rtl/[^"]+)"'}
     - {file: demo/image_classification/image_classification_config.json.example, regex: '"VectorOPKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/object_detection/object_detection_config.json.example, regex: '"VectorOPKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/stereo_depth/stereo_depth_config.json.example, regex: '"VectorOPKernel": +"\.\./\.\./build/([^"]+)"'}
@@ -612,7 +612,7 @@ facts:
   mentions:
     - {file: inference-scheduler/perf_config.json.example, regex: '"RowOpsKernel": "\.\./build/([^"]+)"'}
     - {file: inference-scheduler/remote_config.json.example, regex: '"RowOpsKernel": "\.\./build/([^"]+)"'}
-    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"RowOpsKernel": +"\.\./\.\./build/([^"]+)"'}
+    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"RowOpsKernel": +"\.\./\.\./build/(kernels/rowops_rtl/[^"]+)"'}
     - {file: demo/image_classification/image_classification_config.json.example, regex: '"RowOpsKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/object_detection/object_detection_config.json.example, regex: '"RowOpsKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/mnist/mnist_config.json.example, regex: '"RowOpsKernel": +"\.\./\.\./build/([^"]+)"'}
@@ -662,7 +662,7 @@ facts:
     - {file: demo/stereo_depth/stereo_depth_config.json.example, regex: '"ConvKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/mnist/mnist_config.json.example, regex: '"ConvKernel": +"\.\./\.\./build/([^"]+)"'}
     - {file: demo/camera/camera_config.json.example, regex: '"ConvKernel": +"\.\./\.\./build/([^"]+)"'}
-    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"ConvKernel": +"\.\./\.\./build/([^"]+)"'}
+    - {file: demo/bert_squad/bert_squad_config.json.example, regex: '"ConvKernel": +"\.\./\.\./build/(kernels/conv_rtl/[^"]+)"'}
     - {file: doc/kernels/CONV_RTL_KERNEL.md, regex: '`build/(kernels/conv_rtl/[\w./]+/src)`'}
 
 - id: registers.ConvKernel

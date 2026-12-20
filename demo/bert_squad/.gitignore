@@ -4,7 +4,9 @@ bert_squad_config.json
 # Downloaded assets (vocab, SQuAD dev set, ONNX model) and tokenized inputs.
 assets/
 
-# Generated inference project, reference cache, logits, results, logs.
+# Generated inference project, reference cache, logits, results, logs
+# (build_<platform>/: another platform's, e.g. build_kv260_i8/).
 build/
+build_*/
 
 __pycache__/

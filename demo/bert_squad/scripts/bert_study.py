@@ -27,6 +27,16 @@ window:
             unit's 2^-14; every kernel output rne to Q8.8 (the residual stream
             and the LayerNorms stay Q8.8).  Calibrated on --calib examples
             outside the evaluation set.
+  w8      — (policy ...+w8, ...+w8eb) the 8-bit library (INT8_PLAN §11.11 step 5;
+            inference-scheduler/src/bert8.py, the specification of its graph):
+            the dense layers W8A16 (int8 weights per output column, the Q8.8
+            input as is, or with +eb rounded into int8 blocks of 32 on load),
+            rne to Q8.8; the attention of Piper's 8-bit encoder — q at the
+            layer's f_q, K / V int8 per head with their biases, q.K^T at
+            f_l - 3, the softmax unit over the mask's n valid keys (P at 2^-14),
+            P.V at f_o into the o projection.  w8_calibrate's formats
+            (--save-formats FILE [--calibrate-only] writes them, --formats FILE
+            reads them; demo/bert_squad/bertsquad-12_w8_formats.json).
 
 Assets (not in git): demo/bert_squad/assets/vocab.txt (bert-base-uncased) and
 dev-v1.1.json (SQuAD 1.1 dev).  Run with inference-scheduler/.venv/bin/python.
@@ -134,6 +144,7 @@ class Bert:
         pol = pol or {}
         self.pol = pol
         self.i8 = bool(pol.get("i8"))
+        self.w8 = bool(pol.get("w8"))                 # the 8-bit platform's W8A16 library (Bert._gemm_w8)
         self.i8fmt = i8fmt or {}
         if base is None:
             m = onnx.load(path)
@@ -175,7 +186,7 @@ class Bert:
             return q_rnd(v)
         self.qinit = {k: qw(k, v) for k, v in self.init.items()}
         self.prod = {o: n for n in self.nodes for o in n.output}
-        if self.i8:                                   # int8 weights per output column (Gemm B as [K, N])
+        if self.i8 or self.w8:                        # int8 weights per output column (Gemm B as [K, N])
             s8 = _s8()
             self.wq8 = {}
             for n in self.nodes:
@@ -207,10 +218,23 @@ class Bert:
                                        self.init[prefix + "/LayerNorm/beta:0"].astype(np.float64),
                                        float(np.asarray(self.init[eps_node.input[1]]).reshape(-1)[0]))
         ln_done = set()
+        w8 = bool(q and self.w8)
+        if w8:
+            self._e8 = {}                              # tensor -> its exponent where it is not Q8.8
+            self._n_valid = mask_len(feeds["input_mask:0"])
         for n in self.nodes:
             a = {x.name: onnx.helper.get_attribute_value(x) for x in n.attribute}
             op = n.op_type
             reg = self.region[id(n)]
+            if w8 and ATTN_SKIP.search(n.name):        # computed by the block (_attn_w8)
+                continue
+            if w8 and op == "Gemm" and n.output[0] in self.wq8:
+                env[n.output[0]] = self._gemm_w8(n, [env[i] if i else None for i in n.input], a)
+                continue
+            if w8 and op == "MatMul" and n.name.endswith("/attention/self/MatMul"):
+                pre = n.name[:-len("MatMul")]
+                env[pre + "Reshape_3:0"] = self._attn_w8(pre, env)
+                continue
             if iln and reg in self._ln_regions:
                 if reg not in ln_done:                 # the unit's LayerNorm of the whole region
                     entry, exit_, ga, be, eps = self._ln_regions[reg]
@@ -362,6 +386,125 @@ class Bert:
         return out
 
 
+    # ---- the 8-bit platform's library (W8A16; doc/plans/INT8_PLAN.md §11.11 step 5)
+    def _gemm_w8(self, n, ins, a):
+        """A dense layer on ConvKernel8 (inference-scheduler/src/matmul_conv8.py P4): the int16
+        input raw at its exponent (Q8.8, or the attention output's f_o), the weights int8 per
+        output column; W8A16 (int8_spec.matmul_w8a16, the operand rule) or, ``eb``, the input
+        rounded into int8 blocks of 32 on load (matmul_w16blk); rne + saturation at the output's
+        exponent (q: f_q, else Q8.8).  q / k / v leave their bias to the attention block's prep
+        (RowOpsKernel8's COPYs, _attn_w8); every other bias is a VectorOP ADD of the Q8.8 bias."""
+        s8 = _s8()
+        assert not a.get("transA", 0)
+        wq, fw = self.wq8[n.output[0]]
+        e = int(self._e8.get(n.input[0], 8))
+        x = np.rint(np.asarray(ins[0], np.float64) * 2.0 ** e).astype(np.int64)
+        if self.pol.get("eb"):
+            acc, g = s8.matmul_w16blk(x, e, wq, fw)
+        else:
+            acc, g = s8.matmul_w8a16(x, e, wq, fw, clamp=True)
+        qkv = QKV.search(n.output[0])
+        fy = int(self.i8fmt[("q", qkv.group(1))]) if qkv and qkv.group(2) == "query" else 8
+        y = s8.requant(acc, g[None, :], fy, LO, HI) / 2.0 ** fy
+        if qkv:
+            self._e8[n.output[0]] = fy
+            return y
+        if len(ins) > 2 and ins[2] is not None:
+            y = q_trn(y + ins[2])                      # the VectorOP ADD (exact, saturated)
+        return y
+
+    def _attn_w8(self, pre, env):
+        """One layer's attention on the 8-bit kernels (the scheduler's VitAttnPrep i8 +
+        LlmAttnScores / TtsAttnSoftmax / LlmAttnPV with i8; Piper's encoder design,
+        piper_vits.encoder_forward(w8=True)): q = the prep's bias add at f_q (int16), K and V
+        int8 per head at k8 / v8 (bias_round, sat8); the scores rne at f_l - 3 (q.K^T / 8 at
+        f_l: the 1/sqrt(64) as an exponent), the softmax unit over the n valid keys at f_l with
+        P at 2^-14, P.V W8A16 rne at f_o -> the merged [T][768] (the o projection's input)."""
+        s8, ro, sm = _s8(), _rowops(), _vsmx()
+        T, H, HD = SEQ, 12, 64
+        lay = pre.split("/")[2]                                       # layer_<i>
+        fq, fl, fo = (int(self.i8fmt[(c, lay)]) for c in ("q", "l", "o"))
+        fk8 = np.asarray(self.i8fmt[("k8", pre + "MatMul:0")], np.int64)
+        fv8 = np.asarray(self.i8fmt[("v8", pre + "MatMul_1:0")], np.int64)
+        b = {t: self.init[f"{pre}{t}/bias:0"].astype(np.float64) for t in ("query", "key", "value")}
+        y0 = {t: np.rint(np.asarray(env[f"{pre}{t}/BiasAdd:0"], np.float64) * 2.0 ** self._e8[f"{pre}{t}/BiasAdd:0"])
+              .astype(np.int64) for t in ("query", "key", "value")}
+        qr = ro.bias_round(y0["query"], fq, b["query"], fq)
+        kr = np.clip(ro.bias_round(y0["key"], 8, b["key"], np.repeat(fk8, HD)), -127, 127)
+        vr = np.clip(ro.bias_round(y0["value"], 8, b["value"], np.repeat(fv8, HD)), -127, 127)
+        n = self._n_valid
+        cm, cs = sm.scale_regs(fl, 1.0)
+        out = np.empty((T, H * HD), np.float64)
+        for h in range(H):
+            sl = slice(h * HD, (h + 1) * HD)
+            sc = np.clip(s8.rne_shr(qr[:, sl] @ kr[:, sl].T, fq + int(fk8[h]) - (fl - 3)), LO, HI)
+            p = sm.softmax_raw(sc, n, cm, cs, P8_SRC)
+            acc, g = s8.matmul_w8a16(p, P8_SRC, vr[:, sl], np.full(HD, int(fv8[h])), clamp=True)
+            out[:, sl] = s8.requant(acc, g[None, :], fo, LO, HI) / 2.0 ** fo
+        self._e8[pre + "Reshape_3:0"] = fo
+        return out
+
+
+def mask_len(mask) -> int:
+    """The valid length of a SQuAD feature's input mask: its ones are a prefix (squad_text
+    pads after the last [SEP]); the 8-bit library masks the keys j >= n on the softmax unit."""
+    m = np.asarray(mask).reshape(-1)
+    n = int(np.count_nonzero(m))
+    if not (m[:n] != 0).all():
+        raise ValueError("the 8-bit library takes a prefix input mask (ones, then zeros)")
+    return n
+
+
+QKV = re.compile(r"/(layer_\d+)/attention/self/(query|key|value)/BiasAdd:0$")
+# the nodes of the attention block _attn_w8 computes from the q / k / v projections
+ATTN_SKIP = re.compile(r"attention/self/(Reshape(_[123])?|transpose(_[23])?|MatMul__\d+|Mul|add|Softmax|"
+                       r"MatMul_1|ExpandDims|sub|mul_1)$")
+
+
+def w8_calibrate(bert, examples, margin: float = 2.0):
+    """The 8-bit library's formats: i8_calibrate's per-head K / V exponents (k8 / v8), and per
+    layer the int16 exponents of q (("q", layer)), the logits q.K^T / 8 (("l", layer)) and the
+    attention output (("o", layer)): the finest with ``margin`` x the calibration maximum."""
+    fmt = i8_calibrate(bert, examples)
+    mx = collections.defaultdict(float)
+    for feeds in examples:
+        env = bert.run(feeds, "float")
+        for k, v in env.items():
+            m = re.search(r"/(layer_\d+)/attention/self/(query/BiasAdd|Mul|MatMul_1):0$", k)
+            if m:
+                c = {"query/BiasAdd": "q", "Mul": "l", "MatMul_1": "o"}[m.group(2)]
+                mx[(c, m.group(1))] = max(mx[(c, m.group(1))], float(np.abs(v).max()))
+    for key, m in mx.items():
+        fmt[key] = int(min(14, math.floor(math.log2(32767.0 / (margin * max(m, 1e-6))))))
+    return fmt
+
+
+def w8_formats_json(fmt, calib: int) -> dict:
+    """The 8-bit library's formats as the scheduler reads them (inference-scheduler/src/bert8.py):
+    per layer q / l / o and the per-head k8 / v8."""
+    layers = {}
+    for i in range(12):
+        lay, pre = f"layer_{i}", f"bert/encoder/layer_{i}/attention/self/"
+        layers[lay] = {"q": int(fmt[("q", lay)]), "l": int(fmt[("l", lay)]), "o": int(fmt[("o", lay)]),
+                       "k8": [int(v) for v in fmt[("k8", pre + "MatMul:0")]],
+                       "v8": [int(v) for v in fmt[("v8", pre + "MatMul_1:0")]]}
+    return {"version": 1, "model": "bertsquad-12", "calib_examples": int(calib), "p_exp": P8_SRC,
+            "layers": layers}
+
+
+def w8_formats_load(path) -> dict:
+    """w8_formats_json's file -> the formats Bert(i8fmt=) takes."""
+    d = json.load(open(path))
+    fmt = {}
+    for lay, v in d["layers"].items():
+        pre = f"bert/encoder/{lay}/attention/self/"
+        for c in ("q", "l", "o"):
+            fmt[(c, lay)] = int(v[c])
+        fmt[("k8", pre + "MatMul:0")] = np.asarray(v["k8"], np.int64)
+        fmt[("v8", pre + "MatMul_1:0")] = np.asarray(v["v8"], np.int64)
+    return fmt
+
+
 def i8_calibrate(bert, examples):
     """The 8-bit formats from float runs over ``examples`` (feeds): each dense layer input's
     block base (the int8 exponent of its maximum: ("in", tensor)); per head the least-error int8
@@ -427,6 +570,11 @@ POLS = {
     "sched+vsmx+iln": {"sched": 1, "vsmx": 1, "iln": 1},
     # + the 8-bit configuration (doc/plans/INT8_PLAN.md §9.10: Bert._gemm8 / _attn8)
     "sched+vsmx+iln+i8": {"sched": 1, "vsmx": 1, "iln": 1, "i8": 1},
+    # the 8-bit platform's library (doc/plans/INT8_PLAN.md §11.11 step 5: Bert._gemm_w8 /
+    # _attn_w8): the dense layers W8A16 on ConvKernel8 (+eb: their input rounded into int8 blocks
+    # on load), K / V int8 per head, q / P int16, the softmax unit over the valid keys
+    "sched+vsmx+iln+w8": {"sched": 1, "vsmx": 1, "iln": 1, "w8": 1},
+    "sched+vsmx+iln+w8eb": {"sched": 1, "vsmx": 1, "iln": 1, "w8": 1, "eb": 1},
 }
 
 
@@ -476,6 +624,10 @@ def main():
     ap.add_argument("--check-ort", action="store_true")
     ap.add_argument("--policies", default="q88,fused,fused+w,fused+w+p7,fused+fw")
     ap.add_argument("--calib", type=int, default=16, help="8-bit calibration examples (outside the evaluation set)")
+    ap.add_argument("--save-formats", default=None,
+                    help="write the w8 policies' formats (the scheduler's, src/bert8.py) to this JSON")
+    ap.add_argument("--formats", default=None, help="the w8 policies' formats from this JSON (no calibration)")
+    ap.add_argument("--calibrate-only", action="store_true", help="stop after --save-formats")
     args = ap.parse_args()
     fetch_assets.ensure_all(MODEL, HERE)
     tok, pick = pick_examples(args.n)
@@ -492,11 +644,24 @@ def main():
             np.abs(r[0] - env["unstack:0"]).max(), np.abs(r[1] - env["unstack:1"]).max()))
     sel = args.policies.split(",")
     i8fmt = None
-    if any(POLS[k].get("i8") for k in sel):
+    if args.formats:
+        i8fmt = w8_formats_load(args.formats)
+    elif any(POLS[k].get("i8") or POLS[k].get("w8") for k in sel):
         t0 = time.time()
-        i8fmt = i8_calibrate(bert, [feeds_of(f) for _, f in pick_examples.rest[:args.calib]])
+        cal = w8_calibrate if any(POLS[k].get("w8") for k in sel) else i8_calibrate
+        i8fmt = cal(bert, [feeds_of(f) for _, f in pick_examples.rest[:args.calib]])
         print(f"8-bit calibration: {args.calib} examples, {time.time() - t0:.0f} s", flush=True)
-    models = {k: Bert(MODEL, POLS[k], base=bert, i8fmt=i8fmt if POLS[k].get("i8") else None) for k in sel}
+        print("  " + " ".join(f"{c}.{lay[6:]}={v}" for (c, lay), v in sorted(i8fmt.items())
+                              if c in ("q", "l", "o")), flush=True)
+        if args.save_formats:
+            with open(args.save_formats, "w") as fh:
+                json.dump(w8_formats_json(i8fmt, args.calib), fh, indent=1)
+                fh.write("\n")
+            print(f"  formats -> {args.save_formats}", flush=True)
+        if args.calibrate_only:
+            return
+    models = {k: Bert(MODEL, POLS[k], base=bert, i8fmt=i8fmt if (POLS[k].get("i8") or POLS[k].get("w8")) else None)
+              for k in sel}
     tot = collections.Counter(); stats = {k: {} for k in sel}
     t0 = time.time()
     for k_ex, (qa, f) in enumerate(pick):

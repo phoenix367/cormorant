@@ -391,6 +391,48 @@ onnxruntime fp32 gives the float model's answers (its logits equal the float
 reference to 1e-5) but needs 674 MB of RAM and all four cores; int8 takes
 34 % less time and loses 4 EM points.
 
+## The 8-bit configuration
+
+On the 8-bit bitstream ([INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11 step 5; production
+8-bit bitstream `88c703d97c53`, 285.7 MHz) the demo runs the graph of
+`inference-scheduler/src/bert8.py`, not the ONNX model as it is:
+
+- every linear with int8 weights per output column on ConvKernel8, its Q8.8 input rounded
+  into int8 blocks of 32 as the kernel loads it (`kernels.conv.w16blk`);
+- each layer's attention as Piper's 8-bit encoder runs it: the K and V caches int8 per head
+  (written by the row-ops unit with the biases), q·Kᵀ and P·V on ConvKernel8, the softmax unit
+  over the valid keys (`BertMaskLen` counts the input mask's ones; the mask is a prefix);
+- the embeddings, the residual adds, the LayerNorms and the GELUs as in the int16 library.
+
+Its specification is `bert_study.py`'s policy `sched+vsmx+iln+w8eb`, with the formats in
+[`bertsquad-12_w8_formats.json`](bertsquad-12_w8_formats.json) (per layer the q, logits and
+attention-output exponents, the K / V caches' per head; `bert_study.py --save-formats FILE
+--calibrate-only`: 16 calibration examples outside the evaluation set).
+
+```bash
+cd demo/bert_squad
+export AXI_PLATFORM=kv260_i8                 # the scripts' build directory is then build_kv260_i8/
+../../inference-scheduler/.venv/bin/python scripts/generate_project.py
+../../inference-scheduler/.venv/bin/python scripts/deploy_and_run.py
+```
+
+The config's `platforms.kv260_i8` block gives the 8-bit kernels' drivers and the board's
+weights directory, `i8` the formats file and `eb` (see [Configuration](#configuration)).
+
+**Results** (2026-12-21, `88c703d97c53`, the first 50 examples):
+
+| | int16 (`04259a7af917`) | 8-bit |
+|---|---:|---:|
+| per inference, the R5 driving | 267.1 ms | **144.6 ms** (−46 %) |
+| per inference, the A53 driving | | 146.2 ms |
+| EM / F1 | 88.0 / 90.3 | 88.0 / 90.3 |
+| same span as float | 49 / 50 | 50 / 50 |
+| weights | 208 MB | 136 MB |
+
+Bit-exact: 50 / 50 examples against the emulation, 3 / 3 against the scheduler's simulation,
+with either processor driving.  On `bert_study.py`'s 60 examples: float 93.3 / 96.5, int16
+93.3 / 97.1, 8-bit 95.0 / 97.1 (59 / 60 spans as float for both).
+
 ## Options (`deploy_and_run.py`)
 
 | Flag | Effect |
@@ -438,6 +480,13 @@ board logits differ from the simulation, 1 = a step failed.
   references are identical bit for bit — BERT_PLAN gate (b)).
 * **`run.smoke_test`** — build and run the generated `test_inference` first
   (fixed ramp inputs, expected outputs from the simulation; prints PASSED).
+* **`platforms`** (optional) — per platform (`AXI_PLATFORM`), settings merged over the
+  others: `kv260_i8`'s 8-bit kernels' drivers (`local.driver_dirs`) and its own
+  `remote.weights_dir`.  On a platform other than `kv260` the scripts build in
+  `build_<platform>/`.
+* **`i8`** (optional) — the 8-bit library's `formats` (default
+  `bertsquad-12_w8_formats.json`) and `eb` (default `true`: the linears' input rounded
+  into int8 blocks on load; `false` keeps it int16, policy `sched+vsmx+iln+w8`).
 * **`plan`** (optional) — `true`, or an object with `enabled`, `perf_model`,
   `report`, `pool_budget_mib`: `generate_project.py` (also
   through `run_demo.py --regenerate` and the chat demo's `deploy.py
