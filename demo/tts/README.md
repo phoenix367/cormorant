@@ -132,6 +132,13 @@ $PY demo/chat/deploy.py --stop
 $PY demo/tts/scripts/tts_board.py --profile --reopen # gate + install, ~2 min
 $PY demo/chat/deploy.py                              # with "piper" in chat_config.json server.backends
 $PY demo/tts/scripts/tts_speech_check.py             # end to end, ~1 min
+# the 8-bit configuration (INT8_PLAN §11.11): its encoder exponents, then the library with the 8-bit drivers
+$PY demo/tts/scripts/piper_study.py encoder8         # -> exponents.json "encoder8", study/encoder8.json, 6 min
+AXI_PLATFORM=kv260_i8 $PY demo/tts/scripts/generate_tts_project.py --out-dir demo/tts/build/piper_project_i8 \
+    --driver-dirs '{"ConvKernel": ".../ConvKernel8_v1_0/src", ...}'
+AXI_PLATFORM=kv260_i8 $PY demo/tts/scripts/tts_host_emu.py --project demo/tts/build/piper_project_i8   # 14 min
+AXI_PLATFORM=kv260_i8 $PY demo/tts/scripts/tts_board.py --project demo/tts/build/piper_project_i8 \
+    --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/piper_weights --rpu r5
 ```
 
 ## Notes
@@ -157,5 +164,14 @@ $PY demo/tts/scripts/tts_speech_check.py             # end to end, ~1 min
       element by element.
 
     Both still matter for the float reference and the study on the host.
+- **The 8-bit configuration.**  With `AXI_PLATFORM=kv260_i8` the generator builds the
+  library W8A16 (int8 weights, int16 activations): the chunk's convs on ConvKernel8, the
+  text encoder with int8 K / V caches from exponents.json `"encoder8"` (`piper_study.py
+  encoder8`).  Pass the 8-bit kernels' drivers in `--driver-dirs` and load the 8-bit
+  bitstream before `tts_board.py`.  Bit-exact on the board, a chunk 117 ms (int16 148),
+  RTF 0.109 / 0.086 on the two test sentences; durations change for 2 % of the phonemes
+  against float (int16 0.44 %), log-mel distance 0.72 dB (0.41)
+  ([INT8_PLAN](../../doc/plans/INT8_PLAN.md) §11.11 step 4).  The chat server on the 8-bit
+  bitstream serves it ([DEPLOY.md](../chat/doc/DEPLOY.md) §The 8-bit configuration).
 - **License:** the voice is MIT, but its training data (Blizzard 2013
   Lessac) has its own license.  Check it before shipping.

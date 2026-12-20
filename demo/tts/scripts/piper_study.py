@@ -25,6 +25,11 @@ KV260 (model-study skill, route C; doc/plans/TTS_PLAN.md §3).  Host only.
              and log-mel distance against float (as encoder), the
              durations against the current library, the logits' saturation
              (-> study/encoder_vsmx.json; exponents.json untouched)
+  encoder8   the 8-bit library (doc/plans/INT8_PLAN.md §11.11): calibrate the 8-bit
+             encoder's cache / scores / P.V exponents (-> exponents.json "encoder8"),
+             then the 8-bit encoder and the whole 8-bit library (+ the W8A16 chunk)
+             against float and the int16 library: durations, log-mel distance, SNR
+             (-> study/encoder8.json; WAVs _lib_int16 / _lib_i8)
   costs      the flow and the decoder per second of audio priced by the
              bitstream's performance model (proxy graphs, in memory) + the
              host-side counts
@@ -312,6 +317,8 @@ POLICIES = {
     "opt+i8, flow + post w8a16": ("opt+w8a16", "opt+i8:dec.post"),
     "opt+i8, flow + stage 2 + post w8a16": ("opt+w8a16", "opt+i8:dec.post,dec.up2,dec.rb2"),
     "opt+i8, post w8a16": ("opt+i8", "opt+i8:dec.post"),
+    # every conv in the W8A16 mode: the producers' int16 tensors as they are (no block writer)
+    "opt+w8a16": ("opt+w8a16", "opt+w8a16"),
     "chunk spec + unit gate": ("chunk-gq", "chunk-gq"),     # rowops_spec.gate (RPU_PLAN §14.2)
 }
 
@@ -538,6 +545,82 @@ def cmd_encoder_vsmx(a) -> int:
     return 0
 
 
+def cmd_encoder8(a) -> int:
+    """The 8-bit library's text encoder and audio (doc/plans/INT8_PLAN.md §11.11): its
+    exponents from the calibration sentences (piper_vits.encoder_exponents8, beside the int16
+    library's "encoder" ones -> exponents.json "encoder8"), then on the evaluation sentences
+    the int16 library (encoder on the three units, chunk with the unit's gates) and the 8-bit
+    one (piper_vits encoder_forward / chunk_forward w8) against float with the same noise:
+    the durations, the log-mel distance and SNR of the encoder alone (float durations kept,
+    the int16 chunk) and the log-mel distance of the library's encoder + chunk (float
+    durations kept); the WAVs are the library end to end."""
+    import piper_vits as pv
+    W = pv.load_weights(_onnx(a))
+    EW = pv.encoder_weights(W)
+    path = os.path.join(a.assets, "exponents.json")
+    doc = json.load(open(path))
+    exp, E = doc["exponents"], {k: int(v) for k, v in doc["encoder"].items()}
+    rec = {}
+    for t in _texts(a, "calib").values():
+        pv.encoder_float(EW, t["ids"], rec)
+    E8 = pv.encoder_exponents8(EW, rec)
+    doc["encoder8"] = E8
+    json.dump(doc, open(path, "w"), indent=1)
+    out_dir = os.path.join(a.assets, "study")
+    os.makedirs(out_dir, exist_ok=True)
+    libs = {"int16": (E, False), "i8": (dict(E, **E8), True)}
+    acc = {k: {"n_diff": 0, "worst": 0, "lsd_enc": [], "lsd": [], "snr": [], "dx": []} for k in libs}
+    n_ids = 0
+    for name, t in _texts(a, "eval").items():
+        seed = zlib.crc32(name.encode())
+        ids = t["ids"]
+        n_ids += len(ids)
+        xf, mf, lf = pv.text_encoder(W, np.asarray(ids))
+        wf = np.ceil(np.exp(pv.duration_predictor(W, xf, 0.8, np.random.default_rng(seed), True)))
+        ref = pv.synthesize(W, ids, seed=seed)
+        mref = _mel_db(ref)
+        for name_l, (El, w8) in libs.items():
+            enc = pv.library_encoder(EW, El, True, True, True, w8=w8)
+            xq, mq, lq = enc(ids)
+            wq = np.ceil(np.exp(pv.duration_predictor(W, xq, 0.8, np.random.default_rng(seed), True)))
+            r = acc[name_l]
+            r["n_diff"] += int((wf != wq).sum())
+            r["worst"] = max(r["worst"], int(np.abs(wf - wq).max()))
+            r["dx"].append(float(np.abs(xq - xf).max()))
+            # the encoder alone: its statistics with the float durations, the int16 chunk (aligned audio)
+            aligned = pv.synthesize_chunked(W, exp, pv.front_end(
+                W, ids, seed=seed, fast_erf=True, encoder=lambda i, xf=xf, mq=mq, lq=lq: (xf, mq, lq)),
+                gate_q=True) / 32767.0
+            r["lsd_enc"].append(_lsd(_mel_db(aligned), mref))
+            m = min(len(aligned), len(ref))
+            r["snr"].append(10 * math.log10(float(np.sum(ref[:m] ** 2))
+                                            / max(float(np.sum((aligned[:m] - ref[:m]) ** 2)), 1e-30)))
+            # the library's encoder statistics and chunk with the float durations (aligned audio)
+            lib = pv.synthesize_chunked(W, exp, pv.front_end(
+                W, ids, seed=seed, fast_erf=True, encoder=lambda i, xf=xf, mq=mq, lq=lq: (xf, mq, lq)),
+                gate_q=True, w8=w8) / 32767.0
+            r["lsd"].append(_lsd(_mel_db(lib), mref))
+            if name in ("eval00", "eval10"):                     # the library end to end (its durations)
+                own = pv.synthesize_chunked(W, exp, pv.front_end(W, ids, seed=seed, fast_erf=True, encoder=enc),
+                                            gate_q=True, w8=w8) / 32767.0
+                _write_wav(os.path.join(out_dir, f"{name}_lib_{name_l}.wav"), own)
+    res = {"exponents8": E8}
+    for lib, r in acc.items():
+        res[lib] = {"durations_changed": r["n_diff"] / n_ids, "durations_changed_n": r["n_diff"],
+                    "max_frames": r["worst"], "lsd_encoder_vs_float_db": float(np.mean(r["lsd_enc"])),
+                    "lsd_library_vs_float_db": float(np.mean(r["lsd"])),
+                    "snr_encoder_vs_float_db": float(np.mean(r["snr"])), "max_abs_x_vs_float": max(r["dx"])}
+        print(f"  {lib:6s} durations changed against float {r['n_diff']}/{n_ids} "
+              f"({100 * r['n_diff'] / n_ids:.2f} %, max {r['worst']} frame); log-mel distance vs float: "
+              f"encoder {res[lib]['lsd_encoder_vs_float_db']:.3f} dB, library "
+              f"{res[lib]['lsd_library_vs_float_db']:.3f} dB; encoder SNR {res[lib]['snr_encoder_vs_float_db']:.1f} dB; "
+              f"max |x - float| {max(r['dx']):.4f}", flush=True)
+    rp = os.path.join(out_dir, "encoder8.json")
+    json.dump(res, open(rp, "w"), indent=1)
+    print(f"encoder8 exponents -> {path}; results -> {rp}; WAVs eval00 / eval10 _lib_int16 / _lib_i8 in {out_dir}")
+    return 0
+
+
 # ---- costs ---------------------------------------------------------------------------- #
 
 K_GMACS = (13.4, 30.0)       # 1 x k (k > 2) convs are not in the performance model's families
@@ -660,7 +743,7 @@ def main(argv=None) -> int:
     ap.add_argument("--p-exp", default="15,12",
                     help="encoder: softmax output exponents to compare (the first is stored)")
     ap.add_argument("cmd", choices=("fetch", "phonemize", "validate", "calibrate", "study", "encoder",
-                                    "encoder-vsmx", "costs", "all"))
+                                    "encoder-vsmx", "encoder8", "costs", "all"))
     a = ap.parse_args(argv)
     if a.perf_model is None and a.cmd in ("costs", "all"):
         sys.path.insert(0, SCHED)
@@ -669,7 +752,7 @@ def main(argv=None) -> int:
     cmds = ("fetch", "validate", "calibrate", "study", "costs") if a.cmd == "all" else (a.cmd,)
     fn = {"fetch": cmd_fetch, "phonemize": cmd_phonemize, "validate": cmd_validate,
           "calibrate": cmd_calibrate, "study": cmd_study, "encoder": cmd_encoder,
-          "encoder-vsmx": cmd_encoder_vsmx, "costs": cmd_costs}
+          "encoder-vsmx": cmd_encoder_vsmx, "encoder8": cmd_encoder8, "costs": cmd_costs}
     rc = 0
     for c in cmds:
         print(f"== {c}", flush=True)

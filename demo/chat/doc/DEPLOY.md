@@ -322,14 +322,15 @@ libraries drive the kernels from the A53.
 The 8-bit bitstream ([INT8_PLAN](../../../doc/plans/INT8_PLAN.md) §11.11) runs only
 libraries built for it (`AXI_PLATFORM=kv260_i8`, the 8-bit kernels' drivers), so a
 server on it serves the models that have one: SmolLM2-135M, SmolLM2-360M (the
-fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9) and Moonshine base.  The keys that
+fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9), Moonshine base and Piper.  The keys that
 differ from the int16 server's:
 
 ```json
 "platform": "kv260_i8",
 "remote": {"dir": "/root/kv260_chat_i8"},
-"server": {"backends": ["smollm2-360m", "moonshine", "smollm2"]},
+"server": {"backends": ["smollm2-360m", "moonshine", "smollm2", "piper"]},
 "moonshine": {"weights_dir": "/root/kv260_chat_i8/moonshine_base_weights"},
+"piper": {"weights_dir": "/root/kv260_chat_i8/piper_weights"},
 "fpga": {"bitstream_config": "<the 8-bit bitstream's upload_bitstream.py config>"},
 "rpu": {"enabled": true, "bsp_dir": "<its R5 BSP>", "firmware": "rpu_firmware_i8.elf"}
 ```
@@ -356,10 +357,13 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
 # SmolLM2-360M the same (ckpt360_qat8, fmt360_i8.json, smollm2-360m-instruct, smollm2_360m_weights);
 # Moonshine base: demo/asr/scripts/generate_asr_project.py (its i8eb formats on this platform), then
 # asr_board.py --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/moonshine_base_weights
+# Piper: demo/tts/scripts/generate_tts_project.py (its "encoder8" exponents on this platform), then
+# tts_board.py --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/piper_weights
 ```
 
-Piper, BERT-SQuAD, SmolVLM, stories15M and Gemma 3 have no 8-bit libraries yet, so
-Miranda (which speaks through Piper) needs the int16 server.
+BERT-SQuAD, SmolVLM, stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is
+there since 2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this
+server again.
 
 ## Several models on one FPGA
 

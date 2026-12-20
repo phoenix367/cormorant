@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.join(REPO, "inference-scheduler"))
 
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
+from src import platform_config                         # noqa: E402
 from src.matmul_lowering import shared_weight_layouts    # noqa: E402
 from src.piper import (ENC_BUCKETS, PiperChunkFrontend, PiperEncoderFrontend,   # noqa: E402
                        entry_info, load_weights)
@@ -192,6 +193,14 @@ def _entries(assets: str, W: dict = None, vsmx: bool = None, rowops: bool = None
     doc = json.load(open(os.path.join(assets, "exponents.json")))
     if "encoder" not in doc:
         raise SystemExit("exponents.json has no \"encoder\" exponents: run piper_study.py encoder first")
+    # the 8-bit platform (doc/plans/INT8_PLAN.md §11.11): the chunk's convs W8A16 by the platform
+    # (src/conv8.py), the encoder's attention on int8 caches with its own exponents ("encoder8")
+    i8 = platform_config.is_i8()
+    E_enc = doc["encoder"]
+    if i8:
+        if "encoder8" not in doc:
+            raise SystemExit("exponents.json has no \"encoder8\" exponents: run piper_study.py encoder8 first")
+        E_enc = dict(E_enc, **doc["encoder8"])
     model = PiperChunkFrontend(W, doc["exponents"], name="piper_lessac_medium",
                                split_avg=split_avg_default()).entry()
     g = OnnxGraph(model, fuse_act=True, s2d_stem=True)
@@ -200,8 +209,8 @@ def _entries(assets: str, W: dict = None, vsmx: bool = None, rowops: bool = None
     # the project keeps one copy of every weight (as src/llm_entries.py)
     enc, kw = {}, None
     for T in sorted(ENC_BUCKETS, reverse=True):
-        eg = OnnxGraph(PiperEncoderFrontend(W, doc["encoder"], T, name="piper_lessac_medium",
-                                            vsmx=vsmx, rowops=rowops).entry(), matmul_conv_kw=kw)
+        eg = OnnxGraph(PiperEncoderFrontend(W, E_enc, T, name="piper_lessac_medium",
+                                            vsmx=vsmx, rowops=rowops, i8=i8).entry(), matmul_conv_kw=kw)
         if kw is None:
             kw = shared_weight_layouts(eg.nodes)
         enc[T] = eg
@@ -258,6 +267,8 @@ def main(argv=None) -> int:
                     "nodes": len(g.nodes), "encode_buckets": list(ENC_BUCKETS),
                     "encode_nodes": {n: len(eg.nodes) for n, eg in entries[1:]}, "vsmx": vsmx,
                     "rowops": rowops, "rel": vsmx and rowops,
+                    # the 8-bit platform: the specification is chunk_forward(w8=True), encoder_forward(w8=True)
+                    "i8": platform_config.is_i8(),
                     # the chunk's gates on the unit's GATE: its specification is chunk_forward(gate_q=True)
                     "gate_q": any(type(sn).__name__ == "GateRoNode" for sn in g.nodes),
                     "split_avg": split_avg_default(),

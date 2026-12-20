@@ -584,6 +584,33 @@ def _kconv(x, fx, fy, w, b, dil=1, taps=None):
     return np.clip(np.floor(acc / 256.0), -32768, 32767) * 2.0 ** -fy
 
 
+def _kconv8(x, fx, fy, w, b, dil=1, taps=None):
+    """ConvKernel8 in the W8A16 mode (the 8-bit platform, doc/plans/INT8_PLAN.md §11.11;
+    inference-scheduler/src/conv8.py): the weights of the call (a split conv's tap group:
+    its own slice) int8 per output channel (int8_spec.encode_weights), the int16 x raw at
+    2^-fx, the accumulator at g = fx + f_w exact (40 bits, wrapping), the bias rounded onto
+    it (int8_spec.bias_raw; the first tap group's), y = sat16(rne(acc / 2^(g - fy))).  The
+    same 'same' geometry as _kconv."""
+    s8 = _s8()
+    w = np.asarray(w, np.float32).astype(np.float64)
+    k = w.shape[2]
+    t0, t1 = taps if taps else (0, k)
+    wq, fw = s8.encode_weights(w[:, :, t0:t1], axis=0)
+    wq, fw = np.asarray(wq, np.int64), np.asarray(fw, np.int64)
+    pad = (k - 1) * dil // 2
+    xr = np.rint(np.asarray(x, np.float64) * 2.0 ** fx).astype(np.int64)
+    xp = np.pad(xr, ((0, 0), (pad, pad)))
+    L = x.shape[1]
+    acc = np.zeros((w.shape[0], L), np.int64)
+    for t in range(t0, t1):
+        acc += wq[:, :, t - t0] @ xp[:, t * dil: t * dil + L]
+    g = fx + fw
+    if b is not None and t0 == 0:
+        acc += s8.bias_raw(np.asarray(b, np.float32).astype(np.float64), g).astype(np.int64)[:, None]
+    r = np.clip(s8.rne_shr(s8.wrap(acc), (g - fy)[:, None]), -32768, 32767)
+    return r * 2.0 ** -fy
+
+
 def polyphase_weight(w, b, s):
     """ConvTranspose1d (C -> O, kernel 2s, stride s, padding s/2) as a 'same'
     kernel-3 conv with s * O outputs (phase-major) + an interleave:
@@ -615,7 +642,7 @@ def vop_exponents(E):
     return E2
 
 
-def chunk_forward(W, E, zp, lo, hi, dec_off=DEC_OFF, trace=None, vop_sums=True, gate_q=False):
+def chunk_forward(W, E, zp, lo, hi, dec_off=DEC_OFF, trace=None, vop_sums=True, gate_q=False, w8=False):
     """The library's chunk.  zp [192][FLOW_FRAMES] float32 (z_p, zero
     outside the utterance), [lo, hi) the utterance's frames in chunk
     coordinates, E the exponents (calibrate).  Returns int16 PCM
@@ -629,8 +656,12 @@ def chunk_forward(W, E, zp, lo, hi, dec_off=DEC_OFF, trace=None, vop_sums=True, 
     (rowops_spec.gate: tanh and sigma from its sigmoid table, doc/plans/RPU_PLAN.md
     §14.2) instead of libm.  The flows' post sums are not masked: the post conv
     is 1 x 1 and its output only reaches x1 = mask(z1 - m), masked by the same
-    [lo, hi) (RPU_PLAN §14.2) — z and the PCM equal the masked form's."""
+    [lo, hi) (RPU_PLAN §14.2) — z and the PCM equal the masked form's.
+    ``w8``: the 8-bit platform's library (doc/plans/INT8_PLAN.md §11.11): every conv on
+    ConvKernel8 in the W8A16 mode (_kconv8: int8 weights per output channel, the int16
+    inputs as they are, rne); the rest as in the int16 library."""
     tr = trace if trace is not None else {}
+    _kconv = _kconv8 if w8 else globals()["_kconv"]
     if vop_sums:
         E = vop_exponents(E)
     z = np.asarray(zp, np.float32)
@@ -727,7 +758,7 @@ def front_end(W, ids, noise_scale=0.667, length_scale=1.0, noise_w=0.8, seed=0, 
     return (mp + rng.standard_normal(mp.shape) * np.exp(lp) * noise_scale).astype(np.float32)
 
 
-def synthesize_chunked(W, E, zp, vop_sums=True, gate_q=False):
+def synthesize_chunked(W, E, zp, vop_sums=True, gate_q=False, w8=False):
     """Stitch the chunks of an utterance: chunk k covers utterance frames
     [128k - 64, 128k + 192), its output frames [128k, 128k + 128)."""
     T = zp.shape[1]
@@ -737,7 +768,7 @@ def synthesize_chunked(W, E, zp, vop_sums=True, gate_q=False):
         chunk = np.zeros((192, FLOW_FRAMES), np.float32)
         a, b = max(start, 0), min(start + FLOW_FRAMES, T)
         chunk[:, a - start:b - start] = zp[:, a:b]
-        pcm = chunk_forward(W, E, chunk, -start, T - start, vop_sums=vop_sums, gate_q=gate_q)
+        pcm = chunk_forward(W, E, chunk, -start, T - start, vop_sums=vop_sums, gate_q=gate_q, w8=w8)
         o = (OUT_OFF - DEC_OFF) * HOP
         out.append(pcm[o:o + OUT_FRAMES * HOP])
     return np.concatenate(out)[:T * HOP]
@@ -763,6 +794,7 @@ def synthesize_chunked(W, E, zp, vop_sums=True, gate_q=False):
 
 ENC_LAYERS, ENC_D, ENC_H, ENC_HD, ENC_FF, ENC_WIN, ENC_EPS = 6, 192, 2, 96, 768, 4, 1e-5
 ENC_P = 15                                                      # the softmax output P at 2^-15
+ENC_P8 = 14                    # the 8-bit library's P (int16, ConvKernel8's W8A16 conv weights: < W16_HI)
 
 
 def _seqsum(a, axis=-1):
@@ -880,6 +912,10 @@ def encoder_float(EW, ids, record=None):
     def inp(name, v):                     # a MatMul input: kept for the exponent search
         rec.setdefault("__in", {}).setdefault(name, []).append(v)
         return r(name, v)
+
+    def rh(name, h, v):                   # per head (the 8-bit caches' exponents)
+        d = rec.setdefault("__h", {})
+        d[(name, h)] = max(d.get((name, h), 0.0), float(np.abs(v).max()) if v.size else 0.0)
     n = len(ids)
     x = r("enc.x0", EW["emb"][np.asarray(ids)] * math.sqrt(ENC_D))
     for i in range(ENC_LAYERS):
@@ -892,6 +928,8 @@ def encoder_float(EW, ids, record=None):
         heads = []
         for h in range(ENC_H):
             sl = slice(h * ENC_HD, (h + 1) * ENC_HD)
+            rh(f"{e}.k", h, k[:, sl])
+            rh(f"{e}.v", h, v[:, sl])
             s = r(f"{e}.s", q[:, sl] @ k[:, sl].T)
             rel = _enc_rel(q[:, sl], EW[f"l{i}.ek"])
             val = s.copy()
@@ -957,7 +995,7 @@ def encoder_exponents(EW, rec, p_exp=ENC_P, search=True):
     E = {"enc.p": int(p_exp)}
     E["enc.x0"] = _nat(rec["enc.x0"])
     for k in rec:
-        if k != "__in" and k not in ("enc.x0",):
+        if not k.startswith("__") and k not in ("enc.x0",):
             E[k] = _nat(rec[k])
     for i in range(ENC_LAYERS):
         e = f"enc.l{i}"
@@ -985,6 +1023,50 @@ def encoder_exponents(EW, rec, p_exp=ENC_P, search=True):
 _VSMX = None
 
 
+def _nat8(v):
+    """The finest exponent at which max |x| = v rounds into [-127, 127] (an int8 cache)."""
+    if v <= 0:
+        return 15
+    f = int(math.floor(math.log2(127.0 / v)))
+    while round(v * 2.0 ** f) > 127:
+        f -= 1
+    while round(v * 2.0 ** (f + 1)) <= 127:
+        f += 1
+    return f
+
+
+def encoder_exponents8(EW, rec, p_exp=ENC_P8):
+    """The 8-bit library's encoder exponents, beside the int16 library's (exponents.json
+    "encoder8"; doc/plans/INT8_PLAN.md §11.11), from a calibration record (encoder_float):
+    per layer and head the int8 K cache's (k8.h, which the relative keys share) and V cache's
+    (v8.h), the finest that keep max |x| within 127; the scores (s8) and P.V's outputs (o8)
+    at their natural exponents (the int16 library's are coarser where k / v had to fit
+    int16); P at 2^-p_exp."""
+    E8 = {"enc.p8": int(p_exp)}
+    hm = rec["__h"]
+    for i in range(ENC_LAYERS):
+        e = f"enc.l{i}"
+        ek = float(np.abs(EW[f"l{i}.ek"]).max())
+        for h in range(ENC_H):
+            E8[f"{e}.k8.{h}"] = _nat8(max(hm[(f"{e}.k", h)], ek))
+            E8[f"{e}.v8.{h}"] = _nat8(hm[(f"{e}.v", h)])
+        E8[f"{e}.s8"] = _nat(rec[f"{e}.s"])
+        E8[f"{e}.o8"] = _nat(rec[f"{e}.o"])
+    return E8
+
+
+def _kmm8(x_raw, fx, w, fy):
+    """A linear on ConvKernel8 in the 8-bit library (inference-scheduler/src/matmul_conv8.py,
+    W8A16): the weights [in][out] int8 per output column (int8_spec.encode_weights), the int16
+    input raw at 2^-fx read by the operand rule (int8_spec.w16_operand), the exact sums, rne at
+    2^-fy, saturated -> raw."""
+    s8 = _s8()
+    wq, fw = s8.encode_weights(np.asarray(w, np.float64), axis=1)
+    acc, g = s8.matmul_w8a16(np.rint(np.asarray(x_raw, np.float64)).astype(np.int64), fx,
+                             np.asarray(wq, np.int64), np.asarray(fw, np.int64), clamp=True)
+    return s8.requant(acc, g[None, :], fy, -32768, 32767).astype(np.float64) + 0.0
+
+
 def vsmx():
     """inference-scheduler/src/vectorop_smx.py (numpy only), loaded by path: the
     integer specification of VectorOPKernel's softmax unit."""
@@ -1000,18 +1082,29 @@ def vsmx():
     return _VSMX
 
 
-def encoder_forward(EW, E, ids, trace=None, vsmx_unit=False, rowops_unit=False, rel_kernel=False):
+def encoder_forward(EW, E, ids, trace=None, vsmx_unit=False, rowops_unit=False, rel_kernel=False, w8=False):
     """The library's encoder, bit for bit: ids -> x [n][192], stats [n][384]
     (float32, as the library returns them).  ``vsmx_unit``: the softmax on
     VectorOPKernel's unit (doc/plans/SOFTMAX_PLAN.md §5) — the host adds the
     relative-key band to the scores in place (round half to even at 2^-fs,
-    saturate), the unit's integer softmax (vectorop_smx) gives P at 2^-15."""
+    saturate), the unit's integer softmax (vectorop_smx) gives P at 2^-15.
+    ``w8``: the 8-bit platform's library (doc/plans/INT8_PLAN.md §11.11; with the three
+    units, E the int16 library's exponents + encoder_exponents8's): every linear W8A16 on
+    ConvKernel8 (_kmm8); the K and V caches int8 per head (RowOpsKernel8's K_I8 COPYs: the
+    bias add rounded at k8.h / v8.h, sat8), the relative keys int8 at k8.h; q.K^T a W8A16
+    call (q int16) rne at s8, P at 2^-p8, P.V (P read by the operand rule) rne at o8."""
+    if w8 and not (vsmx_unit and rowops_unit and rel_kernel):
+        raise ValueError("w8: the 8-bit library's encoder (vsmx_unit, rowops_unit and rel_kernel)")
     tr = trace if trace is not None else {}
+    s8 = _s8() if w8 else None
+
+    def mm(x_raw, fx_, w, fy_):                                  # a linear: raw in, raw out
+        return _kmm8(x_raw, fx_, w, fy_) if w8 else _kmm(x_raw, _raw(w, fy_ + 8 - fx_))
     n = len(ids)
     L2 = lambda f: 2.0 ** -f                                     # noqa: E731
     fx = E["enc.x0"]
     xr = tr["enc.x0"] = _raw(EW["emb"][np.asarray(ids)] * math.sqrt(ENC_D), fx)
-    fp = E["enc.p"]
+    fp = E["enc.p8"] if w8 else E["enc.p"]
     for i in range(ENC_LAYERS):
         e = f"enc.l{i}"
         # q / k / v projections (kernel), then the prep: + bias at the per-head exponents
@@ -1020,17 +1113,46 @@ def encoder_forward(EW, E, ids, trace=None, vsmx_unit=False, rowops_unit=False, 
         xin = tr[f"{e}.xin"] = _raw(xr * L2(fx), fxi)                    # the q / k / v input copy
         for t, ft in (("q", E[f"{e}.q"]), ("k", E[f"{e}.k"]), ("v", E[f"{e}.v"])):
             fy = E[f"{e}.{t}0"]
-            y0 = _kmm(xin, _raw(EW[f"l{i}.w{t}"], fy + 8 - fxi))
+            y0 = mm(xin, fxi, EW[f"l{i}.w{t}"], fy)
             tr[f"{e}.{t}0"] = y0
+            if w8 and t in "kv":                                 # int8 at the cache's exponent per head
+                f8 = np.repeat([E[f"{e}.{t}8.{h}"] for h in range(ENC_H)], ENC_HD)
+                pr[t] = tr[f"{e}.{t}"] = np.clip(
+                    _rowops().bias_round(y0.astype(np.int64), fy, EW[f"l{i}.b{t}"], f8),
+                    -127, 127).astype(np.float64) + 0.0
+                continue
             # the prep's bias add: the host's rounding, or (rowops_unit, HOSTOPS_PLAN §10.4) the
             # row-ops unit's COPY with the bias rounded once (rowops_spec.bias_round)
             pr[t] = tr[f"{e}.{t}"] = (_rowops().bias_round(y0.astype(np.int64), fy, EW[f"l{i}.b{t}"], ft)
                                       .astype(np.float64) + 0.0 if rowops_unit
                                       else _raw(y0 * L2(fy) + EW[f"l{i}.b{t}"], ft))
-        fq, fs, fo = E[f"{e}.q"], E[f"{e}.s"], E[f"{e}.o"]
+        fq, fs, fo = E[f"{e}.q"], E[f"{e}.s8" if w8 else f"{e}.s"], E[f"{e}.o8" if w8 else f"{e}.o"]
         heads = []
         for h in range(ENC_H):
             sl = slice(h * ENC_HD, (h + 1) * ENC_HD)
+            if w8:                                               # q.K^T and q.ek^T: one W8A16 ConvKernel8 call
+                fk8, fv8 = E[f"{e}.k8.{h}"], E[f"{e}.v8.{h}"]
+                qr = pr["q"][:, sl].astype(np.int64)
+                ek8 = np.clip(np.round(EW[f"l{i}.ek"] * 2.0 ** fk8), -127, 127).astype(np.int64)
+                kc = np.concatenate([pr["k"][:, sl].astype(np.int64), ek8])
+                sc = np.clip(s8.rne_shr(qr @ kc.T, fq + fk8 - fs), -32768, 32767)
+                s_raw, relr = sc[:, :n].astype(np.float64), sc[:, n:]
+                lg = s_raw.copy()
+                for d in range(-ENC_WIN, ENC_WIN + 1):
+                    idx = np.arange(max(0, -d), min(n, n - d))
+                    lg[idx, idx + d] = np.clip(lg[idx, idx + d] + relr[idx, d + ENC_WIN], -32768, 32767)
+                cm, cs = vsmx().scale_regs(fs, 1.0)
+                p_raw = vsmx().softmax_raw(lg.astype(np.int64), n, cm, cs, fp).astype(np.float64)
+                acc, g = s8.matmul_w8a16(p_raw.astype(np.int64), fp, pr["v"][:, sl].astype(np.int64),
+                                         np.full(ENC_HD, fv8), clamp=True)
+                o_raw = s8.requant(acc, g[None, :], fo, -32768, 32767).astype(np.float64)
+                o = o_raw * L2(fo)
+                for d in range(-ENC_WIN, ENC_WIN + 1):
+                    idx = np.arange(max(0, -d), min(n, n - d))
+                    o[idx] = o[idx] + (p_raw[idx, idx + d] * L2(fp))[:, None] * EW[f"l{i}.ev"][d + ENC_WIN][None, :]
+                tr[f"{e}.l{h}"], tr[f"{e}.s{h}"], tr[f"{e}.p{h}"], tr[f"{e}.o{h}"] = lg, s_raw, p_raw, o_raw
+                heads.append(o)
+                continue
             s_raw = _kmm(pr["q"][:, sl], pr["k"][:, sl].T)           # [queries][keys]
             rel = _enc_rel(pr["q"][:, sl] * L2(fq), EW[f"l{i}.ek"])
             if vsmx_unit and rel_kernel:
@@ -1070,34 +1192,35 @@ def encoder_forward(EW, E, ids, trace=None, vsmx_unit=False, rowops_unit=False, 
         fa = E[f"{e}.att"]
         att = tr[f"{e}.att"] = _raw(np.concatenate(heads, axis=1), fa)
         fy = E[f"{e}.y"]
-        y = tr[f"{e}.y"] = _kmm(att, _raw(EW[f"l{i}.wo"], fy + 8 - fa))
+        y = tr[f"{e}.y"] = mm(att, fa, EW[f"l{i}.wo"], fy)
         f1x = E[f"{e}.x1"]
         x1 = tr[f"{e}.x1"] = _enc_resnorm(xr, fx, y, fy, EW[f"l{i}.bo"], EW[f"l{i}.g1"], EW[f"l{i}.be1"], f1x,
                                           unit=rowops_unit or None)
         ff1, fc1 = E[f"{e}.f1"], E[f"{e}.c1"]
         c1 = tr[f"{e}.c1"] = _im2col3(_raw(x1 * L2(f1x), fc1))
-        f1 = tr[f"{e}.f1"] = _kmm(c1, _raw(EW[f"l{i}.w1"], ff1 + 8 - fc1))
+        f1 = tr[f"{e}.f1"] = mm(c1, fc1, EW[f"l{i}.w1"], ff1)
         fh = E[f"{e}.h"]
         hh = tr[f"{e}.h"] = (_rowops().bias_round(f1.astype(np.int64), ff1, EW[f"l{i}.b1"], fh, relu=True)
                              .astype(np.float64) + 0.0 if rowops_unit
                              else _raw(np.maximum(f1 * L2(ff1) + EW[f"l{i}.b1"], 0.0), fh))
         ff2 = E[f"{e}.f2"]
-        f2 = tr[f"{e}.f2"] = _kmm(_im2col3(hh), _raw(EW[f"l{i}.w2"], ff2 + 8 - fh))
+        f2 = tr[f"{e}.f2"] = mm(_im2col3(hh), fh, EW[f"l{i}.w2"], ff2)
         fx = E[f"{e}.x2"]
         xr = tr[f"{e}.x2"] = _enc_resnorm(x1, f1x, f2, ff2, EW[f"l{i}.b2"], EW[f"l{i}.g2"], EW[f"l{i}.be2"], fx,
                                           unit=rowops_unit or None)
     fst, fsi = E["enc.st"], E["enc.st#in"]
-    st = tr["enc.st"] = _kmm(_raw(xr * L2(fx), fsi), _raw(EW["wp"], fst + 8 - fsi))
+    st = tr["enc.st"] = mm(_raw(xr * L2(fx), fsi), fsi, EW["wp"], fst)
     return (xr * L2(fx)).astype(np.float32), (st * L2(fst) + EW["bp"]).astype(np.float32)
 
 
-def library_encoder(EW, E, vsmx_unit=False, rowops_unit=False, rel_kernel=False):
+def library_encoder(EW, E, vsmx_unit=False, rowops_unit=False, rel_kernel=False, w8=False):
     """ids -> (x, m_p, logs_p) [192][n] float64 from encoder_forward: the
     front end's ``encoder`` for the library's int16 encoder (``vsmx_unit``:
     its softmax on VectorOPKernel's unit; ``rowops_unit`` / ``rel_kernel``:
     the row-ops unit's norms / its relative-key band)."""
     def enc(ids):
-        x, st = encoder_forward(EW, E, ids, vsmx_unit=vsmx_unit, rowops_unit=rowops_unit, rel_kernel=rel_kernel)
+        x, st = encoder_forward(EW, E, ids, vsmx_unit=vsmx_unit, rowops_unit=rowops_unit, rel_kernel=rel_kernel,
+                                w8=w8)
         x, st = x.astype(np.float64).T, st.astype(np.float64).T
         return x, st[:ENC_D], st[ENC_D:]
     return enc

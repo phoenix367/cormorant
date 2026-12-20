@@ -978,3 +978,19 @@ $PY demo/tts/scripts/tts_board.py --remote-dir /root/cmp_chat --weights-dir /roo
     --out /tmp/fpga_tts.json                                    # the FPGA (keep the chat server's paths out of it)
 $PY tools/cpu_baseline/cpu_baseline.py piper --fpga /tmp/fpga_tts.json
 ```
+
+
+## 9. The 8-bit configuration (2026-12-21)
+
+`libpiper_tts.so` runs W8A16 on the 8-bit bitstream (`platforms/kv260_i8.json`,
+`AXI_PLATFORM=kv260_i8`): int8 weights per output channel, int16 activations; the text
+encoder's K / V caches int8 per head (exponents.json `"encoder8"`, `piper_study.py
+encoder8`).  The PCM, every encoder bucket and the duration predictor bit-exact with the
+specification (`chunk_forward(w8=True)`, `encoder_forward(w8=True)`) on the host
+emulation, on the board with the A53 or the R5 driving, and through the chat server.  A
+chunk 117.3 ms (int16 148.2), RTF 0.109 / 0.086 (0.138 / 0.108), the 400-id encode
+70.8 ms (81.3), the pool 40.5 MiB (54.1); durations change for 2.0 % of the phonemes
+against float (int16 0.44 %), the log-mel distance to float 0.72 dB (0.41; two float runs
+with different noise: 2.64).  The design and the numbers: [INT8_PLAN](INT8_PLAN.md)
+§11.11 step 4.  The chat server on the 8-bit bitstream serves it since 2026-12-21
+(`demo/chat/doc/DEPLOY.md` §The 8-bit configuration).

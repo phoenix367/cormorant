@@ -35,6 +35,7 @@ usage: inference-scheduler/.venv/bin/python demo/tts/scripts/tts_board.py
            [--project demo/tts/build/piper_project] [--utts eval00,eval10] [--reps 3]
            [--profile] [--reopen] [--skip-build] [--install-only]
            [--remote-dir /root/kv260_chat] [--weights-dir /root/piper_weights]
+           [--rpu auto | off | r5]
 """
 
 from __future__ import annotations
@@ -76,6 +77,14 @@ def load(project: str):
     return summary, W, E
 
 
+def enc_exponents(summary: dict):
+    """(the text encoder's exponents, w8) of a project: exponents.json "encoder", with the
+    8-bit library's (project.json "i8") its "encoder8" ones added."""
+    doc = json.load(open(os.path.join(summary["assets"], "exponents.json")))
+    w8 = bool(summary.get("i8", False))
+    return (dict(doc["encoder"], **doc["encoder8"]) if w8 else doc["encoder"]), w8
+
+
 def utterances(W, assets: str, names) -> dict:
     """{name: z_p [192][frames] float32} of texts.json's sentences, noise seeded
     by the name (as piper_study.py study)."""
@@ -95,20 +104,24 @@ def reference(project: str, W, E, zps: dict, gate_q: bool = None) -> dict:
     """The specification's samples per utterance, cached in the project by
     name and z_p checksum (a regenerated project — new exponents — starts
     without the cache).  ``gate_q`` None: the project's (project.json, the
-    gates on the row-ops unit's GATE, RPU_PLAN §14)."""
+    gates on the row-ops unit's GATE, RPU_PLAN §14); the 8-bit library's
+    (project.json "i8") chunk_forward(w8=True)."""
+    summary = json.load(open(os.path.join(project, "project.json")))
     if gate_q is None:
-        gate_q = bool(json.load(open(os.path.join(project, "project.json"))).get("gate_q", False))
+        gate_q = bool(summary.get("gate_q", False))
+    w8 = bool(summary.get("i8", False))
     out = {}
     for n, zp in zps.items():
         key = zlib.crc32(np.ascontiguousarray(zp, "<f4").tobytes())
-        path = os.path.join(project, "reference", f"{n}_{key:08x}{'_gq' if gate_q else ''}.npy")
+        path = os.path.join(project, "reference",
+                            f"{n}_{key:08x}{'_gq' if gate_q else ''}{'_w8' if w8 else ''}.npy")
         if os.path.exists(path):
             ref = np.load(path)
             if ref.shape == (zp.shape[1] * pv.HOP,):
                 out[n] = ref
                 continue
         t0 = time.time()
-        out[n] = pv.synthesize_chunked(W, E, zp, gate_q=gate_q).astype(np.int16)
+        out[n] = pv.synthesize_chunked(W, E, zp, gate_q=gate_q, w8=w8).astype(np.int16)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         np.save(path, out[n])
         print(f"  spec {n}: {zp.shape[1]} frames ({time.time() - t0:.0f} s)", flush=True)
@@ -147,7 +160,7 @@ def write_noise(path: str, zs: dict) -> None:
 
 
 def check_dur(dur_path: str, seqs: dict, zs: dict, W, E_enc, vsmx: bool = False, rowops: bool = False,
-              rel: bool = False) -> dict:
+              rel: bool = False, w8: bool = False) -> dict:
     """tts_duration's logw (dur.bin) against piper_vits.duration_predictor_seq on
     the spec encoder's x (``vsmx``: its softmax on VectorOPKernel's unit, as
     project.json records the library's)."""
@@ -158,7 +171,7 @@ def check_dur(dur_path: str, seqs: dict, zs: dict, W, E_enc, vsmx: bool = False,
         n = len(ids)
         got = raw[k:k + n]
         k += n
-        x, _ = pv.encoder_forward(EW, E_enc, ids, vsmx_unit=vsmx, rowops_unit=rowops, rel_kernel=rel)
+        x, _ = pv.encoder_forward(EW, E_enc, ids, vsmx_unit=vsmx, rowops_unit=rowops, rel_kernel=rel, w8=w8)
         want = pv.duration_predictor_seq(W, x.T, zs[name])
         bad = int((got.view(np.uint64) != want.view(np.uint64)).sum())
         rep[name] = {"ids": n, "mismatches": bad}
@@ -167,10 +180,11 @@ def check_dur(dur_path: str, seqs: dict, zs: dict, W, E_enc, vsmx: bool = False,
 
 
 def check_enc(enc_path: str, seqs: dict, W, E_enc, vsmx: bool = False, rowops: bool = False,
-              rel: bool = False) -> dict:
+              rel: bool = False, w8: bool = False) -> dict:
     """tts_encode's x, m_p, logs_p (enc.bin) against piper_vits.encoder_forward
     (``vsmx``: its softmax on VectorOPKernel's unit; ``rowops`` / ``rel``: the
-    row-ops unit's norms / its relative-key band, as project.json records)."""
+    row-ops unit's norms / its relative-key band; ``w8``: the 8-bit library's, as
+    project.json records)."""
     EW = pv.encoder_weights(W)
     raw = np.fromfile(enc_path, "<f4")
     rep, k = {}, 0
@@ -178,7 +192,7 @@ def check_enc(enc_path: str, seqs: dict, W, E_enc, vsmx: bool = False, rowops: b
         n = len(ids)
         got = raw[k:k + 3 * 192 * n].reshape(3, 192, n)
         k += 3 * 192 * n
-        x, st = pv.encoder_forward(EW, E_enc, ids, vsmx_unit=vsmx, rowops_unit=rowops, rel_kernel=rel)
+        x, st = pv.encoder_forward(EW, E_enc, ids, vsmx_unit=vsmx, rowops_unit=rowops, rel_kernel=rel, w8=w8)
         want = np.stack([x.T, st[:, :192].T, st[:, 192:].T])
         bad = int((got.view(np.uint32) != want.astype(np.float32).view(np.uint32)).sum())
         rep[name] = {"ids": n, "mismatches": bad}
@@ -302,6 +316,10 @@ def main(argv=None) -> int:
     ap.add_argument("--weights-dir", default=WEIGHTS_DIR)
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--out", default=None, help="write the results JSON here")
+    ap.add_argument("--rpu", choices=("auto", "off", "r5"), default="auto",
+                    help="when the Cortex-R5 firmware runs (inference-scheduler/rpu_board.py "
+                         "--start-only): the library's policy (auto), the A53 (off) or the R5 for "
+                         "every run (r5) drives the kernels (INFERENCE_RPU, RPU_PLAN §9)")
     args = ap.parse_args(argv)
     if args.install_only and args.skip_build:
         ap.error("--install-only builds; it cannot be combined with --skip-build")
@@ -360,8 +378,10 @@ def main(argv=None) -> int:
             sftp.put(os.path.join(project, "dpz.bin"), f"{RUN_DIR}/dpz.bin")
             runs = [("build", "main", args.reps, args.reopen)] + (
                 [("build_prof", "prof", 1, False)] if args.profile else [])
+            # who drives the kernels when the R5 firmware runs (as asr_board.py --rpu)
+            env = {"off": "INFERENCE_RPU=0 ", "r5": "INFERENCE_RPU=1 INFERENCE_RPU_TIMEOUT_S=10 "}.get(args.rpu, "")
             for bdir, tag, reps, reopen in runs:
-                cmd = (f"cd {RUN_DIR} && {remote_proj}/{bdir}/tts_bench -i utts.bin -o pcm_{tag}.bin "
+                cmd = (f"cd {RUN_DIR} && {env}{remote_proj}/{bdir}/tts_bench -i utts.bin -o pcm_{tag}.bin "
                        f"-R {reps} {'-r' if reopen else ''} -e ids.bin -E enc_{tag}.bin "
                        f"-d dpz.bin -D dur_{tag}.bin")
                 t0 = time.monotonic()
@@ -414,12 +434,12 @@ def main(argv=None) -> int:
     if not args.no_check:
         results["check"] = check_pcm(os.path.join(project, "pcm_board_main.bin"), zps, refs,
                                      os.path.join(project, "wav"), "_board")
-        E_enc = json.load(open(os.path.join(summary["assets"], "exponents.json")))["encoder"]
+        E_enc, w8 = enc_exponents(summary)
         vs, ro, rel = (bool(summary.get(k, False)) for k in ("vsmx", "rowops", "rel"))
         results["check_encoder"] = check_enc(os.path.join(project, "enc_board_main.bin"), seqs, W, E_enc, vs, ro,
-                                             rel)
+                                             rel, w8)
         results["check_duration"] = check_dur(os.path.join(project, "dur_board_main.bin"), seqs, zs, W, E_enc,
-                                              vs, ro, rel)
+                                              vs, ro, rel, w8)
         ok = ok and all(r.get("mismatches", 1) == 0 for r in results["check"].values()) and \
             all(r["mismatches"] == 0 for r in results["check_encoder"].values()) and \
             all(r["mismatches"] == 0 for r in results["check_duration"].values())

@@ -47,9 +47,7 @@ import host_emu                                                     # noqa: E402
 def _emu_sources(work: str) -> str:
     emu = os.path.join(work, "emu")
     os.makedirs(emu, exist_ok=True)
-    for name, text in (("inference_buf_emu.c", host_emu.buf_emu_source()), ("emu_common.h", host_emu._COMMON),
-                       ("xvectoropkernel.h", host_emu.vop_source()), ("xmatmulkernel.h", host_emu._MM),
-                       ("xconvkernel.h", host_emu._CONV), ("xrowopskernel.h", host_emu._ROWOPS)):
+    for name, text in host_emu.emu_files():           # the int16 and the 8-bit platform's kernels
         with open(os.path.join(emu, name), "w") as f:
             f.write(text)
     return emu
@@ -103,11 +101,11 @@ def lib_check(project: str, work: str, texts) -> bool:
     b.load_host()
     b.load()
     summary, W, E = tb.load(project)
-    enc = tb.pv.library_encoder(tb.pv.encoder_weights(W),
-                                json.load(open(os.path.join(summary["assets"], "exponents.json")))["encoder"],
+    E_enc, w8 = tb.enc_exponents(summary)
+    enc = tb.pv.library_encoder(tb.pv.encoder_weights(W), E_enc,
                                 vsmx_unit=bool(summary.get("vsmx", False)),
                                 rowops_unit=bool(summary.get("rowops", False)),
-                                rel_kernel=bool(summary.get("rel", False)))
+                                rel_kernel=bool(summary.get("rel", False)), w8=w8)
     ok = b.engine.has_encode and b.engine.has_duration
     print(f"  the library's text encoder (tts_encode): {'yes' if b.engine.has_encode else 'MISSING'}, "
           f"duration predictor (tts_duration): {'yes' if b.engine.has_duration else 'MISSING'}")
@@ -123,7 +121,8 @@ def lib_check(project: str, work: str, texts) -> bool:
             zsame = all(a.shape == r.shape and np.array_equal(a, r) for a, r in zip(job.utterances, zref, strict=True))
             ok &= zsame
             got = np.frombuffer(b"".join(out[:-1]), "<i2")
-            want = np.concatenate([tb.pv.synthesize_chunked(W, E, zp, gate_q=bool(summary.get("gate_q", False)))
+            want = np.concatenate([tb.pv.synthesize_chunked(W, E, zp, gate_q=bool(summary.get("gate_q", False)),
+                                                            w8=w8)
                                    for zp in job.utterances])
             same = got.shape == want.shape and np.array_equal(got, want)
             ok &= same
@@ -188,10 +187,10 @@ def main(argv=None) -> int:
     if r.returncode:
         print(r.stdout[-2000:], r.stderr[-2000:])
         return 1
-    E_enc = json.load(open(os.path.join(summary["assets"], "exponents.json")))["encoder"]
+    E_enc, w8 = tb.enc_exponents(summary)
     vs, ro, rel = (bool(summary.get(k, False)) for k in ("vsmx", "rowops", "rel"))
-    erep = tb.check_enc(enc_bin, seqs, W, E_enc, vs, ro, rel)
-    drep = tb.check_dur(dur_bin, seqs, zs, W, E_enc, vs, ro, rel)
+    erep = tb.check_enc(enc_bin, seqs, W, E_enc, vs, ro, rel, w8)
+    drep = tb.check_dur(dur_bin, seqs, zs, W, E_enc, vs, ro, rel, w8)
     pr = tb.parse(r.stdout)
     ok = ok and all(v["mismatches"] == 0 for v in list(erep.values()) + list(drep.values())) and \
         all(e["reps_identical"] for e in pr["encs"] + pr.get("durs", []))

@@ -61,6 +61,13 @@ ENC_LAYERS, ENC_D, ENC_H, ENC_HD, ENC_WIN = 6, 192, 2, 96, 4
 REL_ROWS = 16            # the K cache rows that hold the 2·ENC_WIN + 1 relative keys (rel_kernel; a key quantum)
 
 
+def rel_keys8(ek: np.ndarray, f_k8: int) -> np.ndarray:
+    """The 8-bit encoder's relative keys [2W + 1][HD] as raw int8 at the K cache's f_k8 (round
+    half to even, clipped to [-127, 127]): piper_vits.encoder_forward(w8=True).  Shipped as a
+    Q8.8 weight (value = raw / 256), the unit's K_I8 COPY writes them into the cache."""
+    return np.clip(np.round(np.asarray(ek, np.float64) * 2.0 ** int(f_k8)), -127, 127)
+
+
 def raw_rel_keys(ek: np.ndarray, f_s: int, f_q: int) -> np.ndarray:
     """The relative keys [2W + 1][HD] as raw int16 at f_s + 8 - f_q (round half
     to even, saturated): the K cache rows whose q.K^T gives the band terms at
@@ -70,7 +77,8 @@ def raw_rel_keys(ek: np.ndarray, f_s: int, f_q: int) -> np.ndarray:
 
 __all__ = ("load_weights", "polyphase_weight", "fold", "vop_exponents", "exponent_keys", "PiperChunkFrontend",
            "entry_info",
-           "encoder_weights", "encoder_exponent_keys", "PiperEncoderFrontend", "ENC_BUCKETS",
+           "encoder_weights", "encoder_exponent_keys", "encoder8_exponent_keys", "PiperEncoderFrontend",
+           "ENC_BUCKETS",
            "FLOW_FRAMES", "DEC_FRAMES", "OUT_FRAMES", "DEC_OFF", "HOP")
 
 
@@ -374,6 +382,15 @@ def encoder_exponent_keys() -> List[str]:
     return keys
 
 
+def encoder8_exponent_keys() -> List[str]:
+    """The 8-bit encoder's exponents beside encoder_exponent_keys' (piper_study.py encoder8
+    writes them under "encoder8"; piper_vits.encoder_exponents8)."""
+    keys = ["enc.p8"]
+    for i in range(ENC_LAYERS):
+        keys += [f"enc.l{i}.{t}8.{h}" for t in "kv" for h in range(ENC_H)] + [f"enc.l{i}.s8", f"enc.l{i}.o8"]
+    return keys
+
+
 class PiperEncoderFrontend(GraphBuilder):
     """Builds the ``encode_<T>`` entry: inputs ids [T] (int32, padded) and n
     [1] (the valid ids); outputs x [T][192] and stats [T][384] (float32 host,
@@ -381,14 +398,21 @@ class PiperEncoderFrontend(GraphBuilder):
     logs_p).  ``E``: exponents.json "encoder".  ``vsmx``: the attention
     softmax on VectorOPKernel's unit (doc/plans/SOFTMAX_PLAN.md §5) — the host
     adds the relative-key band (TtsAttnRelAdd), the unit takes the softmax;
-    the specification is piper_vits.encoder_forward(vsmx_unit=True)."""
+    the specification is piper_vits.encoder_forward(vsmx_unit=True).
+
+    ``i8``: the 8-bit platform's encoder (doc/plans/INT8_PLAN.md §11.11; with the three
+    units, E + exponents.json "encoder8"): the linears W8A16 on ConvKernel8 (src/conv8.py's
+    P4, by the platform), the K / V caches int8 (raw integers; VitAttnPrep ``i8``: the unit's
+    K_I8 COPYs at k8.h / v8.h, the relative keys int8 at k8.h), q.K^T and P.V on ConvKernel8
+    (src/attn8.py: q int16, static keys), P at 2^-p8; the specification is
+    piper_vits.encoder_forward(w8=True)."""
 
     NODE_DOMAIN = LLM_DOMAIN
     PRODUCER = "inference-scheduler/src/piper.py"
     INFO_KEY = "axi.tts.entry"
 
     def __init__(self, W: Dict[str, np.ndarray], E: Dict[str, int], T: int, name: str = "piper",
-                 vsmx: bool = False, rowops: bool = False, rel_kernel: Optional[bool] = None):
+                 vsmx: bool = False, rowops: bool = False, rel_kernel: Optional[bool] = None, i8: bool = False):
         missing = [k for k in encoder_exponent_keys() if k not in E]
         if missing:
             raise ValueError(f"encoder exponents missing for {len(missing)} tensors, e.g. {missing[:3]}")
@@ -408,7 +432,15 @@ class PiperEncoderFrontend(GraphBuilder):
         self.rel = (self.vsmx and self.rowops) if rel_kernel is None else bool(rel_kernel)
         if self.rel and not (self.vsmx and self.rowops):
             raise ValueError("rel_kernel needs vsmx and rowops")
-        self.pv_kw = next(k for k in (4, 2, 1) if T % (16 * k) == 0)
+        self.i8 = bool(i8)
+        if self.i8:
+            if not (self.vsmx and self.rowops and self.rel):
+                raise ValueError("i8: the 8-bit encoder needs vsmx, rowops and rel_kernel")
+            miss8 = [k for k in encoder8_exponent_keys() if k not in self.E]
+            if miss8:
+                raise ValueError(f"i8: the 8-bit encoder exponents (exponents.json \"encoder8\") missing for "
+                                 f"{len(miss8)} tensors, e.g. {miss8[:3]}")
+        self.pv_kw = 1 if self.i8 else next(k for k in (4, 2, 1) if T % (16 * k) == 0)
 
     def choose_qk_kw(self) -> int:
         """The q image's kernel width for q.K^T: the cheapest by the conv cost model."""
@@ -450,8 +482,9 @@ class PiperEncoderFrontend(GraphBuilder):
         self._node("TtsEmbed", [ids, self._init("v.enc.emb", EW["emb"]), self.n], [x], f"{p}.embed",
                    scale=repr(math.sqrt(D)))
         CK = T + REL_ROWS if self.rel else T                 # the K cache: + the relative-key rows
-        kc = self._t(f"{p}.kc", [CK, D], exp=0, state=True)
-        vc = self._t(f"{p}.vc", [T, D], exp=0, state=True)
+        c8 = dict(dma="i8") if self.i8 else {}               # i8: int8 caches, raw integers
+        kc = self._t(f"{p}.kc", [CK, D], exp=0, state=True, **c8)
+        vc = self._t(f"{p}.vc", [T, D], exp=0, state=True, **c8)
         self._meta["layout"][kc] = [H, HD]
         self._meta["layout"][vc] = [H, HD] + ([self.pv_kw] if self.pv_kw > 1 else [])
         self._init(kc, np.zeros((CK, D), np.float32))
@@ -470,10 +503,13 @@ class PiperEncoderFrontend(GraphBuilder):
             self._init(vs, np.zeros((T, D), np.float32))
             prep_extra, prep_attrs = [qs, vs], dict(rowops=1)
         common = dict(num_heads=H, num_kv_heads=H, head_dim=HD, key_quantum=16 * self.pv_kw)
-        fp = E["enc.p"]
+        fp = E["enc.p8"] if self.i8 else E["enc.p"]
         fx = E["enc.x0"]
         for i in range(ENC_LAYERS):
             e, te = f"enc.l{i}", f"{p}.l{i}"
+            fs, fo = (E[f"{e}.s8"], E[f"{e}.o8"]) if self.i8 else (E[f"{e}.s"], E[f"{e}.o"])
+            fk8 = [E.get(f"{e}.k8.{g}", 0) for g in range(H)]
+            fv8 = [E.get(f"{e}.v8.{g}", 0) for g in range(H)]
             xin = self._rowprep(x, f"{te}.xin", D, E[f"{e}.xin"])
             q0 = self._linear(xin, f"l{i}.wq", f"{te}.q0", E[f"{e}.q0"])
             k0 = self._linear(xin, f"l{i}.wk", f"{te}.k0", E[f"{e}.k0"])
@@ -484,19 +520,23 @@ class PiperEncoderFrontend(GraphBuilder):
             if self.rel:                                    # the relative keys raw at f_s + 8 - f_q, every head
                 ekr = np.zeros((REL_ROWS, D), np.float32)
                 for g in range(H):
-                    ekr[:2 * Wn + 1, g * HD:(g + 1) * HD] = raw_rel_keys(EW[f"l{i}.ek"], E[f"{e}.s"], E[f"{e}.q"])
+                    ekr[:2 * Wn + 1, g * HD:(g + 1) * HD] = (rel_keys8(EW[f"l{i}.ek"], fk8[g]) if self.i8 else
+                                                             raw_rel_keys(EW[f"l{i}.ek"], E[f"{e}.s"], E[f"{e}.q"]))
                 rel_extra = [self._init(f"v.enc.l{i}.ekr", ekr / 256.0)]     # a Q8.8 image of the raw rows
             self._node("VitAttnPrep", [q0, k0, v0, kc, vc, bq, self._init(f"v.enc.l{i}.bk", EW[f"l{i}.bk"]),
                                        self._init(f"v.enc.l{i}.bv", EW[f"l{i}.bv"])] + prep_extra + rel_extra,
                        [qx], f"{te}.attn_prep", num_heads=H, head_dim=HD, qk_kw=kw,
-                       q_exp=[E[f"{e}.q"]] * H, k_exp=[E[f"{e}.k"]] * H, v_exp=[E[f"{e}.v"]] * D, **prep_attrs)
+                       q_exp=[E[f"{e}.q"]] * H, k_exp=fk8 if self.i8 else [E[f"{e}.k"]] * H,
+                       v_exp=[int(v) for v in np.repeat(fv8, HD)] if self.i8 else [E[f"{e}.v"]] * D,
+                       **prep_attrs, **(dict(i8=1) if self.i8 else {}))
             ek = self._init(f"v.enc.l{i}.ek", EW[f"l{i}.ek"].reshape(-1))
             s = [self._t(f"{te}.s{g}", [CK, T], exp=0) for g in range(H)]
             pr = [self._t(f"{te}.p{g}", [T, T], exp=0) for g in range(H)]
             o = [self._t(f"{te}.o{g}", [T, HD], exp=0) for g in range(H)]
             for g in range(H):
+                a8 = dict(i8=1, q_exp=[E[f"{e}.q"]], k8_exp=fk8[g], s_exp=[fs]) if self.i8 else {}
                 self._node("LlmAttnScores", [kc, qx], [s[g]], f"{te}.qk{g}", group=g, qk_kw=kw,
-                           **(dict(common, key_quantum=16) if self.rel else common))
+                           **(dict(common, key_quantum=16) if self.rel else common), **a8)
             for g in range(H):
                 if self.vsmx:                               # the band first, the softmax on the unit
                     lg = self._t(f"{te}.l{g}", [T, T], exp=0)
@@ -507,15 +547,16 @@ class PiperEncoderFrontend(GraphBuilder):
                                    head_dim=HD, window=Wn, s_exp=[E[f"{e}.s"]], q_exp=[E[f"{e}.q"]],
                                    **prep_attrs)
                     self._node("TtsAttnSoftmax", [lg, self.n], [pr[g]], f"{te}.softmax{g}", vsmx=1,
-                               s_exp=[E[f"{e}.s"]], p_exp=[fp])
+                               s_exp=[fs], p_exp=[fp])
                 else:
                     self._node("TtsAttnSoftmax", [s[g], q0, bq, ek, self.n], [pr[g]], f"{te}.softmax{g}", head=g,
                                head_dim=HD, window=Wn, s_exp=[E[f"{e}.s"]], q_exp=[E[f"{e}.q"]], p_exp=[fp])
-                self._node("LlmAttnPV", [pr[g], vc], [o[g]], f"{te}.pv{g}", group=g, **common)
+                self._node("LlmAttnPV", [pr[g], vc], [o[g]], f"{te}.pv{g}", group=g, **common,
+                           **(dict(i8=1, p_exp=fp, v8_exp=fv8[g], o_exp=fo) if self.i8 else {}))
             att = self._t(f"{te}.att", [T, D], exp=E[f"{e}.att"])
             self._node("TtsAttnMerge", o + pr + [self._init(f"v.enc.l{i}.ev", EW[f"l{i}.ev"].reshape(-1)), self.n],
                        [att], f"{te}.attn_merge", num_heads=H, head_dim=HD, window=Wn,
-                       o_exp=[E[f"{e}.o"]] * H, p_exp=[fp])
+                       o_exp=[fo] * H, p_exp=[fp])
             y = self._linear(att, f"l{i}.wo", f"{te}.y", E[f"{e}.y"])
             x1 = self._resnorm(x, fx, y, E[f"{e}.y"], f"{te}.x1", E[f"{e}.x1"], f"l{i}.bo", f"l{i}.g1",
                                f"l{i}.be1", f"{te}.norm1", D)
@@ -536,4 +577,4 @@ class PiperEncoderFrontend(GraphBuilder):
         return self._make_model(f"{self.name}_encode_{T}", [ids, self.n], [xo, so],
                                 {"entry": f"encode_{T}", "model": self.name, "rows": T, "hidden": D,
                                  "heads": H, "head_dim": HD, "qk_kw": kw, "pv_kw": self.pv_kw,
-                                 "vsmx": self.vsmx, "rel": self.rel})
+                                 "vsmx": self.vsmx, "rel": self.rel, "i8": self.i8})

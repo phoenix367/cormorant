@@ -3078,6 +3078,76 @@ the board's chat server moves onto it with the three models that have 8-bit libr
 - **Not yet:** Piper, BERT-SQuAD, SmolVLM, stories15M and Gemma 3 have no 8-bit libraries,
   so the server on the 8-bit bitstream serves without them and Miranda (Piper's voice)
   needs the int16 server; Moonshine tiny is not served (the int16 server served base only).
+  Piper since 2026-12-21 (step 4).
+
+**Step 4: Piper W8A16 (2026-12-21).**  `libpiper_tts.so` on the 8-bit bitstream: int8
+weights per output channel, int16 activations, no new RTL.
+- **Why W8A16** (`piper_study.py study`, 11 sentences against float with the same noise;
+  float against float with other flow noise: 2.64 dB log-mel):
+
+  | chunk policy | SNR mean / min | log-mel distance |
+  |---|---|---|
+  | int16 (`opt`) | 22.5 / 11.3 dB | 0.19 dB |
+  | W8A16 (`opt+w8a16`) | 19.7 / 14.9 dB | 0.37 dB |
+  | int8 activations (`opt+i8`) | 16.0 / 4.9 dB | 0.88 dB |
+  | `opt+i8`, flow + stage 2 + post W8A16 | 19.3 / 14.7 dB | 0.44 dB |
+
+- **The chunk:** the flow and HiFi-GAN convs on ConvKernel8 in its int16-x mode (by the
+  platform, `src/conv8.py`); the row-ops unit's FOLD, GATE and SCALE jobs as on the int16
+  platform.  The specification `piper_vits.chunk_forward(w8=True)` (`_kconv8`: the tap
+  slice of a call encoded per output channel, exact sums, one rounding).
+- **The text encoder** (`PiperEncoderFrontend(i8=True)`, the generator's on this
+  platform; specification `encoder_forward(w8=True)`):
+  - the linears W8A16 in P4's roles;
+  - the K and V caches int8 per head: `VitAttnPrep` with `i8` writes them with
+    RowOpsKernel8's K_I8 COPYs (the bias add rounded at `k8.h` / `v8.h`, then sat8), the
+    relative keys int8 at `k8.h` as 16 more K cache rows;
+  - q·Kᵀ with the q image int16 as x and the K rows as int8 weights, static keys
+    (`src/attn8.py`: `x16`, fmt x = 2, one shift a call), the relative-key terms in the same
+    call; the band and the softmax on the units as before, P at 2^-14; P·V with P as int16
+    weights and V int8 (the V cache not interleaved);
+  - its exponents `exponents.json` `"encoder8"` (`piper_study.py encoder8`,
+    `encoder_exponents8`: `k8.h` / `v8.h` the finest keeping |x| ≤ 127 per head, with the
+    relative keys in `k8.h`).
+- **Quality** (`piper_study.py encoder8`, the 11 sentences; `study/encoder8.json`):
+
+  | | int16 library | 8-bit library |
+  |---|---:|---:|
+  | durations changed against float | 5 / 1138 (0.44 %, max 1 frame) | 23 / 1138 (2.0 %, max 2 frames) |
+  | log-mel distance, the encoder alone (int16 chunk) | 0.41 dB | 0.64 dB |
+  | log-mel distance, encoder + chunk | 0.41 dB | 0.72 dB |
+  | max \|x − float\| | 0.027 | 0.197 |
+
+  Ablated on the encoder (rms of x − float): the int16 library 0.0009, the 8-bit one
+  0.0025, its attention alone 8-bit 0.0014, with the caches int16 again 0.0024: the
+  linears' int8 weights cost the most, the int8 caches little.  The end-to-end distance
+  stays well inside the 2.64 dB that two float runs differ by.
+- **The gates, all bit-exact:**
+  - `test_piper8.py` (the random model): the chunk at four valid ranges, the encoder at
+    T = 32 / 64 and four lengths each, the generated encoder C on the software kernels;
+  - `tts_host_emu.py` (the real voice): the PCM of two sentences, the six encoder cases
+    over every bucket (20–400 ids), the duration predictor;
+  - the board (`tts_board.py`, the A53 driving, then the R5 driving every run): the same;
+  - the chat server end to end (`tts_speech_check.py`, three texts through
+    `/v1/audio/speech`): the board's samples equal the host's pipeline.
+- **The board** (`88c703d97c53`, 285.7 MHz), against the int16 library (`04259a7af917`,
+  250 MHz, RPU_PLAN §14):
+
+  | | int16 | 8-bit |
+  |---|---:|---:|
+  | chunk | 148.2 ms | 117.3 ms (−21 %) |
+  | RTF, 2.15 s / 6.88 s sentence | 0.138 / 0.108 | 0.109 / 0.086 |
+  | encode, 400 ids | 81.3 ms | 70.8 ms (−13 %) |
+  | DMA pool | 54.1 MiB | 40.5 MiB |
+
+  The R5 driving every run gives the same times.  The library's policy puts the chunk and
+  the encode entries on the R5, except `encode_32` (5.4 % overhead on a 5.0 ms
+  prediction).  The scheduler's model predicted a 91.7 ms chunk: the convs' int16 x
+  re-reads cost more against DDR than it charges, as for Moonshine's linears (step 3).
+- **The chat server** serves `piper-lessac-medium` on the 8-bit bitstream since 2026-12-21
+  (the voice in `/root/kv260_chat_i8/piper_weights`): first audio 0.35–0.66 s, RTF
+  0.12–0.24 for 3.5–12.5 s of audio, bit-exact with the host.  Miranda can run against
+  it again (not started).
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 

@@ -1528,7 +1528,13 @@ class VitAttnPrepRoNode(RowOpsNode):
     (rowops_spec.rope; B = row t of the per-element cos / sin table, the head
     dims in rotate-half order) into ``qs`` at f_q, the TRANSPOSE into the q
     image; k0 + bk likewise into ``sa``, a ROPE into ``vs`` at f_k, one COPY
-    of ``vs`` into the K cache (the heads as blocks); then v as above."""
+    of ``vs`` into the K cache (the heads as blocks); then v as above.
+
+    With ``k8`` (the attribute ``i8``: Piper's 8-bit encoder, src/piper.py ``i8``,
+    doc/plans/INT8_PLAN.md §11.11) the caches are int8 DMA states (raw integers, as the int16
+    ones: their exponents k_exp / v_exp are the layer's): the K cache COPYs, the key rows' COPY
+    and the V cache's COPY write RowOpsKernel8's K_I8 (sat8 of the same rounding, rows of HD
+    bytes); the q image stays int16 (src/attn8.py's W8A16 q.K^T)."""
     T:  int = 1
     H:  int = 1
     HD: int = 16
@@ -1568,6 +1574,7 @@ class VitAttnPrepRoNode(RowOpsNode):
     pkr_bc: bool = False
     qbx: Optional[np.ndarray] = field(default=None, repr=False)
     kbx: Optional[np.ndarray] = field(default=None, repr=False)
+    k8:  bool = False                                               # int8 caches (RowOpsKernel8's K_I8)
     cr:  Optional[np.ndarray] = field(default=None, repr=False)     # [C][HD] int24 at 2^-23
     sr:  Optional[np.ndarray] = field(default=None, repr=False)
 
@@ -1614,20 +1621,22 @@ class VitAttnPrepRoNode(RowOpsNode):
         else:
             jobs = [("q0 + bq at f_q[h] -> qs", self.q0, 0, None, 0, self.qs, 0, self.pq,
                      rs.opword(rs.OP_COPY, p_bcast=self.pq_bc), D, T, 1, sq, 0, 0, 0, SQ, 0, 0, 0, NW), xpose]
+        e = 1 if self.k8 else 2                          # the caches' bytes per element
+        ck_kind = rs.K_I8 if self.k8 else rs.K_I16
         for h in range(H if not self.rope else 0):
             jobs.append((f"k0 + bk of head {h} at f_k -> the K cache", self.k0, h * HD * 2, None, 0, self.ck,
-                         h * C * HD * 2, self.pk[h], rs.opword(rs.OP_COPY), HD, T, 1, sk, 0, 0, 0, HD * 2, 0,
-                         0, 0, NW))
+                         h * C * HD * e, self.pk[h], rs.opword(rs.OP_COPY, ck=ck_kind), HD, T, 1, sk, 0, 0, 0,
+                         HD * e, 0, 0, 0, NW))
         if self.CR:
             jobs.append((f"the relative keys -> K cache rows {T} .. {T + self.CR - 1} of every head", self.ekr, 0,
-                         None, 0, self.ck, T * HD * 2, self.pz, rs.opword(rs.OP_COPY, p_bcast=True), HD, self.CR,
-                         H, D * 2, HD * 2, 0, 0, HD * 2, C * HD * 2, 0, 0, NW))
+                         None, 0, self.ck, T * HD * e, self.pz, rs.opword(rs.OP_COPY, ck=ck_kind, p_bcast=True),
+                         HD, self.CR, H, D * 2, HD * 2, 0, 0, HD * e, C * HD * e, 0, 0, NW))
         jobs.append(("v + bv at the V cache's exponents -> vs", self.v, 0, None, 0, self.vs, 0, self.pvb,
                      rs.opword(rs.OP_COPY, p_bcast=self.pv_bc), D, T, 1, sv, 0, 0, 0, SV, 0, 0, 0, NW))
         if K == 1:                                       # the V cache has T rows per head (C: the K cache's)
             jobs.append(("vs -> the V cache rows (the heads as blocks)", self.vs, 0, None, 0, self.cv, 0,
-                         self.pz, rs.opword(rs.OP_COPY, p_bcast=True), HD, T, H, SV, HD * 2, 0, 0, HD * 2,
-                         T * HD * 2, 0, 0, NW))
+                         self.pz, rs.opword(rs.OP_COPY, ck=ck_kind, p_bcast=True), HD, T, H, SV, HD * 2, 0, 0,
+                         HD * e, T * HD * e, 0, 0, NW))
         else:
             for h in range(H):
                 for a_off, c_off, rows, blocks, a_s1, a_s2, b_s1, b_s2, c_s1, c_s2, R in \
@@ -1681,11 +1690,13 @@ class VitAttnPrepRoNode(RowOpsNode):
             ck[:T] = roped(self.k0, self.bk, self.kbx, self.fk).reshape(T, D)
             cv[:T] = rs.bias_round(raw(self.v), _exps(self.v, F), self.bv, self.fv)
             return roped(self.q0, self.bq, self.qbx, self.fq).astype(np.float64).transpose(1, 2, 0).copy()
-        ck[:T] = rs.bias_round(raw(self.k0), _exps(self.k0, F), self.bk, np.repeat(self.fk, HD))
+        sat = rs.sat8 if self.k8 else (lambda r: r)              # k8: RowOpsKernel8's K_I8
+        pk, pv = p2(_exps(self.ck, F))[None, :], p2(_exps(self.cv, F))[None, :]   # 1 (raw) for the int16 caches
+        ck[:T] = sat(rs.bias_round(raw(self.k0), _exps(self.k0, F), self.bk, np.repeat(self.fk, HD))) / pk
         if self.CR:                                              # the key rows' Q8.8 image, raw
-            ck[T:T + self.CR] = np.rint(np.asarray(a[self.ekr.onnx_name], np.float64).reshape(self.CR, D)
-                                        * p2(_exps(self.ekr, F))[None, :])
-        cv[:T] = rs.bias_round(raw(self.v), _exps(self.v, F), self.bv, self.fv)
+            ck[T:T + self.CR] = sat(np.rint(np.asarray(a[self.ekr.onnx_name], np.float64).reshape(self.CR, D)
+                                            * p2(_exps(self.ekr, F))[None, :]).astype(np.int64)) / pk
+        cv[:T] = sat(rs.bias_round(raw(self.v), _exps(self.v, F), self.bv, self.fv)) / pv
         yq = rs.bias_round(raw(self.q0), _exps(self.q0, F), self.bq, np.repeat(self.fq, HD))
         return yq.astype(np.float64).reshape(T, H, HD).transpose(1, 2, 0).copy()      # [H][HD][T]
 
@@ -1732,9 +1743,16 @@ def from_vit_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
     _require(list(y.shape) == [H, HD, T], node, f"qx must be [{H}][{HD}][{T}]")
     for t, w in ((q0, "q0"), (k0, "k0"), (v, "v"), (y, "qx")):
         _require(t.dma is None and t.host is None and not t.is_state, node, f"{w}: an int16 DMA tensor")
+    k8 = int(a.get("i8", 0)) != 0
+    if k8:                          # Piper's 8-bit encoder: int8 caches at their exponents (RowOpsKernel8's K_I8)
+        from . import platform_config
+        _require(platform_config.kernel_flag("rowops", "i8", False), node,
+                 "i8 = 1: the platform's row-ops unit has no int8 outputs (kernels.rowops.i8)")
+        _require(not rope and not int(a.get("query_major", 0)) and K == 1, node,
+                 "i8 = 1: without rope / query_major, the V cache not interleaved")
     for t, w in ((ck, "cache_k"), (cv, "cache_v")):
-        _require(t.is_state and not t.is_host and t.group_layout == (H, HD), node,
-                 f"{w} must be a DMA state stored group-major [{H}][{C}][{HD}]")
+        _require(t.is_state and not t.is_host and t.group_layout == (H, HD) and t.dma == ("i8" if k8 else None),
+                 node, f"{w} must be an {'int8' if k8 else 'int16'} DMA state stored group-major [{H}][{C}][{HD}]")
         _require(not t.exp_channels(F).any(), node, f"{w} holds raw integers (exponent 0)")
     _require(ck.group_kw == 1, node, "the K cache rows must not be interleaved")
     for t, w in ((qs, "qs"), (vs, "vs")):
@@ -1743,6 +1761,9 @@ def from_vit_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
     fq = np.asarray(_attr_ints(a, "q_exp", node, H), np.int64)
     fk = np.asarray(_attr_ints(a, "k_exp", node, H), np.int64)
     fv = np.asarray(_attr_ints(a, "v_exp", node, D), np.int64)
+    if k8 and ekr is not None:
+        er = np.rint(np.asarray(ekr.data, np.float64) * 2.0 ** F)
+        _require((np.abs(er) <= rs.I8_HI).all(), node, f"key_rows: int8 values (|raw| <= {rs.I8_HI})")
     bq, bk, bv = (_bias(ctx, tensors, node, i, D, w) for i, w in ((5, "bq"), (6, "bk"), (7, "bv")))
     qbx = kbx = cr = sr = sa = None
     if rope:
@@ -1798,7 +1819,8 @@ def from_vit_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
                              + ([ekr] if ekr is not None else []), output=y,
                              index=index, align_elems=align_elems, F=F, T=T, H=H, HD=HD, C=C, K=K,
                              pq_bc=pq_bc, pv_bc=pv_bc, fq=fq, fk=fk, fv=fv, bq=bq, bk=bk, bv=bv, q0=q0, k0=k0,
-                             v=v, ck=ck, cv=cv, qs=qs, vs=vs, pq=pq, pk=pk, pvb=pvb, pz=pz, ekr=ekr, CR=CR, **extra)
+                             v=v, ck=ck, cv=cv, qs=qs, vs=vs, pq=pq, pk=pk, pvb=pvb, pz=pz, ekr=ekr, CR=CR, k8=k8,
+                             **extra)
 
 
 VIT_OVERRIDES = {

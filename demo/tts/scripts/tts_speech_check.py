@@ -86,14 +86,14 @@ def main(argv=None) -> int:
         from piper_backend import PiperBackend
         project = os.path.abspath(args.project)
         summary, W, E = tb.load(project)
-        E_enc = json.load(open(os.path.join(summary["assets"], "exponents.json")))["encoder"]
+        E_enc, w8 = tb.enc_exponents(summary)
         # the host's twin of the board: the library's encoder is encoder_forward with the
         # project's options (its softmax on the unit, the row-ops unit's norms, the
         # relative-key band), as tts_host_emu.py and tts_board.py build it
         vs, ro, rel = (bool(summary.get(k, False)) for k in ("vsmx", "rowops", "rel"))
         ref = PiperBackend(None, os.path.join(project, "weights"),
                            encoder=tb.pv.library_encoder(tb.pv.encoder_weights(W), E_enc,
-                                                         vsmx_unit=vs, rowops_unit=ro, rel_kernel=rel),
+                                                         vsmx_unit=vs, rowops_unit=ro, rel_kernel=rel, w8=w8),
                            duration=lambda x, z: tb.pv.duration_predictor_seq(W, x, z))
         ref.load_host()
     report, ok = [], True
@@ -111,7 +111,8 @@ def main(argv=None) -> int:
         if ref is not None:
             job = ref.prepare_speech(SpeechRequest(model=ref.model_id, input=text, seed=i))
             ref.front_end(job)
-            want = np.concatenate([tb.pv.synthesize_chunked(W, E, zp, gate_q=bool(summary.get("gate_q", False)))
+            want = np.concatenate([tb.pv.synthesize_chunked(W, E, zp, gate_q=bool(summary.get("gate_q", False)),
+                                                            w8=w8)
                                    for zp in job.utterances])
             tb.write_wav(os.path.join(args.out, f"host_{i}.wav"), want)
             same = want.shape == pcm.shape and np.array_equal(want, pcm)
