@@ -1143,6 +1143,12 @@ def build_and_run(cg, workdir, timeout=600, cached=True, threads=None, min_elems
             with open(os.path.join(workdir, "expected", f"{t.c_name}.dat"), "wb") as f:
                 f.write(cg.generate_expected_dat(t))
 
+    # GCC 14's -Walloc-size (an error under -Werror) rejects malloc(0); older compilers
+    # accept it, so the check runs here for them
+    with open(os.path.join(src, "inference.c")) as f:
+        zero = [ln.strip() for ln in f if "malloc(0u" in ln]
+    if zero:
+        return 1, "COMPILE FAILED\nzero-size malloc in inference.c (GCC 14 -Walloc-size): " + zero[0]
     exe = os.path.join(workdir, "test_inference")
     cmd = [which_cc(), "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
            "-Wno-unused-function", "-Wno-error=parentheses",

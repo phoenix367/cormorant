@@ -683,8 +683,8 @@ class _SourceMixin:
             if any(t.group_layout and t.dma == "i8" for t in states):
                 lines.append(_STATE_SCATTER8_C)
 
-        if self._host_nodes:
-            n = self._host_stage_elems
+        n = self._host_stage_elems if self._host_nodes else 0
+        if n:                   # none when every host op reads and writes host memory
             lines.append("")
             lines.append(
                 "/* Cached staging arena shared by the host-CPU ops (they run one at a\n"
@@ -1985,13 +1985,12 @@ class _SourceMixin:
             alloc_lines.append("")
 
         if self._host_nodes:
-            alloc_lines.append("    /* Cached staging arena for the host-CPU ops */")
-            alloc_lines.append(
-                f"    s_host_stage = (Data_t *)malloc({self._host_stage_elems}u"
-                f" * INFERENCE_BYTES_PER_ELEM);"
-            )
-            alloc_lines.append("    if (!s_host_stage) { rc = -1; goto fail; }")
-            alloc_lines.append("")
+            n = self._host_stage_elems
+            if n:               # no malloc(0): GCC 14's -Walloc-size rejects it under -Werror
+                alloc_lines.append("    /* Cached staging arena for the host-CPU ops */")
+                alloc_lines.append(f"    s_host_stage = (Data_t *)malloc({n}u * INFERENCE_BYTES_PER_ELEM);")
+                alloc_lines.append("    if (!s_host_stage) { rc = -1; goto fail; }")
+                alloc_lines.append("")
             alloc_lines.append("    /* Host-op worker threads + lookup tables */")
             alloc_lines.append("    if (host_runtime_init() != 0) { rc = -1; goto fail; }")
             alloc_lines.append("")
@@ -2072,7 +2071,8 @@ class _SourceMixin:
             )
         if self._host_nodes:
             deinit_free.append("    host_runtime_deinit();")
-            deinit_free.append("    free(s_host_stage); s_host_stage = NULL;")
+            if self._host_stage_elems:
+                deinit_free.append("    free(s_host_stage); s_host_stage = NULL;")
         for t in self._graph.state_tensors:
             if t.is_host:
                 deinit_free.append(f"    free({t.c_name}); {t.c_name} = NULL;")
