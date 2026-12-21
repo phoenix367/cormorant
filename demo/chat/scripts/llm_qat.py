@@ -34,7 +34,16 @@ updated weights back), and --groups 2 trains every other layer in a step (half t
 gradients held).  The repository's .venv-export has a CPU torch (~17 s a step); a CUDA torch for
 the Pascal GPU is torch 2.14.0+cu126 (CUDA 13 dropped sm_61).
 
-usage: llm_qat.py ASSETS FORMATS.json OUT_DIR --train-text FILE [--steps 1000] [--head-a16]
+--a16 trains against the policy the 8-bit libraries run (`…+i8a16+i8r1+i8p16+i8o16`, INT8_PLAN
+§10.9 / §11; the formats of `llm_study.py formats --base <that policy>`): every linear's input
+int16 at its class's one exponent (the o input's: P.V's, min over channels of p - 8 + vc), the
+weights int8 as above, q / K / V int8 per head in [-127, 127] (rounded once), P int16 at 2^-14,
+the LM head W8A16.  The sink token is the formats' (`sink_token`: Gemma 3's <bos>; SmolLM2's
+older formats lack it: <|im_start|>), the texts tokenized without special tokens.  The frozen
+LM head is quantized once and applied in vocabulary chunks, the evaluation's logits in row
+chunks (Gemma 3's 262144 x 640 head: 0.67 GB a copy in fp32).
+
+usage: llm_qat.py ASSETS FORMATS.json OUT_DIR --train-text FILE [--steps 1000] [--head-a16 | --a16]
            [--topk 64 --optim adamw-cpu --groups 2 --seq 128 --accum 8]
 """
 import argparse
@@ -52,7 +61,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, AttentionInterface
 from transformers.models.llama.modeling_llama import repeat_kv
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask
 
-from int8_fq import fq_blocks, fq_static, rste, w_scale, wq_spec
+from int8_fq import fq_blocks, fq_static, rste, w_scale
 
 torch.set_num_threads(8)
 ap = argparse.ArgumentParser()
@@ -67,30 +76,51 @@ ap.add_argument("--lr", type=float, default=1e-5)
 ap.add_argument("--eval-every", type=int, default=250)
 ap.add_argument("--eval-windows", type=int, default=4)
 ap.add_argument("--head-a16", action="store_true")
+ap.add_argument("--a16", action="store_true",
+                help="the 8-bit libraries' policy (i8a16+i8r1+i8p16+i8o16): int16 linear inputs, int8 q / K / V, "
+                     "P int16; implies --head-a16")
 ap.add_argument("--topk", type=int, default=0, help="the teacher's top-K precomputed (0: the teacher live)")
 ap.add_argument("--topk-cache", default=None, help="--topk: a file to keep the teacher's top-K in (reused)")
 ap.add_argument("--optim", choices=["adamw", "adamw-cpu", "adafactor"], default="adamw")
 ap.add_argument("--groups", type=int, default=1,
                 help="train the layers in this many interleaved groups, one a step (gradient memory / groups)")
 a = ap.parse_args()
+a.head_a16 = a.head_a16 or a.a16
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 T = 1023
 tok = AutoTokenizer.from_pretrained(a.assets)
-SINK = tok.convert_tokens_to_ids("<|im_start|>")
-fmt = json.load(open(a.formats))["exponents"]    # "cls@l" -> int or [ints] (llm_study.py formats)
+FD = json.load(open(a.formats))
+fmt = FD["exponents"]                            # "cls@l" -> int or [ints] (llm_study.py formats)
+SINK = FD.get("sink_token")                      # the deployed sink (Gemma 3: <bos>)
+if SINK is None:                                 # SmolLM2's older formats: <|im_start|>
+    SINK = tok.convert_tokens_to_ids("<|im_start|>")
+W16_HI = 32639                                   # int8_spec.W16_HI: the W8A16 operand's bound
 
 
 def F8(cls, layer):
     return fmt[f"{cls}@{layer}"]
 
 
+def F16_IN(ci, li, cfg):
+    """--a16: a linear input class's one int16 exponent (llm_study Model.lin8: Ev(ci).min()); the
+    o input's is P.V's (Model.E "pv"): min over (head h, channel c) of p[h] - 8 + vc[g(h), c]."""
+    if ci != "pv":
+        return int(torch.tensor(F8(ci, li)).min())
+    if any(k.startswith("sh@") for k in fmt):
+        raise SystemExit("formats with kernel shifts (sh@): the o input's exponent is not modelled")
+    H, KV, HD = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    ph = torch.tensor(F8("p", li)).expand(H) - 8
+    vc = torch.tensor(F8("vc" if f"vc@{li}" in fmt else "v", li)).expand(KV * HD).reshape(KV, HD)
+    return int(min(int(ph[h]) + int(vc[h // (H // KV)].min()) for h in range(H)))
+
+
 def windows(path, n):
-    ids = tok(open(path).read())["input_ids"]
+    ids = tok(open(path).read(), add_special_tokens=False)["input_ids"]
     return [torch.tensor([[SINK] + ids[i * T:(i + 1) * T]]).to(DEV) for i in range(min(n, len(ids) // T))]
 
 
 test = windows(os.path.join(a.assets, "heldout_wikitext2_test.txt"), a.eval_windows)
-train_ids = torch.tensor(tok(open(a.train_text).read())["input_ids"])
+train_ids = torch.tensor(tok(open(a.train_text).read(), add_special_tokens=False)["input_ids"])
 
 
 class QLinFn(torch.autograd.Function):
@@ -115,10 +145,10 @@ STEP = [0]                # the optimizer step: the weights (and so their steps)
 
 
 class QLin(nn.Module):
-    def __init__(self, lin, f_in):
+    def __init__(self, lin, f_in, a16=False):
         super().__init__()
         self.weight = nn.Parameter(lin.weight.detach().clone())
-        self.f_in = f_in
+        self.f_in, self.a16 = f_in, a16           # a16: f_in is the int16 input's exponent
         self._s, self._at = None, -1
 
     def forward(self, x):
@@ -126,13 +156,46 @@ class QLin(nn.Module):
             with torch.no_grad():
                 self._s = w_scale(self.weight.detach())
             self._at = STEP[0]
-        return QLinFn.apply(fq_blocks(x, self.f_in), self.weight, self._s)
+        xq = fq_static(x, self.f_in, -W16_HI, W16_HI) if self.a16 else fq_blocks(x, self.f_in)
+        return QLinFn.apply(xq, self.weight, self._s)
+
+
+HEAD_CHUNK = 32768                         # vocabulary rows per piece of the frozen head
+
+
+class QHeadFn(torch.autograd.Function):
+    """y = x · (q s)^T with the frozen int8 head q [V, D] (int8) and its per-row steps s [V, 1],
+    in vocabulary pieces (no fp32 copy of the whole head); the gradient to x only."""
+
+    @staticmethod
+    def forward(ctx, x, q, s):
+        ctx.save_for_backward(q, s)
+        y = x.new_empty(*x.shape[:-1], q.shape[0])
+        for i in range(0, q.shape[0], HEAD_CHUNK):
+            y[..., i:i + HEAD_CHUNK] = x @ (q[i:i + HEAD_CHUNK].float() * s[i:i + HEAD_CHUNK]).t()
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        q, s = ctx.saved_tensors
+        gx = None
+        for i in range(0, q.shape[0], HEAD_CHUNK):
+            g = gy[..., i:i + HEAD_CHUNK] @ (q[i:i + HEAD_CHUNK].float() * s[i:i + HEAD_CHUNK])
+            gx = g if gx is None else gx + g
+        return gx, None, None
 
 
 class QHead(nn.Module):
+    """The LM head at 8 bits, frozen (tied to the embedding): wq_spec's int8 values, once."""
+
     def __init__(self, emb, f_in, a16):
         super().__init__()
-        self.emb, self.f_in, self.a16 = emb, f_in, a16
+        self.f_in, self.a16 = f_in, a16
+        with torch.no_grad():
+            W = emb.weight.detach()
+            s = w_scale(W)
+            self.register_buffer("q", torch.clamp(torch.round(W / s), -127, 127).to(torch.int8))
+            self.register_buffer("s", s)
 
     def forward(self, x):
         if self.a16:
@@ -140,7 +203,7 @@ class QHead(nn.Module):
             x = torch.clamp(rste(x / s), -32768, 32767) * s
         else:
             x = fq_blocks(x, self.f_in)
-        return F.linear(x, wq_spec(self.emb.weight))
+        return QHeadFn.apply(x, self.q, self.s)
 
 
 LAYER = {}
@@ -151,7 +214,7 @@ def spec_attention(module, query, key, value, attention_mask, scaling, dropout=0
     fq = torch.tensor(F8("q8", li), device=query.device, dtype=query.dtype).view(1, -1, 1, 1)
     fk = torch.tensor(F8("k8", li), device=query.device, dtype=query.dtype).view(1, -1, 1, 1)
     fv = torch.tensor(F8("vc8", li), device=query.device, dtype=query.dtype).view(1, -1, 1, 1)
-    q = fq_static(query, fq, -128, 127)
+    q = fq_static(query, fq, -127 if a.a16 else -128, 127)     # a16: rounded once (i8r1), [-127, 127]
     k = fq_static(key, fk, -127, 127)
     v = fq_static(value, fv, -127, 127)
     k = repeat_kv(k, module.num_key_value_groups)
@@ -159,7 +222,8 @@ def spec_attention(module, query, key, value, attention_mask, scaling, dropout=0
     w = (q @ k.transpose(2, 3)) * scaling
     if attention_mask is not None:
         w = w.masked_fill(~attention_mask, float("-inf")) if attention_mask.dtype == torch.bool else w + attention_mask
-    p = fq_blocks(torch.softmax(w.float(), -1), 6).to(query.dtype)
+    p = torch.softmax(w.float(), -1)
+    p = (fq_static(p, 14, 0, 32767) if a.a16 else fq_blocks(p, 6)).to(query.dtype)   # a16: i8p16
     return (p @ v).transpose(1, 2).contiguous(), p
 
 
@@ -169,10 +233,18 @@ ALL_MASK_ATTENTION_FUNCTIONS.register("spec8", eager_mask)
 
 def load(student):
     m = AutoModelForCausalLM.from_pretrained(a.assets, dtype=torch.float32)
+    if getattr(m.config, "final_logit_softcapping", None):
+        raise SystemExit("final_logit_softcapping: not modelled (the chunked logits skip it)")
     if student:
         for li, L in enumerate(m.model.layers):
             A, M = L.self_attn, L.mlp
             A.layer_idx = li
+            if a.a16:                             # int16 inputs at their classes' exponents
+                for nm, ci in (("q_proj", "x"), ("k_proj", "x"), ("v_proj", "x"), ("o_proj", "pv")):
+                    setattr(A, nm, QLin(getattr(A, nm), F16_IN(ci, li, m.config), a16=True))
+                for nm, ci in (("gate_proj", "x2"), ("up_proj", "x2"), ("down_proj", "a")):
+                    setattr(M, nm, QLin(getattr(M, nm), F16_IN(ci, li, m.config), a16=True))
+                continue
             for nm, ci in (("q_proj", "x"), ("k_proj", "x"), ("v_proj", "x"), ("o_proj", "pvb")):
                 f = F8(ci, li) - 8 if ci == "x" else F8(ci, li)
                 setattr(A, nm, QLin(getattr(A, nm), f))
@@ -196,6 +268,20 @@ def teach(x):
     return teacher(x, past_key_values=copy.deepcopy(sink), use_cache=True).logits[0]
 
 
+ROWS = 256                                 # logits rows per piece (a 1023-token window x 262144: 1 GB)
+
+
+def row_logits(m, x, fn):
+    """fn(logits piece, row offset) over a window's logits in pieces of ROWS rows (the hidden
+    states once, the head per piece); returns the pieces' results."""
+    h = m.model(x, past_key_values=copy.deepcopy(sink), use_cache=True).last_hidden_state[0]
+    return [fn(m.lm_head(h[i:i + ROWS]), i) for i in range(0, h.shape[0], ROWS)]
+
+
+def argmax_rows(m, x):
+    return torch.cat(row_logits(m, x, lambda lg, i: lg.argmax(-1)))
+
+
 ref_argmax = None
 topk = None
 if a.topk:                                          # the teacher's answers, then the GPU is the student's
@@ -207,7 +293,7 @@ if a.topk:                                          # the teacher's answers, the
         ref_argmax, topk = [r.to(DEV) for r in cached["ref_argmax"]], cached["topk"]
     else:
         with torch.no_grad():
-            ref_argmax = [teach(x[:, 1:])[:-1].argmax(-1) for x in test]
+            ref_argmax = [argmax_rows(teacher, x[:, 1:])[:-1] for x in test]
             topk = []
             for row in starts:
                 r = []
@@ -229,11 +315,16 @@ def evaluate():
     nll, cnt, agree = 0.0, 0, 0
     with torch.no_grad():
         for k, x in enumerate(test):
-            lg = student(x[:, 1:], past_key_values=copy.deepcopy(sink), use_cache=True).logits[0][:-1]
-            ref = ref_argmax[k] if ref_argmax is not None else teach(x[:, 1:])[:-1].argmax(-1)
-            nll += F.cross_entropy(lg, x[0, 2:], reduction="sum").item()
-            cnt += lg.shape[0]
-            agree += (lg.argmax(-1) == ref).sum().item()
+            ref = ref_argmax[k] if ref_argmax is not None else argmax_rows(teacher, x[:, 1:])[:-1]
+            n = x.shape[1] - 2                           # the predicted positions: x[0, 2:]
+
+            def score(lg, i, x=x, n=n, ref=ref):
+                lg = lg[:max(0, min(lg.shape[0], n - i))]
+                return (F.cross_entropy(lg, x[0, 2 + i:2 + i + lg.shape[0]], reduction="sum").item(),
+                        (lg.argmax(-1) == ref[i:i + lg.shape[0]]).sum().item())
+            for nl, ag in row_logits(student, x[:, 1:], score):
+                nll, agree = nll + nl, agree + ag
+            cnt += n
     student.train()
     return math.exp(nll / cnt), agree / cnt
 

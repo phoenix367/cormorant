@@ -1838,7 +1838,14 @@ def cmd_study(args):
     # float reference (always) + calibration
     fm = Model(W, cfg, None, cos_sin=cs)
     fm0 = Model(W, cfg, None, cos_sin=cs, base=fm)          # computes the position-0 sink
-    ref = run_policy("float", fm, prompts, held, None, max_new, log, eog=prof.eog)
+    if args.ref_assets:                                     # a fine-tuned model against the original
+        cfg_r, W_r = load_all(args.ref_assets)
+        log(f"  float reference: {args.ref_assets}")
+        ref = run_policy("float", Model(W_r, cfg_r, None, cos_sin=cs), prompts, held, None, max_new, log,
+                         eog=prof.eog)
+        del W_r
+    else:
+        ref = run_policy("float", fm, prompts, held, None, max_new, log, eog=prof.eog)
     ref_stats = ref["stats"]
     cal = {}
     for sink in (False, True):                              # per-channel calibration maxima
@@ -2222,6 +2229,10 @@ def main():
                     help="held-out windows of the context's length (default: the profile's, 3 x 1024 "
                          "tokens; at most what the held-out text holds — 12 for SmolLM2's)")
     ap.add_argument("--nogreedy", action="store_true", help="skip the policies' greedy generations")
+    ap.add_argument("--ref-assets", default=None,
+                    help="study: the float reference (its answers, log-probabilities, ppl) from this "
+                         "checkpoint, e.g. the original of a fine-tuned --assets; the formats and the "
+                         "sink stay --assets'")
     args = ap.parse_args()
     {"fetch": cmd_fetch, "validate": cmd_validate, "validate-arch": cmd_validate_arch, "study": cmd_study,
      "ablate": cmd_ablate, "formats": cmd_formats, "costs": cmd_costs}[args.cmd](args)

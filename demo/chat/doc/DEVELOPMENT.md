@@ -51,6 +51,9 @@ demo/chat/
 │   ├── llm_calibrate.py     — the study stage from pinned inputs: fetch, calibrate, check, study
 │   ├── llm_models.json      — pinned checkpoints / texts (SHA-256) and the expected formats hashes
 │   ├── requirements-study.txt — the .venv-export versions that reproduce those hashes
+│   ├── llm_qat.py, int8_fq.py — the 8-bit configuration's fine-tuning against its integer
+│   │                          specification (torch; INT8_PLAN §9.5, --a16 the libraries' policy)
+│   ├── llm_equalize.py      — q / k scaled per channel, exact in float (8-bit K caches; INT8_PLAN §11.11)
 │   ├── vlm_study.py         — SmolVLM-256M numeric study (vision encoder + image prompts, CHAT_PLAN §22)
 │   ├── vlm_project.py, vlm_sched_check.py, vlm_host_emu.py — SmolVLM entries, gate (sim == study), C on the host
 │   ├── vlm_template_fixture.py — tests/data/smolvlm_cases.json (template ids, image pixels; .venv-export)

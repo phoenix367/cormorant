@@ -3314,9 +3314,8 @@ every linear W8A16 on ConvKernel8, int8 K / V caches, P at 2^-14, o int16.
   fine-tuning: 0.018, §9.5): the answers keep float's facts (the capital, Jane Austen,
   17 + 25, the prime test) and leave its wording within about ten tokens; the word problem
   comes out right (6 apples, where float stops at 8); the sky's answer loses "Rayleigh".
-  Fine-tuning against the specification (`llm_qat.py`, §9.5) is the lever if that matters;
-  it is untried on Gemma (it wraps the transformers model, whose Gemma 3 blocks it would
-  inherit).
+  The library served since the evening is the equalized, fine-tuned checkpoint below (KL
+  0.028).
 
   Gates, all bit-exact: `llm_sched_check.py` (factual with a second turn, summarise,
   multi-turn, long-summary — 652 tokens through the sliding window), `llm_host_emu.py`
@@ -3339,6 +3338,91 @@ every linear W8A16 on ConvKernel8, int8 K / V caches, P at 2^-14, o int16.
   `/root/kv260_chat_i8/gemma_3_270m_it_weights`): "The capital of France is Paris." after
   the cold open, the word problem's 60 tokens in 3.4 s.  With it the 8-bit chat server
   serves all eight models of the int16 one.
+
+**Step 7, continued: Gemma 3's attention equalized and fine-tuned (2026-12-21).**  The
+post-training quantized Gemma's KL (0.073) is mostly its attention's:
+- **Where.**  The 8-bit policy with the attention at 16 bits (`…+i8a16+i8lin`: only the
+  linears W8A16) has KL 0.019 and top-1 0.946 / 0.936 (prompts / held-out).  So the int8
+  weights cost a quarter of the loss, and q / K / V rounded to int8 with one exponent per
+  head (`i8r1`) the rest.
+- **Why.**  After Gemma's q / k norms a few channels per head are much larger than the
+  rest.  On the calibration text the largest |k| channel is 2^3.1 times the median one on
+  average (2^5.0 in layer 11), |q|'s 2^2.0.  With one exponent per head, the typical key
+  channel keeps three bits fewer than int8's range.
+- **Equalization, `demo/chat/scripts/llm_equalize.py`.**  q·k is unchanged when channel c of
+  q is multiplied by α_c and channel c of k divided by it.  With α_c a power of two, equal on
+  RoPE's channel pairs (c, c + 128) and folded into the norms' scales (shared by the heads),
+  the float model is exactly the same: the logits on four calibration windows changed by 0.
+  α_c = 2^round(log2(max |k_c| / max |q_c|) / 2), from 2^−2 to 2^+4.  The typical key channel
+  then loses 2.1 bits (q 1.9), and the calibrated K cache exponents rise by up to 2.  The
+  tool writes the checkpoint in fp32; formats, fine-tuning and the library follow as for
+  any checkpoint.  It handles models with q / k norms (Gemma 3; Qwen3 by the same rule,
+  untried) and refuses the others.
+- **Fine-tuning, `llm_qat.py --a16`.**  The student now follows the policy the 8-bit
+  libraries run:
+  - every linear's input int16 at its class's one exponent; the o input's is P·V's, the
+    minimum over channels of p − 8 + vc;
+  - q / K / V int8 per head in [−127, 127], rounded once; P int16 at 2^−14;
+  - the LM head W8A16.
+
+  Changes for Gemma:
+  - the sink token comes from the formats (`sink_token`: Gemma's `<bos>`; SmolLM2's older
+    formats lack it and keep `<|im_start|>`), and the texts are tokenized without special
+    tokens;
+  - the frozen head is quantized once and applied in vocabulary pieces (262 144 × 640 is
+    0.67 GB a copy at fp32);
+  - the evaluation's logits are taken in row pieces.
+
+  2.28 GiB on the GTX 1050.  The SmolLM2 runs are unchanged (`--a16` off: the blocked `i8ob`
+  student).  1000 steps of top-64 KL to the float teacher on WikiText-2 train, 8 × 128 tokens
+  a step, AdamW on the CPU: about 4 s a step alone (65 min; 1 h 40 min with a study running
+  beside it), after 14–16 min for the teacher's top-64.
+- **Judged against the original float, `llm_study.py study --ref-assets`.**  This new option
+  takes the float reference (its answers, log-probabilities and ppl) from another
+  checkpoint.  The fine-tuned model's own float moved: ppl 35.47 against the original's
+  36.75, where SmolLM2-135M's stayed within 0.03 % (§9.5).  So its own float is not the
+  yardstick.
+
+| (`llm_study.py study`, the 8-bit policy, against the original float: ppl 36.748) | top-1 prompts / responses | top-1 held-out | KL held-out | ppl | identical |
+|---|---:|---:|---:|---:|---:|
+| int16 library (CHAT_PLAN §31) | 0.966 / — | 0.971 | 0.0063 | 37.037 | — |
+| post-training quantized (above) | 0.862 / 0.916 | 0.890 | 0.073 | 36.568 | 2 / 12 |
+| linears only at 8 bits (`i8lin`, an ablation) | 0.946 / 0.964 | 0.936 | 0.019 | 36.946 | 3 / 12 |
+| equalized | 0.889 / 0.945 | 0.902 | 0.044 | 37.027 | 3 / 12 |
+| fine-tuned | 0.880 / 0.919 | 0.910 | 0.051 | 34.510 | 3 / 12 |
+| **equalized, then fine-tuned** | **0.913 / 0.955** | **0.930** | **0.028** | **35.088** | **3 / 12** |
+
+- **Fine-tuning alone** helps mostly on its own training text: held-out top-1 0.890 → 0.910
+  and ppl below float's, but chat answers barely move (0.916 → 0.919).
+- **Equalization alone** helps the chat answers most (0.945).
+- **Both together** cut the KL 2.6× and are the best on every measure.  The ppl below float's
+  is WikiText-2 again (the training text's domain), not a better model.
+- **The answers** keep the facts: Paris, Jane Austen, 17 + 25 = 42, "Rayleigh scattering".
+  The prime test matches float for 71 of 128 tokens, and the word problem gets 6 apples,
+  where float stops at 8.
+
+The library (`generate_llm_project.py --assets <the checkpoint> --formats <its formats>
+--allow-name-mismatch`) is unchanged in size: a 307.1 MiB pool and 639 MB of weight files.
+Gates, all bit-exact:
+- `llm_sched_check.py`: the five conversations, 652 tokens through the sliding window;
+- `llm_host_emu.py`: 5 × 33 logits vectors, re-open identical;
+- the board (88c703d97c53): 5 × 33 with the R5 and then the A53 driving.
+
+`llm_lib_check.py`'s CMA rule fails as above (the page cache of the weights).  The timings
+are the post-training library's: decode 47.7 ms / token with the R5 driving (A53: 49.4),
+prefill 16 / 64 / 256 in 70 / 144 / 499 ms.
+
+Served since the evening of 2026-12-21, in place of the post-training library (same
+`llm_models` entry).  Through the API, greedy without the server's default penalties
+(`repetition_penalty` 1.0, `dry_multiplier` 0) gives the study's answers: 6 apples, the
+sky's bulleted Rayleigh answer.  With the defaults (1.1 and 0.8, even at temperature 0) the
+word problem comes out as 8 apples, as float's does.  The pipeline:
+1. `llm_equalize.py ASSETS EQ`;
+2. `llm_study.py formats --assets EQ --base <the 8-bit policy> --out F.json`;
+3. `llm_qat.py EQ F.json OUT --a16 --train-text wikitext2_train.txt --topk 64 --optim adamw-cpu
+   --seq 128 --accum 8`;
+4. `llm_study.py study --assets OUT --ref-assets ASSETS`;
+5. `llm_study.py formats --assets OUT ...`, and the library from OUT.
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 

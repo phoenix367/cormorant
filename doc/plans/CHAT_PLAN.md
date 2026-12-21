@@ -2989,6 +2989,9 @@ cases (`test_llm_arch.py`), the backend's fewer-rows case.
 **The 8-bit configuration** (2026-12-21, [INT8_PLAN](INT8_PLAN.md) §11.11 step 7, bitstream
 `88c703d97c53`): int8 weights and K / V caches, the attention prep on the host with int8
 caches (`LlmAttnPrep` `i8`).  Decode 47.7 ms / token (87.7 above), prefill 256 in 503 ms, a
-307 MiB pool (`cma_mb` 340); bit-exact on the board.  Post-training quantized: perplexity
-36.568 against float's 36.748, but the KL 12× the int16 library's — the answers keep the
-facts and leave float's wording sooner.
+307 MiB pool (`cma_mb` 340); bit-exact on the board.  Post-training quantized, the KL was 12×
+the int16 library's (0.073), mostly from the int8 K cache: a few key channels per head set
+its exponent.  The served checkpoint is equalized (`scripts/llm_equalize.py`: q and k scaled
+per channel by powers of two, folded into the q / k norms, the float model unchanged) and
+then fine-tuned against the 8-bit specification (`scripts/llm_qat.py --a16`).  KL 0.028,
+top-1 0.913 / 0.930 against the original float (INT8_PLAN §11.11 step 7).

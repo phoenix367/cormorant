@@ -382,9 +382,12 @@ stories15M's 8-bit library is there since 2026-12-21 (INT8_PLAN §11.11 step 7):
 token, `cma_mb` 40 and `weights_dir` `/root/kv260_chat_i8/stories15m_weights` in the
 `stories15m` block ([Stories](STORIES.md#the-8-bit-configuration)); Gemma 3's too: 47.7 ms per
 token, its `llm_models` entry with `project` `build/llm_project_gemma_3_270m_it_i8`,
-`weights_dir` `/root/kv260_chat_i8/gemma_3_270m_it_weights` and `cma_mb` 340 (the 8-bit
-formats from `llm_study.py formats --base pow2+sink+p12+xf5+vc6+a10+vsmx+rowops+hprep+i8a16+i8r1+i8p16+i8o16`,
-then the stories15M commands with its assets).  Piper's is there since
+`weights_dir` `/root/kv260_chat_i8/gemma_3_270m_it_weights` and `cma_mb` 340.  Its checkpoint
+is the original made ready for the int8 K cache and fine-tuned (INT8_PLAN §11.11 step 7):
+`scripts/llm_equalize.py`, the 8-bit formats from `llm_study.py formats --base
+pow2+sink+p12+xf5+vc6+a10+vsmx+rowops+hprep+i8a16+i8r1+i8p16+i8o16`, `scripts/llm_qat.py --a16`,
+the formats again on its result.  Then the stories15M commands with that checkpoint and
+`--allow-name-mismatch`.  Piper's is there since
 2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this server again;
 BERT-SQuAD's since the same day (step 5): 145 ms per 256-token window, the demo's 50 / 50
 spans through the server (`tests/board_gate.py --results
