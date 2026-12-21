@@ -90,6 +90,34 @@ int8 answers both images differently from the float model, from the first
 and the sixth token.  The FPGA's answers equal the float model's for their
 first 23 and 27 tokens.
 
+## The 8-bit configuration
+
+On the 8-bit bitstream (`88c703d97c53`, [INT8_PLAN](../../../doc/plans/INT8_PLAN.md)
+§11.11 step 6; [the server's 8-bit setup](DEPLOY.md#the-8-bit-configuration)) the library
+runs int8 weights: the text model as the 8-bit SmolLM2's, the vision encoder's linears with
+their input rounded into int8 blocks on load, int8 K / V caches.
+
+```bash
+cd demo/chat
+../../.venv-export/bin/python scripts/vlm_study.py formats --i8   # the 8-bit formats (~10 min)
+AXI_PLATFORM=kv260_i8 $PY scripts/vlm_sched_check.py --text       # simulation == study, bit for bit
+AXI_PLATFORM=kv260_i8 $PY scripts/generate_llm_project.py --model-name smolvlm-256m-instruct \
+    --driver-dirs "$DD" --out-dir build/llm_project_smolvlm_256m_i8   # the four 8-bit drivers
+AXI_PLATFORM=kv260_i8 $PY scripts/llm_board.py --project build/llm_project_smolvlm_256m_i8 \
+    --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/smolvlm_weights
+```
+
+| | int16 | 8-bit |
+|---|---:|---:|
+| one image (`llm_image`) | 1.61 s | 1.18 s |
+| decode | 20.8 tokens/s | 38.5 tokens/s |
+| prefill 256 tokens | 0.39 s | 0.33 s |
+| DMA pool (`cma_mb`) | 495 MiB (550) | 290 MiB (320) |
+
+The answers leave the float model's sooner than the int16 library's and invent more
+details: the text model's int8 weights are post-training quantized (the 8-bit SmolLM2
+libraries run fine-tuned checkpoints).
+
 ## Memory and other models
 
 The SmolVLM pool is 495 MiB (`cma_mb` 550 with the image buffer).  Under

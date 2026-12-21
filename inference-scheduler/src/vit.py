@@ -33,6 +33,14 @@ The graph (vlm_study.VisionModel's emulation, policy pow2+p12):
   xf  = VitLayerNorm(h, post)
   per K chunk k: xs_k = VitPixelShuffle(xf)[:, chunk], img_k = xs_k . Wc[chunk]
   img = VitSumDequant(img_*)         (K = D s^2 exceeds every kernel's bound)
+
+On the 8-bit platform (``i8``; platforms/kv260_i8.json, doc/plans/INT8_PLAN.md §11.11 step 6:
+vlm_study's policy pow2+p12+vgelu+vsmx+rowops+w8eb, VisionModel.attn_w8 / lin_w8) every linear
+is W8A16 on ConvKernel8 in P4's roles (src/matmul_conv8.py; with ``eb`` — the formats' w8eb — the
+inputs but the pixels rounded into int8 blocks on load, axi.numeric ablk), the K / V caches int8
+per head (VitAttnPrep ``i8``: k8 / vc8), the scores keys-major at the 16-bit policy's f_s from the
+int16 q image (LlmAttnScores ``i8``), the softmax unit's column mode with P at 2^-14 and P.V W8A16
+into the o projection's int16 input at one exponent (pv16) — Piper's and BERT's 8-bit encoder.
 """
 
 from __future__ import annotations
@@ -52,6 +60,7 @@ VP = "model.vision_model."
 IEMBED_DEFAULT = False  # rowops: the patch-embedding add on the unit too (the position table rounded once at
                         # 2^-RES_BITS as an int32 stream; vlm_study's policy ...+rowops+iembed, RPU_PLAN §3.1)
 CONN = "model.connector.modality_projection.proj.weight"
+P8 = 14                 # i8: P's exponent (int16, the W8A16 P.V's conv weights; vlm_study.P8)
 
 # Row pieces (VitFrontend ``pieces``, doc/plans/VLA_PLAN.md §4): the board's rates on the production
 # bitstream b4e63457057a, in µs per MAC (a linear's rows on either kernel) or per element (the row ops,
@@ -228,7 +237,7 @@ class VitFrontend(GraphBuilder):
                  qk_kw: Optional[int] = None, pv_kw: Optional[int] = None,
                  attn_split: int = 1, vsmx: bool = False, rowops: bool = False,
                  iembed: Optional[bool] = None, query_major: Optional[bool] = None,
-                 pieces=None):
+                 pieces=None, i8: bool = False):
         """``attn_split`` R > 1 splits every head's softmax and P.V by query
         rows into R parts (TACTICS_PLAN §4.4): the CPU can then start the
         next ConvKernel call between the parts (--plan's order search).
@@ -247,8 +256,25 @@ class VitFrontend(GraphBuilder):
         share of every linear, and the row ops of one piece run under the
         linears of the next; the attention reads q / k / v whole (in-place
         Concats) and its output by row views, its calls issued as a pipeline
-        too.  Same results."""
+        too.  Same results.
+        ``i8``: the 8-bit platform's encoder (the module docstring; needs vsmx and rowops, the
+        scores keys-major, no row pieces: ConvKernel8 runs every linear)."""
         self.cfg = cfg
+        self.i8 = bool(i8)
+        if self.i8:
+            if not (vsmx and rowops):
+                raise ValueError("i8: the 8-bit encoder needs vsmx and rowops")
+            if query_major or pieces or attn_split != 1:
+                raise ValueError("i8: the scores keys-major (src/attn8.py), no row pieces, no attention split")
+            query_major, pieces = False, False
+            for cls in ("k8", "vc8", "pv16"):
+                if f"{cls}@0" not in formats.exp:
+                    raise ValueError(f"i8: formats {formats.policy!r} have no {cls} (vlm_study.py formats --i8)")
+        # eb (the formats' w8eb, INT8_PLAN §11.11 step 3): the linears' int16 inputs rounded into
+        # int8 blocks of 32 on load (ConvKernel8 fmt b5 + b6), every one but the patch embedding's
+        self.eb = "w8eb" in formats.policy.split("+")
+        if self.eb and not self.i8:
+            raise ValueError(f"formats policy {formats.policy}: w8eb is an 8-bit (i8) policy")
         self.vsmx = bool(vsmx)
         # rowops (policy ...+rowops, doc/plans/HOSTOPS_PLAN.md §6): the residual stream
         # as the int32 DMA tensor at 2^-RES_BITS, the residual adds and LayerNorms on
@@ -280,7 +306,9 @@ class VitFrontend(GraphBuilder):
         self.conn_k = int(conn_k)
         C = cfg.N
         if pv_kw is None:
-            pv_kw = next(k for k in (4, 2, 1) if C % (16 * k) == 0)
+            pv_kw = 1 if self.i8 else next(k for k in (4, 2, 1) if C % (16 * k) == 0)
+        if self.i8 and pv_kw != 1:
+            raise ValueError("i8: ConvKernel8's P.V reads the V cache rows as they are (pv_kw = 1)")
         self.pv_kw = int(pv_kw)
         self.qk_kw = qk_kw
         if (cfg.D * cfg.scale ** 2) % self.conn_k:
@@ -301,6 +329,13 @@ class VitFrontend(GraphBuilder):
         """A residual-stream tensor [N][D] (or ``rows`` of it): with rowops the int32
         DMA tensor, else float32 host."""
         return self._residual(name, self.cfg.N if rows is None else rows, self.cfg.D, self.rowops)
+
+    def _mm(self, x, wname, W, T, y, exp, name):
+        """A linear (GraphBuilder._matmul); ``eb``: its input rounded into int8 blocks on load."""
+        out = self._matmul(x, wname, W, T, y, exp, name)
+        if self.eb:
+            self._meta["ablk"].append(out)
+        return out
 
     def _vec(self, name, arr):
         return self._init(name, np.asarray(arr, np.float32).reshape(-1))
@@ -345,8 +380,9 @@ class VitFrontend(GraphBuilder):
                         raise ValueError(f"rowops: the {key} exponents of layer {li} exceed 2^-{RES_BITS} "
                                          f"(max {int(fd.max())}): the residual add would not be exact")
         # the K / V caches: raw integers, one pair for every layer
-        kc = self._t("vit.k", [N, D], exp=0, state=True)
-        vc = self._t("vit.v", [N, D], exp=0, state=True)
+        i8d = dict(dma="i8") if self.i8 else {}               # i8: int8 caches, raw integers
+        kc = self._t("vit.k", [N, D], exp=0, state=True, **i8d)
+        vc = self._t("vit.v", [N, D], exp=0, state=True, **i8d)
         self._meta["layout"][kc] = [H, HD]
         self._meta["layout"][vc] = [H, HD] + ([self.pv_kw] if self.pv_kw > 1 else [])
         self._init(kc, np.zeros((N, D), np.float32))
@@ -360,7 +396,7 @@ class VitFrontend(GraphBuilder):
             vs = self._t("vision.ro.vs", [N, D], exp=0, state=True)
             self._init(qs, np.zeros((N, D), np.float32))
             self._init(vs, np.zeros((N, D), np.float32))
-            prep_extra, prep_attrs = [qs, vs], dict(rowops=1)
+            prep_extra, prep_attrs = [qs, vs], dict(rowops=1) | (dict(i8=1) if self.i8 else {})
             if self.query_major:
                 prep_attrs["query_major"] = 1
         common = dict(num_heads=H, num_kv_heads=H, head_dim=HD, key_quantum=16 * self.pv_kw)
@@ -369,22 +405,22 @@ class VitFrontend(GraphBuilder):
             e = f"vision.l{li}"
             x = self._ln(h, li, "ln1", f"{e}.x", fm.get("x", li, D), lw + "layer_norm1.weight",
                          lw + "layer_norm1.bias")
-            q0 = self._matmul(x, f"w.v.l{li}.q", W[lw + "self_attn.q_proj.weight"].T, N, f"{e}.q0",
+            q0 = self._mm(x, f"w.v.l{li}.q", W[lw + "self_attn.q_proj.weight"].T, N, f"{e}.q0",
                               fm.get("q0", li, D), f"{e}.q_proj")
-            k0 = self._matmul(x, f"w.v.l{li}.k", W[lw + "self_attn.k_proj.weight"].T, N, f"{e}.k0",
+            k0 = self._mm(x, f"w.v.l{li}.k", W[lw + "self_attn.k_proj.weight"].T, N, f"{e}.k0",
                               fm.get("k0", li, D), f"{e}.k_proj")
-            v0 = self._matmul(x, f"w.v.l{li}.v", W[lw + "self_attn.v_proj.weight"].T, N, f"{e}.v",
+            v0 = self._mm(x, f"w.v.l{li}.v", W[lw + "self_attn.v_proj.weight"].T, N, f"{e}.v",
                               fm.get("v", li, D), f"{e}.v_proj")
             pv = self._attention(li, e, lw, q0, k0, v0, kc, vc, kw, prep_extra, prep_attrs,
                                  common)
-            ov = self._matmul(pv, f"w.v.l{li}.o", W[lw + "self_attn.out_proj.weight"].T, N, f"{e}.o",
+            ov = self._mm(pv, f"w.v.l{li}.o", W[lw + "self_attn.out_proj.weight"].T, N, f"{e}.o",
                               fm.get("o", li, D), f"{e}.o_proj")
             h1 = self._res(f"{e}.h1")
             self._node("VitResAdd", [h, ov, self._vec(f"v.l{li}.bo", W[lw + "self_attn.out_proj.bias"])],
                        [h1], f"{e}.res_attn", domain=LLM_DOMAIN)
             x2 = self._ln(h1, li, "ln2", f"{e}.x2", fm.get("x2", li, D), lw + "layer_norm2.weight",
                           lw + "layer_norm2.bias")
-            fv = self._matmul(x2, f"w.v.l{li}.f1", W[lw + "mlp.fc1.weight"].T, N, f"{e}.f",
+            fv = self._mm(x2, f"w.v.l{li}.f1", W[lw + "mlp.fc1.weight"].T, N, f"{e}.f",
                               fm.get("f", li, c.FF), f"{e}.fc1")
             a = self._t(f"{e}.a", [N, c.FF], exp=fm.get("a", li, c.FF))
             b1 = self._vec(f"v.l{li}.b1", W[lw + "mlp.fc1.bias"])
@@ -392,7 +428,7 @@ class VitFrontend(GraphBuilder):
             extra = [] if vop is None else [self._vec(f"v.l{li}.gelu_ba", vop[0]),
                                             self._vec(f"v.l{li}.gelu_sc", vop[1])]
             self._node("VitGelu", [fv, b1] + extra, [a], f"{e}.gelu", domain=LLM_DOMAIN)
-            d = self._matmul(a, f"w.v.l{li}.f2", W[lw + "mlp.fc2.weight"].T, N, f"{e}.d",
+            d = self._mm(a, f"w.v.l{li}.f2", W[lw + "mlp.fc2.weight"].T, N, f"{e}.d",
                              fm.get("d", li, D), f"{e}.fc2")
             h2 = self._res(f"{e}.h2")
             self._node("VitResAdd", [h1, d, self._vec(f"v.l{li}.b2", W[lw + "mlp.fc2.bias"])], [h2],
@@ -411,7 +447,7 @@ class VitFrontend(GraphBuilder):
             xs = self._t(f"vision.xs{i}", [c.n_img, self.conn_k], exp=fxs[k0:k0 + self.conn_k])
             self._node("VitPixelShuffle", [xf], [xs], f"vision.shuffle{i}", domain=LLM_DOMAIN,
                        scale=c.scale, col0=k0, **(dict(rowops=1) if self.rowops else {}))
-            parts.append(self._matmul(xs, f"w.v.conn.{i}", Wc[k0:k0 + self.conn_k], c.n_img,
+            parts.append(self._mm(xs, f"w.v.conn.{i}", Wc[k0:k0 + self.conn_k], c.n_img,
                                       f"vision.img{i}", fm.get("img", L, c.Dt), f"vision.connector{i}"))
         if not self.rowops:
             img = (self._t("vision.image", [c.n_img, c.Dt], host="f32") if output else
@@ -568,6 +604,8 @@ class VitFrontend(GraphBuilder):
         N, D, H, HD = c.N, c.D, c.H, c.HD
         fq, fk, fp = fm.get("q", li, H), fm.get("k", li, H), fm.get("p", li, H)
         fs = score_exp(fq, fk, H)
+        if self.i8:
+            return self._attention8(li, e, lw, q0, k0, v0, kc, vc, prep_extra, prep_attrs, common, fq, fs)
         qx = self._t(f"{e}.qx", [H, HD, N], exp=0)
         self._node("VitAttnPrep", [q0, k0, v0, kc, vc,
                                    self._vec(f"v.l{li}.bq", W[lw + "self_attn.q_proj.bias"]),
@@ -634,12 +672,54 @@ class VitFrontend(GraphBuilder):
                        head_dim=HD, row_splits=R)
         return pv
 
+    def _attention8(self, li, e, lw, q0, k0, v0, kc, vc, prep_extra, prep_attrs, common, fq, fs):
+        """``i8``: layer ``li``'s attention on the 8-bit kernels (vlm_study.VisionModel.attn_w8):
+        the prep writes q int16 at f_q and the caches int8 at k8 / vc8 per head; per head q.K^T
+        (ConvKernel8, W8A16) at f_s, the softmax unit's column mode (P at 2^-14), P.V (W8A16)
+        at pv16 through the y channel pattern into the merged pv."""
+        c, fm, W = self.cfg, self.fmt, self.W
+        N, H, HD = c.N, c.H, c.HD
+        fk8 = [int(v) for v in fm.get("k8", li, H)]
+        fv8 = [int(v) for v in fm.get("vc8", li, H)]
+        fo = int(fm.get("pv16", li, 1)[0])
+        qx = self._t(f"{e}.qx", [H, HD, N], exp=0)
+        self._node("VitAttnPrep", [q0, k0, v0, kc, vc,
+                                   self._vec(f"v.l{li}.bq", W[lw + "self_attn.q_proj.bias"]),
+                                   self._vec(f"v.l{li}.bk", W[lw + "self_attn.k_proj.bias"]),
+                                   self._vec(f"v.l{li}.bv", W[lw + "self_attn.v_proj.bias"])] + prep_extra,
+                   [qx], f"{e}.attn_prep", domain=LLM_DOMAIN, num_heads=H, head_dim=HD,
+                   qk_kw=1, q_exp=[int(v) for v in fq], k_exp=fk8,
+                   v_exp=[int(v) for v in np.repeat(fv8, HD)], **prep_attrs)
+        s = [self._t(f"{e}.s{g}", [N, N], exp=0) for g in range(H)]
+        p = [self._t(f"{e}.p{g}", [N, N], exp=0) for g in range(H)]
+        o = [self._t(f"{e}.o{g}", [N, HD], exp=fo) for g in range(H)]
+
+        def qk(g):
+            self._node("LlmAttnScores", [kc, qx], [s[g]], f"{e}.qk{g}", domain=LLM_DOMAIN, group=g, qk_kw=1,
+                       i8=1, q_exp=[int(fq[g])], k8_exp=fk8[g], s_exp=[int(fs[g])], **common)
+
+        def softmax(g):
+            self._node("VitAttnSoftmax", [s[g]], [p[g]], f"{e}.softmax{g}", domain=LLM_DOMAIN,
+                       head_dim=HD, s_exp=[int(fs[g])], p_exp=[P8], vsmx=1)
+
+        def pv_(g):
+            self._node("LlmAttnPV", [p[g], vc], [o[g]], f"{e}.pv{g}", domain=LLM_DOMAIN, group=g, i8=1,
+                       p_exp=P8, v8_exp=fv8[g], o_exp=fo, **common)
+        stage = {"qk": qk, "softmax": softmax, "pv": pv_}
+        for st, g in group_order(H, "ahead2"):
+            stage[st](g)
+        pv = self._t(f"{e}.pv", [N, c.D], exp=fo)
+        self._node("LlmAttnMerge", o, [pv], f"{e}.attn_merge", domain=LLM_DOMAIN,
+                   num_heads=H, num_kv_heads=H, head_dim=HD)
+        return pv
+
     def _model(self, inputs, outputs):
         c = self.cfg
         return self._make_model(f"{self.name}_vision", inputs, outputs,
                                 {"entry": "vision", "model": self.name, "layers": c.L, "hidden": c.D,
                                  "heads": c.H, "head_dim": c.HD, "patch": c.P, "image": c.S,
-                                 "image_tokens": c.n_img, "pv_kw": self.pv_kw})
+                                 "image_tokens": c.n_img, "pv_kw": self.pv_kw,
+                                 **({"i8": True, "eb": self.eb} if self.i8 else {})})
 
 
 __all__ = ("VitConfig", "VisionFormats", "VitFrontend", "default_pieces", "patch_weight", "patch_bias_table",

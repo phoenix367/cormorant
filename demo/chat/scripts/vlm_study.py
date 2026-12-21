@@ -57,11 +57,20 @@ image rows injected at the <image> positions.  Exponents come from float
 calibration runs over separate images (and the WikiText-2 calibration text
 for the text model), MARGIN one bit of headroom.
 
+The 8-bit platform's library (doc/plans/INT8_PLAN.md §11.11 step 6): the vision
+modifiers +w8 (every linear W8A16 on ConvKernel8: int8 weights per output column,
+the int16 input at one exponent) and +w8eb (the inputs but the pixels rounded into
+int8 blocks of 32 on load) with the 8-bit attention (int8 K / V caches per head,
+keys-major scores, P at 2^-14, P.V into one exponent: VisionModel.attn_w8);
+VISION_W8 / TEXT_W8 the library's policies, `formats --i8` their formats files
+(w8_vformats over the I8Cal calibration).
+
 Usage (.venv-export + Pillow):
   PY=.venv-export/bin/python
   $PY demo/chat/scripts/vlm_study.py fetch       # checkpoint (pinned revision) + COCO images
   $PY demo/chat/scripts/vlm_study.py validate    # preprocessing, prompt ids, features, logits vs transformers
   $PY demo/chat/scripts/vlm_study.py study [--quick] [--combos ...]
+  $PY demo/chat/scripts/vlm_study.py formats [--i8]   # the shipped (8-bit library's) formats files
 
 Assets (not in git): demo/chat/assets/smolvlm-256m-instruct/ (Hugging Face
 checkpoint, plus the WikiText-2 texts of llm_study.py fetch) and
@@ -332,6 +341,7 @@ class VisionModel(ls.Model):
     """numpy vision encoder + connector (pol None: float64 reference).  Reuses
     llm_study.Model's primitives (E / host / kmm / fmm / softmax / resadd) with
     the vision tensor classes; layer index L holds the post-LN and connector."""
+    w8 = w8eb = False       # the 8-bit library's modes (__init__; subclasses with their own init keep them off)
 
     def __init__(self, Wv, KW, vc, scale, pol=None, fmt=None, record_ch=False):
         self.cfg = vc
@@ -356,6 +366,8 @@ class VisionModel(ls.Model):
         self.i8_attn = self.i8 and self.pol.get("i8_attn", True)
         self.i8_oblk = self.i8 and bool(self.pol.get("i8_oblk"))
         self.i8cal = None                                  # an llm_study.I8Cal (vision_i8cal)
+        self.w8 = self.i8 and bool(self.pol.get("w8"))     # the 8-bit library (W8_MODS)
+        self.w8eb = self.w8 and bool(self.pol.get("w8_eb"))
         g = lambda n: Wv[n].astype(np.float64)
         self.ln1 = [(g(f"{LV}{l}.layer_norm1.weight"), g(f"{LV}{l}.layer_norm1.bias")) for l in range(vc.L)]
         self.ln2 = [(g(f"{LV}{l}.layer_norm2.weight"), g(f"{LV}{l}.layer_norm2.bias")) for l in range(vc.L)]
@@ -366,6 +378,8 @@ class VisionModel(ls.Model):
         self.b0 = patch_bias_table(Wv)
         self.w = {k: self._enc(Wk, k[0], k[1], *self._io(k[1])) for k, Wk in KW.items()}
         self.conn_k = CONN_K
+        self.wc = KW[(vc.L, "c")]          # w8: the connector's K chunks encoded each on its own
+        self.wc8 = {}
 
     def _enc(self, Wt, l, key, ci, co):
         qw = self.pol.get("qweights")                     # ablation: only these weights rounded
@@ -387,9 +401,41 @@ class VisionModel(ls.Model):
         ci, co = self._io(key)
         if not self.q:
             return self.fmm(x, self.w[(l, key)], co, l)
+        if self.w8:
+            return self.lin_w8(x, l, key, ci, co)
         if self.i8:
             return self.pe8(x) if ci == "pix" else self.lin8(x, l, key, ci, co)
         return self.kmm(x * p2v(self.Ev(ci, l, x.shape[1])), self.w[(l, key)], self.E(co, l), 8, co, l)
+
+    def w8_exp(self, ci, l, K):
+        """The one exponent of a W8A16 input class (pv: P.V's output, pv16; pix: 0)."""
+        if ci == "pix":
+            return 0
+        e = np.asarray(self.E("pv16", l) if ci == "pv" else self.Ev(ci, l, K), np.int64).reshape(-1)
+        if not (e == e[0]).all():
+            raise ValueError(f"W8A16 input {ci}@{l}: one exponent, not {sorted(set(e.tolist()))}")
+        return int(e[0])
+
+    def mm_w8(self, x, e, wq, fw, blk):
+        """ConvKernel8's linear in P4's roles (inference-scheduler/src/matmul_conv8.py): x the
+        int16 input at 2^-e (its producer's grid: no second rounding), int8 weights per output
+        column; W8A16 (int8_spec.matmul_w8a16, the operand rule) or, ``blk``, the input rounded
+        into int8 blocks of 32 on load (matmul_w16blk) -> the accumulator (acc, its exponents)."""
+        s8 = ls.i8spec()
+        x16 = np.rint(x * p2(e))
+        if not np.array_equal(x16, x * p2(e)):
+            raise ValueError(f"W8A16 input not on its 2^-{e} grid")
+        x16 = x16.astype(np.int64)
+        if blk:
+            return s8.matmul_w16blk(x16, e, wq, fw, acc_bits=63)
+        return s8.matmul_w8a16(x16, e, wq, fw, acc_bits=63, clamp=True)
+
+    def lin_w8(self, x, l, key, ci, co):
+        """A linear of the 8-bit library (w8): mm_w8 (w8eb: blocked on load, not the pixels),
+        rne + saturation to int16 at co's exponents."""
+        wq, fw = self.w[(l, key)]
+        acc, g = self.mm_w8(x, self.w8_exp(ci, l, wq.shape[0]), wq, fw, self.w8eb and ci != "pix")
+        return self.out16(acc, g, co, l)
 
     def pe8(self, x):
         """The patch embedding on the 8-bit kernels: the uint8 pixels as a static int8 tensor
@@ -477,8 +523,49 @@ class VisionModel(ls.Model):
             return yv
         return self.host(x0 + b, cls, l, e)
 
+    def attn_w8(self, q0, k0, v0, l):
+        """Layer l's attention in the 8-bit library (w8; the scheduler's VitAttnPrep i8 +
+        LlmAttnScores / VitAttnSoftmax vsmx / LlmAttnPV i8 over the static keys, Piper's and
+        BERT's 8-bit encoder): the row-ops unit's bias adds (rowops_spec.bias_round) write q
+        int16 at f_q per head and the K / V caches int8 at k8 / vc8 per head (sat8); per head
+        the scores q.K^T rne at f_s = f_q + f_k - 8 (the 16-bit policy's), the softmax unit
+        over all keys with P at 2^-14, P.V W8A16 (P int16, V int8) rne at pv16 -> [N][D]."""
+        vc = self.cfg
+        s8, ro, sm = ls.i8spec(), ls.rowops(), ls.vsmx()
+        N, H, HD, D = q0.shape[0], vc.H, vc.HD, vc.D
+        fq, fk = self.Eh("q", l, H).astype(np.int64), self.Eh("k", l, H).astype(np.int64)
+        fs = fq + fk - 8
+        fk8 = self.Eh("k8", l, H)
+        fv8 = self.Eh("vc8", l, H)
+        fo = int(self.E("pv16", l))
+
+        def prep(t, cls, key, fout, sat):
+            fx = np.broadcast_to(np.asarray(self.Ev(cls, l, D), np.int64), (D,))
+            y = ro.bias_round(np.rint(t * p2(fx)[None, :]).astype(np.int64), fx, self.b[(l, key)],
+                              np.repeat(fout, HD))
+            return np.clip(y, -127, 127) if sat else y
+        qr = prep(q0, "q0", "q", fq, False)
+        kr = prep(k0, "k0", "k", fk8, True)
+        vr = prep(v0, "v", "v", fv8, True)
+        out = np.empty((N, D))
+        for h in range(H):
+            sl = slice(h * HD, (h + 1) * HD)
+            sc = np.clip(s8.rne_shr(qr[:, sl] @ kr[:, sl].T, int(fq[h] + fk8[h] - fs[h])), ls.I16_LO, ls.I16_HI)
+            self.stats.add("s", l, float(np.abs(sc).max()) * 2.0 ** -int(fs[h]),
+                           int(((sc == ls.I16_LO) | (sc == ls.I16_HI)).sum()), sc.size)
+            cm, cs = sm.scale_regs(int(fs[h]), 1.0 / math.sqrt(HD))
+            p = sm.softmax_raw(sc, N, cm, cs, P8)
+            acc, g = s8.matmul_w8a16(p, P8, vr[:, sl], np.full(HD, int(fv8[h])), acc_bits=63, clamp=True)
+            r = s8.requant(acc, g[None, :], fo, ls.I16_LO, ls.I16_HI)
+            self.stats.add("pv16", l, float(np.abs(r).max()) * 2.0 ** -fo,
+                           int(((r == ls.I16_LO) | (r == ls.I16_HI)).sum()), r.size)
+            out[:, sl] = r / 2.0 ** fo
+        return out
+
     def attn(self, q0, k0, v0, l):
         vc = self.cfg
+        if self.w8:
+            return self.attn_w8(q0, k0, v0, l)
         N, H, HD = q0.shape[0], vc.H, vc.HD
         mask = np.ones((N, N), bool)
         out = np.empty((N, vc.D))
@@ -551,6 +638,14 @@ class VisionModel(ls.Model):
             b = min(K, a + self.conn_k)
             if not self.q:
                 parts.append(self.fmm(xs[:, a:b], self.w[(L, "c")][a:b], "img", L))
+                continue
+            if self.w8:                             # W8A16 (w8eb: blocked on load) per K chunk
+                # each chunk a MatMul of its own: its int8 weights per column over the chunk's rows
+                if (a, b) not in self.wc8:
+                    self.wc8[(a, b)] = self._enc(self.wc[a:b], L, "c", "xs", "img")
+                wq, fw = self.wc8[(a, b)]
+                acc, g = self.mm_w8(xs[:, a:b], self.w8_exp("xs", L, K), wq, fw, self.w8eb)
+                parts.append(self.out16(acc, g, "img", L))
                 continue
             if self.i8:                             # int8 blocks from the post-LN's fine int16 grid
                 s8 = ls.i8spec()
@@ -745,12 +840,53 @@ VISION_VOP = "pow2+p12+vgelu"         # its formats, GELU on VectorOPKernel's ac
 # 8-bit kernels (int8 weights per output channel, blocked int8 inputs, the 8-bit attention), i8lin
 # the attention at 16 bits, i8ob the o input blocked — e.g. "pow2+p12+vgelu+vsmx+rowops+i8ob"
 VMODS = ("i8", "i8lin", "i8ob")
+# The 8-bit library's vision encoder (doc/plans/INT8_PLAN.md §11.11 step 6; src/vit.py ``i8``),
+# after a VPOLICIES name: w8 every linear W8A16 on ConvKernel8 (the int16 input at its class's one
+# exponent, int8 weights per output column) and the attention of Piper's / BERT's 8-bit encoder
+# (VisionModel.attn_w8); w8eb as w8 with the linears' inputs rounded into int8 blocks of 32 on load
+# (int8_spec.matmul_w16blk; not the patch embedding's pixels) — e.g. "pow2+p12+vgelu+vsmx+rowops+w8eb"
+W8_MODS = {"w8": dict(i8=True, w8=True), "w8eb": dict(i8=True, w8=True, w8_eb=True)}
+VISION_W8 = "pow2+p12+vgelu+vsmx+rowops+w8eb"        # the 8-bit library's vision policy
+TEXT_W8 = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16"   # its text policy (llm_project I8_FLAGS)
+P8 = 14                                               # w8: P's exponent (int16, P.V's W8A16 weights)
 
 
 def vpolicy_spec(name):
     """The vision policy dict of ``name``: a VPOLICIES entry, or the longest VPOLICIES prefix
-    followed by VMODS (llm_study.spec_with_mods)."""
+    followed by VMODS (llm_study.spec_with_mods), or by one W8_MODS modifier."""
+    parts = name.split("+")
+    if name not in VPOLICIES and parts[-1] in W8_MODS:
+        base = vpolicy_spec("+".join(parts[:-1]))
+        if not base or base.get("i8"):
+            raise KeyError(f"policy {name!r}: {parts[-1]} follows a 16-bit policy")
+        return dict(base, **W8_MODS[parts[-1]])
     return ls.spec_with_mods(VPOLICIES, name, VMODS)
+
+
+def w8_vformats(fmt, i8f, vc, Wv):
+    """The 8-bit library's vision formats (policy ...+w8 / +w8eb) from the 16-bit policy's
+    ``fmt`` and the 8-bit calibration's ``i8f`` (vision_i8cal): every linear's input at one
+    exponent — the LayerNorm outputs x / x2, the post-LN's xf and the connector's xs at
+    I8Cal's E8 + 8 (no int16 weights to fit), GELU's a at 2^-8 where VectorOPKernel's
+    activation unit computes it (vop_gelu_ok), else at I8Cal's; the int8 K / V caches'
+    exponents per head (k8 / vc8, I8Cal's least-error); P.V's output at one exponent per layer
+    (pv16: the coarsest of the 16-bit P.V exponents, o_proj's W8A16 input)."""
+    L, H, HD, D = vc.L, vc.H, vc.HD, vc.D
+    out = dict(fmt)
+    for l in range(L):
+        for cls in ("x", "x2"):
+            out[(cls, l)] = int(np.asarray(i8f[(cls, l)]).reshape(-1)[0])
+        b1 = Wv[f"{LV}{l}.mlp.fc1.bias"].astype(np.float64)
+        out[("a", l)] = 8 if vop_gelu_ok(np.asarray(fmt[("f", l)]), 8, b1) else \
+            int(np.asarray(i8f[("a", l)]).reshape(-1)[0])
+        out[("k8", l)] = np.asarray(i8f[("k8", l)], np.int64).reshape(H)
+        out[("vc8", l)] = np.asarray(i8f[("vc8", l)], np.int64).reshape(H)
+        fp = np.broadcast_to(np.asarray(fmt[("p", l)], np.int64), (H,))
+        fvc = np.broadcast_to(np.asarray(fmt[("vc", l)], np.int64), (D,)).reshape(H, HD)
+        out[("pv16", l)] = int((fp[:, None] + fvc - 8).min())
+    out[("xf", L)] = int(np.asarray(i8f[("xf", L)]).reshape(-1)[0])
+    out[("xs", L)] = int(np.asarray(i8f[("xs", L)]).reshape(-1)[0])
+    return {k: ls._vec_or_scalar(v) for k, v in out.items()}
 
 
 def vision_i8cal(Wv, KW, vc, scale, vch, images):
@@ -916,11 +1052,15 @@ def cmd_formats(args):
     tok = ls.Tok(assets)
     _evals, calib, pix, ctext_ids, _held = build_data(assets, tok, True)
     cs = ls.rope_tables(tc, 2 * ls.CTX)
-    tpol, vpol = ls.POLICIES[TEXT_FORMATS], VPOLICIES[VISION_SHIPPED]
-    tf, tf0, vch, tcal, _ = calibrate(tc, vc, scale, Wt, Wv, KW, tok, calib, pix, ctext_ids, cs,
-                                      sinks=(bool(tpol.get("sink")),))
+    i8 = bool(getattr(args, "i8", False))
+    tname, vname = (TEXT_W8, VISION_W8) if i8 else (TEXT_FORMATS, VISION_SHIPPED)
+    tpol, vpol = ls.policy_spec(tname), vpolicy_spec(vname)
+    tf, tf0, vch, tcal, i8fmt = calibrate(tc, vc, scale, Wt, Wv, KW, tok, calib, pix, ctext_ids, cs,
+                                          sinks=(bool(tpol.get("sink")),), i8=i8)
     tfmt = ls.make_formats(tpol, tcal[bool(tpol.get("sink"))], Wt, tc)
-    out = formats_json(tfmt, tpol, TEXT_FORMATS)
+    if i8:                                  # the 8-bit classes (I8Cal) in the same table
+        tfmt.update(i8fmt["text"])
+    out = formats_json(tfmt, tpol, tname)
     m = TextModel(Wt, tc, tpol, tfmt, cos_sin=cs, sink_model=tf0)
     sq = ls.Seq(tc, 1)
     m._write_sink(sq, BOS)
@@ -929,12 +1069,14 @@ def cmd_formats(args):
                          for l in range(tc.L)]
     out["sink_v_raw"] = [np.rint(sq.v[l][:, 0] * p2v(m.Ev("vc", l, tc.KV * tc.HD).reshape(tc.KV, tc.HD)))
                          .astype(int).tolist() for l in range(tc.L)]
-    tpath = os.path.join(out_dir, f"formats_{TEXT_FORMATS}.json")
+    tpath = os.path.join(out_dir, f"formats_{tname}.json")
     json.dump(out, open(tpath, "w"))
     vfmt = make_vformats(vpol, vch, KW, vc, scale)
-    vout = formats_json(vfmt, vpol, VISION_SHIPPED)
+    if i8:
+        vfmt = w8_vformats(vfmt, i8fmt["vision"], vc, Wv)
+    vout = formats_json(vfmt, vpol, vname)
     vout.update(pixel_exp=0, gelu="table", scale_factor=scale)
-    vpath = os.path.join(out_dir, f"vision_formats_{VISION_SHIPPED}.json")
+    vpath = os.path.join(out_dir, f"vision_formats_{vname}.json")
     json.dump(vout, open(vpath, "w"))
     print(f"{tpath}: {len(tfmt)} exponent entries\n{vpath}: {len(vfmt)} exponent entries")
 
@@ -971,7 +1113,9 @@ def cmd_study(args):
         vpol, tpol = vpolicy_spec(vp), ls.policy_spec(tp)
         if vp not in vfmts:
             vfmts[vp] = make_vformats(vpol, vch, KW, vc, scale)
-            if (vpol or {}).get("i8"):
+            if (vpol or {}).get("w8"):
+                vfmts[vp] = w8_vformats(vfmts[vp], i8fmt["vision"], vc, Wv)
+            elif (vpol or {}).get("i8"):
                 vfmts[vp].update(i8fmt["vision"])
         if tp not in tfmts:
             tfmts[tp] = ls.make_formats(tpol, tcal[bool((tpol or {}).get("sink"))], Wt, tc)
@@ -1172,6 +1316,8 @@ def main():
     ap.add_argument("--max-new", type=int, default=MAX_NEW)
     ap.add_argument("--quick", action="store_true", help="6 images, 48 new tokens, a 256-token text window")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--i8", action="store_true",
+                    help=f"formats: the 8-bit library's ({TEXT_W8} / {VISION_W8}; INT8_PLAN §11.11 step 6)")
     args = ap.parse_args()
     {"fetch": cmd_fetch, "validate": cmd_validate, "study": cmd_study, "ablate": cmd_ablate,
      "formats": cmd_formats}[args.cmd](args)

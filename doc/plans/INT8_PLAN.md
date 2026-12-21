@@ -3207,6 +3207,65 @@ attention of Piper's 8-bit encoder; no new RTL.
   `/root/bert_squad_weights_i8`): 145 ms per 256-token window, the long-document check
   EM / F1 90.0 / 94.2 (as int16) in 1.2–1.4 s for 8 windows.
 
+**Step 6: SmolVLM-256M (2026-12-21).**  `libsmolvlm_256m.so` on the 8-bit bitstream: the
+text model is the 8-bit SmolLM2 library's (`LlamaFrontend(i8=True)`, policy
+`pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16`); the vision encoder W8A16 with
+its inputs rounded into int8 blocks on load and the 8-bit attention of Piper's and BERT's
+encoders; no new RTL.
+- **The vision entry** (`inference-scheduler/src/vit.py` `i8`):
+  - every linear on ConvKernel8 in P4's roles, the patch embedding W8A16 (its uint8 pixels
+    at exponent 0), the others in the `ablk` list (step 3); the connector's three K chunks
+    each a MatMul of its own, its int8 weights per column over the chunk's rows;
+  - per layer `VitAttnPrep` `i8` (q at f_q into the int16 q image, K and V into int8 caches
+    at k8 / vc8 per head), per head `LlmAttnScores` `i8` keys-major at the 16-bit policy's
+    f_s, the softmax unit's column mode (P at 2^-14), `LlmAttnPV` `i8` at one exponent
+    (pv16) through the y pattern into the merged rows;
+  - no row pieces and no query-major scores (the int16 entry's, VLA_PLAN §4: MatmulKernel
+    beside ConvKernel; the 8-bit attention is keys-major).
+- **The specification:** `vlm_study.py`'s vision modifiers `+w8` (int16 input) and `+w8eb`
+  (rounded on load), the library's `pow2+p12+vgelu+vsmx+rowops+w8eb` (`VISION_W8`):
+  `VisionModel.lin_w8` / `attn_w8`, the formats `w8_vformats` (the 16-bit policy's, with
+  I8Cal's k8 / vc8 per head and one exponent per linear input: x / x2 at I8Cal's, a at 8
+  where the GELU unit takes it, pv16 from p and vc); `vlm_study.py formats --i8` writes both
+  formats files beside the int16 ones.
+- **Accuracy** (`vlm_study.py study --quick`: 6 COCO images, 48 new tokens, against float):
+
+  | vision / text | features rel | answer top-1 | KL | text ppl |
+  |---|---:|---:|---:|---:|
+  | int16 / int16 (the int16 library) | 0.055 | 0.984 | 0.0037 | 23.58 |
+  | `+w8` / int16 | 0.068 | 0.964 | 0.0058 | 23.58 |
+  | `+w8eb` / int16 | 0.083 | 0.951 | 0.0087 | 23.58 |
+  | int16 / 8-bit | 0.055 | 0.943 | 0.0151 | 24.13 |
+  | `+w8eb` / 8-bit (the library) | 0.083 | 0.943 | 0.0189 | 24.13 |
+
+  The text model's int8 weights cost most: its answers leave float's earlier (11 and 19
+  tokens on the first two images against 27 and 23) and invent details (a word printed on a
+  phone).  The 8-bit SmolLM2 libraries run quantization-aware fine-tuned checkpoints
+  (§10.9); SmolVLM's text model is post-training quantized.
+- **The gates, all bit-exact:**
+  - `vlm_sched_check.py --text` on the 8-bit platform: the image features of two COCO images,
+    then the prompts' logits through 16 decode steps;
+  - `test_vit8.py`: the tiny ViT's partition, the simulation against `+w8eb` and `+w8`, the
+    generated C on the software kernels;
+  - the board (`llm_board.py`, 88c703d97c53): 33 / 33 logits vectors on both image prompts,
+    the R5 and then the A53 driving.
+- **The board**, against the int16 library (CHAT_PLAN §26, 250 MHz):
+
+  | | int16 | 8-bit |
+  |---|---:|---:|
+  | one image (`llm_image`, the A53 driving) | 1.61 s | 1.18 s (−27 %) |
+  | decode | 20.8 tokens/s | 38.5 tokens/s (26.0 ms) |
+  | prefill 256 tokens | 0.39 s | 0.33 s |
+  | DMA pool | 495 MiB | 290 MiB |
+
+  The analytic model predicted 0.75 s for the vision entry (no performance model of this
+  bitstream): the softmax unit's column mode over 1024 keys and the keys-major attention
+  are the open part.  With the R5 driving, `llm_image` returns at once and the first
+  prefill waits for it (the same total).
+- **The chat server** serves `smolvlm-256m-instruct` on the 8-bit bitstream since
+  2026-12-21 (`/root/kv260_chat_i8/smolvlm_weights`, `cma_mb` 320): a 48-token answer
+  about an image in 4.2 s, a follow-up about the same image in 0.4 s.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

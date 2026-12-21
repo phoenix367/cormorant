@@ -2221,6 +2221,12 @@ exponent) instead of one 65 536-entry table, now in `vlm_study.py`.
   model rules and hand-written orders, are planned in
   [TACTICS_PLAN.md](TACTICS_PLAN.md).
 
+**The 8-bit configuration** (2026-12-21, [INT8_PLAN](INT8_PLAN.md) §11.11 step 6, bitstream
+`88c703d97c53`): int8 weights, the vision linears' input rounded into int8 blocks on load,
+int8 K / V caches.  One image in 1.18 s (1.61 s int16, §26), decode 38.5 tokens/s, a
+290 MiB pool; bit-exact on the board; the answers leave float's sooner than int16's (the
+text model's int8 weights, post-training).
+
 ## 25. Generator memory, 4× less (2026-09-29)
 
 Generating a library (`generate_llm_project.py`) peaked at about 90 bytes

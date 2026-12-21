@@ -366,13 +366,18 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
 # tts_board.py --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/piper_weights
 # BERT-SQuAD: deploy.py builds it (above); gate it first with the demo's
 # AXI_PLATFORM=kv260_i8 scripts/deploy_and_run.py
+# SmolVLM: ../../.venv-export/bin/python ../demo/chat/scripts/vlm_study.py formats --i8, then
+# generate_llm_project.py --model-name smolvlm-256m-instruct --driver-dirs "$DD" \
+#     --out-dir ../demo/chat/build/llm_project_smolvlm_256m_i8, then llm_board.py --project ... \
+#     --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/smolvlm_weights
 ```
 
-SmolVLM, stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is there since
+stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is there since
 2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this server again;
 BERT-SQuAD's since the same day (step 5): 145 ms per 256-token window, the demo's 50 / 50
 spans through the server (`tests/board_gate.py --results
-../bert_squad/build_kv260_i8/results.json`).
+../bert_squad/build_kv260_i8/results.json`); SmolVLM's too (step 6): one image in 1.18 s,
+38.5 tokens/s, `cma_mb` 320 in the `smolvlm` block ([SmolVLM](SMOLVLM.md#the-8-bit-configuration)).
 
 ## Several models on one FPGA
 

@@ -18,6 +18,10 @@ entries equals the numeric study's emulation bit for bit
            attention on the FPGA, doc/plans/KV_DECODE_PLAN.md; --decode-attn
            host: pow2+sink+p12+mix).
 
+On the 8-bit platform (AXI_PLATFORM=kv260_i8; doc/plans/INT8_PLAN.md §11.11 step 6) the
+8-bit library's policies and formats (vlm_study.py formats --i8): the vision encoder's
+vlm_study.VISION_W8, the text model's llm_project.policy() (the 8-bit SmolLM2 library's).
+
 Runs in the scheduler's venv (inference-scheduler/.venv); the pixels come
 from .venv-export (Pillow), cached as .npy.
 
@@ -102,15 +106,16 @@ def text_check(args, ids, pix, vm, vcg, fe, tc, Wt, sd, t0):
     buckets = tuple(int(b) for b in args.buckets.split(","))
     cj = json.load(open(os.path.join(args.assets, "config.json")))
     tcfg = LlamaConfig.from_dict({**cj["text_config"], "tie_word_embeddings": False})
-    tpath = os.path.join(sd, f"formats_{vs.TEXT_FORMATS}.json")
+    tpol = lp.policy("fpga", args.decode_attn, args.vsmx, args.rowops, args.drope)
+    tpath = os.path.join(sd, f"formats_{tpol if lp.i8_default() else vs.TEXT_FORMATS}.json")
     fte = LlamaFrontend(tcfg, Wt, Formats.from_file(tpath, tcfg), ctx=ls.CTX, name="smolvlm",
                         prefill_attn="fpga", decode_attn=args.decode_attn, image_rows=fe.cfg.n_img,
-                        image_state=fe.image_state, vsmx=args.vsmx, rowops=args.rowops, drope=args.drope)
-    tpol = lp.policy("fpga", args.decode_attn, args.vsmx, args.rowops, args.drope)
+                        image_state=fe.image_state, vsmx=args.vsmx, rowops=args.rowops, drope=args.drope,
+                        i8=lp.i8_default())
     cgs = lp.make_codegens(fte, buckets)
     cgs["vision"] = vcg
     cs = ls.rope_tables(tc, 2 * ls.CTX)
-    sm = vs.TextModel(Wt, tc, ls.POLICIES[tpol], study_formats(tpath), cos_sin=cs,
+    sm = vs.TextModel(Wt, tc, ls.policy_spec(tpol), study_formats(tpath), cos_sin=cs,
                       sink_model=vs.TextModel(Wt, tc, None, cos_sin=cs))
     items = [(i, vs.EVAL_PROMPTS[vs.EVAL_IDS.index(i) % len(vs.EVAL_PROMPTS)]
               if i in vs.EVAL_IDS else vs.EVAL_PROMPTS[0]) for i in ids]
@@ -177,14 +182,15 @@ def main(argv=None) -> int:
     args.drope = lp.drope_default(args.rowops) if args.drope == "auto" else args.drope == "on"
     t0 = time.time()
     sd = lp.study.study_dir(args.assets)
-    vpath = os.path.join(sd, f"vision_formats_{vs.VISION_SHIPPED}.json")
+    i8 = lp.i8_default()
+    vpath = os.path.join(sd, f"vision_formats_{vs.VISION_W8 if i8 else vs.VISION_SHIPPED}.json")
     tc, vc, scale, Wt, Wv = vs.load_all(args.assets)
     KW = vs.kernel_weights(Wv, vc)
-    vpol = vs.vision_policy(vectorop_activations(), args.vsmx, args.rowops)
-    vm = vs.VisionModel(Wv, KW, vc, scale, vs.VPOLICIES[vpol], study_formats(vpath))
+    vpol = vs.VISION_W8 if i8 else vs.vision_policy(vectorop_activations(), args.vsmx, args.rowops)
+    vm = vs.VisionModel(Wv, KW, vc, scale, vs.vpolicy_spec(vpol), study_formats(vpath))
     Wh = {"model." + k: v for k, v in Wv.items()}                  # HF names
     cfg = VitConfig.from_file(os.path.join(args.assets, "config.json"))
-    fe = VitFrontend(cfg, Wh, VisionFormats.from_file(vpath, cfg), vsmx=args.vsmx, rowops=args.rowops)
+    fe = VitFrontend(cfg, Wh, VisionFormats.from_file(vpath, cfg), vsmx=args.vsmx, rowops=args.rowops, i8=i8)
     model = fe.entry()
     g = OnnxGraph(model, fuse_act=True, s2d_stem=True, matmul_on_conv=args.matmul_on_conv)
     cg = CodeGenerator(g, model_path="vision.onnx")

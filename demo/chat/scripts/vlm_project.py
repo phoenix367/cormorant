@@ -34,6 +34,10 @@ MODEL = "smolvlm-256m-instruct"
 IMAGE_STATE = "vlm.img"
 TEXT_FORMATS = "pow2+sink+p12"            # vlm_study.TEXT_FORMATS
 VISION_FORMATS = "pow2+p12"               # vlm_study.VISION_SHIPPED
+# the 8-bit platform's (AXI_PLATFORM=kv260_i8; doc/plans/INT8_PLAN.md §11.11 step 6): the text
+# model the 8-bit SmolLM2 library's policy, the vision encoder W8A16 with its 8-bit attention
+# (vlm_study.py formats --i8 writes both)
+VISION_FORMATS_I8 = "pow2+p12+vgelu+vsmx+rowops+w8eb"     # vlm_study.VISION_W8
 
 
 def default_assets() -> str:
@@ -49,8 +53,12 @@ def is_vlm(assets: str) -> bool:
 
 
 def default_formats(assets: Optional[str] = None):
-    """(text formats, vision formats) paths in the model's study dir."""
+    """(text formats, vision formats) paths in the model's study dir — on the 8-bit platform
+    the 8-bit library's (the text model's of lp.policy(), the vision encoder's VISION_FORMATS_I8)."""
     sd = lp.study.study_dir(assets or default_assets())
+    if lp.i8_default():
+        return (os.path.join(sd, f"formats_{lp.policy()}.json"),
+                os.path.join(sd, f"vision_formats_{VISION_FORMATS_I8}.json"))
     return (os.path.join(sd, f"formats_{TEXT_FORMATS}.json"),
             os.path.join(sd, f"vision_formats_{VISION_FORMATS}.json"))
 
@@ -108,11 +116,12 @@ def frontends(m: Vlm, ctx: int = lp.CONTEXT, name: str = MODEL, decode_attn: str
     rowops = lp.rowops_default() if rowops is None else rowops
     drope = lp.drope_default(rowops) if drope is None else drope
     lp.policy("fpga", decode_attn, vsmx, rowops, drope)         # a studied combination
+    i8 = lp.i8_default()
     fe_t = LlamaFrontend(m.tcfg, m.Wt, m.tfmt, ctx=ctx, name=name, prefill_attn="fpga",
                          decode_attn=decode_attn, image_rows=m.vcfg.n_img, image_state=IMAGE_STATE,
-                         vsmx=vsmx, rowops=rowops, drope=drope)
+                         vsmx=vsmx, rowops=rowops, drope=drope, i8=i8)
     fe_v = VitFrontend(m.vcfg, m.Wv, m.vfmt, name=name, image_state=IMAGE_STATE, vsmx=vsmx,
-                       rowops=rowops)
+                       rowops=rowops, i8=i8)
     return fe_t, fe_v
 
 
