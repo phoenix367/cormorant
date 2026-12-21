@@ -291,5 +291,46 @@ class TestStageFpga(unittest.TestCase):
         self.assertEqual(deploy.board_bitstream(session, "pl"), "c" * 12)
 
 
+@unittest.skipIf(deploy is None, "deploy.py needs the scheduler venv (numpy, paramiko)")
+class TestBertCma(unittest.TestCase):
+    """BERT's cma_mb follows the platform: the pool its generated library allocates
+    (the 8-bit one 71118848 elements), through the LLMs' rule, unless the config sets it."""
+
+    def project(self, elems=71118848):
+        d = Path(tempfile.mkdtemp(prefix="bertcma_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, True))
+        (d / "src").mkdir()
+        (d / "include").mkdir()
+        (d / "src" / "inference.c").write_text(
+            f"    s_alloc_pool = inference_buf_alloc({elems}u);\n")
+        (d / "include" / "inference.h").write_text(
+            "#define INFERENCE_BYTES_PER_ELEM  2u\n#define INFERENCE_BUF_POOL_SIZE_BYTES  282464256u\n")
+        return d
+
+    def test_pool_bytes_is_the_allocation(self):
+        self.assertEqual(deploy.bert_common.pool_bytes(self.project()), 142237696)
+        self.assertIsNone(deploy.bert_common.pool_bytes(Path(tempfile.gettempdir()) / "no_such_project"))
+
+    def test_derived_unless_set(self):
+        c = cfg()
+        with mock.patch.object(deploy.bert_common, "PROJECT_DIR", self.project()):
+            self.assertEqual(deploy.bert_cma_mb(c), 158)
+            argv = deploy.server_argv(c)
+            self.assertEqual(argv[argv.index("--bert-cma-mb") + 1], "158")
+            c["server"]["bert_cma_mb"] = 200
+            self.assertEqual(deploy.bert_cma_mb(c), 200)
+            c["server"]["backends"] = ["smollm2-360m"]
+            self.assertNotIn("--bert-cma-mb", deploy.server_argv(c))
+        with mock.patch.object(deploy.bert_common, "PROJECT_DIR", Path(tempfile.gettempdir()) / "nope"):
+            self.assertIsNone(deploy.bert_cma_mb(cfg()))
+            self.assertNotIn("--bert-cma-mb", deploy.server_argv(cfg()))
+
+    def test_server_passes_it_to_the_backend(self):
+        from _util import server_mod
+        for argv, want in (([], 224.0), (["--bert-cma-mb", "158"], 158.0)):
+            (b,) = server_mod.build_backends(server_mod.parse_args(["--backend", "bert-squad", *argv])).values()
+            self.assertEqual(b.cma_mb, want)
+
+
 if __name__ == "__main__":
     unittest.main()

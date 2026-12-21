@@ -183,6 +183,24 @@ def sched_model(cfg: dict) -> Path:
     return out
 
 
+def pool_bytes(project_dir: Optional[Path] = None) -> Optional[int]:
+    """The DMA pool the generated library allocates, in bytes: inference_init()'s one
+    contiguous allocation (the weights, the intermediates and the row-ops descriptor area),
+    the CMA the library holds besides its small buffers — not INFERENCE_BUF_POOL_SIZE_BYTES,
+    an upper bound without slot reuse.  ``project_dir`` defaults to the platform's project;
+    None when it is not generated."""
+    import re
+    d = Path(project_dir) if project_dir else PROJECT_DIR
+    try:
+        src = (d / "src" / "inference.c").read_text()
+        hdr = (d / "include" / "inference.h").read_text()
+    except OSError:
+        return None
+    n = re.search(r"s_alloc_pool = inference_buf_alloc\((\d+)u\);", src)
+    bpe = re.search(r"#define INFERENCE_BYTES_PER_ELEM\s+(\d+)u", hdr)
+    return int(n.group(1)) * int(bpe.group(1)) if n and bpe else None
+
+
 # ── study module ─────────────────────────────────────────────────────────────
 
 def import_study(cfg: dict):

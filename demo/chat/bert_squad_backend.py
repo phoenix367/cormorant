@@ -146,12 +146,15 @@ class BertSquadBackend(Backend):
     model_id = "bert-squad"
     owned_by = "kv260"
     fingerprint = "kv260-bertsquad12-q8.8"
-    cma_mb = 224.0                          # pool BO + buffers (CmaFree 811 -> 590 MB, §9)
+    cma_mb = 224.0                          # int16 pool BO + buffers (CmaFree 811 -> 590 MB, §9)
 
     def __init__(self, engine, vocab_path: str, *, max_windows: int = 8,
                  doc_stride: int = squad_text.DOC_STRIDE, n_best: int = squad_text.N_BEST,
-                 max_answer: int = squad_text.MAX_ANSWER, doc_cache: int = 8):
+                 max_answer: int = squad_text.MAX_ANSWER, doc_cache: int = 8,
+                 cma_mb: Optional[float] = None):
         self.engine = engine
+        if cma_mb is not None:              # the platform's library (deploy.py: from its pool)
+            self.cma_mb = cma_mb
         self.vocab_path = vocab_path
         self.max_windows = max_windows
         self.doc_stride = doc_stride

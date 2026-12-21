@@ -405,7 +405,7 @@ loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpg
 | `smolvlm-256m-instruct` | 289.6 MiB | 320 |
 | `gemma-3-270m-it` | 307.1 MiB | 340 |
 | `stories15m` | 20.8 MiB | 40 |
-| `bert-squad` | 135.6 MiB | 224 (fixed in its backend, sized for the int16 pool) |
+| `bert-squad` | 135.6 MiB | 158 |
 | `piper-lessac-medium` | 40.7 MiB | 55 |
 | `moonshine-base` | 111.0 MiB | 140 |
 
@@ -413,10 +413,17 @@ loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpg
   SmolVLM also maps its image-patch input (1.5 MiB).  The pools equal the generated
   projects' `INFERENCE_BUF_POOL_SIZE_BYTES`, except BERT's, which is the pool line of its
   `report.md` (its header's figure is an upper bound without slot reuse).
+- **BERT's `cma_mb`** follows the platform: `deploy.py` derives it from the pool its
+  generated project allocates (`s_alloc_pool` in `src/inference.c`), with the rule of the
+  `llm_models` entries — pool × 1.05 + 16 MB: 8-bit 158, int16 243.  `server.bert_cma_mb`
+  in `chat_config.json` overrides it; without a generated project the server declares its
+  default, `--bert-cma-mb 224`.
 - **What fits.**  The eight pools add up to 1522 MiB, more than the about 1350 MB of CmaFree
-  after the deploy's clean-up.  With `resident` `auto` SmolLM2-360M, Moonshine base,
-  SmolLM2-135M, BERT, Piper and stories15M load at startup; SmolVLM's first request evicted
-  SmolLM2-360M, and Gemma then loaded beside the other six.
+  after the deploy's clean-up.  With `resident` `auto` and BERT at 224, SmolLM2-360M,
+  Moonshine base, SmolLM2-135M, BERT, Piper and stories15M loaded at startup; SmolVLM's first
+  request evicted SmolLM2-360M, and Gemma then loaded beside the other six (2026-12-21).
+  With BERT's 158 SmolVLM loads at startup too: seven models, 74 MB of CmaFree left
+  (2026-12-22); Gemma loads on its first request.
 - **Measuring a pool.**  A difference of CmaFree readings does not measure one: the
   processes' own memory can sit in free CMA pages until a buffer needs them.
 
@@ -434,7 +441,7 @@ in.  With `cma=1000M` SmolLM2-360M stayed only beside Piper.
 
 | Model | Pool | `cma_mb` |
 |---|---:|---:|
-| BERT | 216 MiB | 224 |
+| BERT | 216 MiB | 243 |
 | SmolLM2-135M | 299 MiB | 330 |
 | SmolLM2-360M | 758 MiB | 775 |
 | SmolVLM-256M | 495 MiB | 550 |

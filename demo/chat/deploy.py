@@ -177,7 +177,7 @@ def load_config(path: Optional[str]) -> dict:
     srv = cfg.setdefault("server", {})
     for k, v in (("host", "0.0.0.0"), ("port", 8000), ("api_key", None), ("backends", ["bert-squad"]),
                  ("max_windows", 8), ("doc_stride", 128), ("queue_timeout", 120), ("max_queue", 16),
-                 ("launcher", "systemd"), ("env", {}), ("resident", "auto")):
+                 ("launcher", "systemd"), ("env", {}), ("resident", "auto"), ("bert_cma_mb", None)):
         srv.setdefault(k, v)
     # the platform of the bitstream the server runs (platforms/<name>.json): kv260 (int16) or
     # kv260_i8 (the 8-bit configuration, doc/plans/INT8_PLAN.md); it names the kernels the
@@ -343,6 +343,17 @@ def uses_bert(cfg: dict) -> bool:
     return "bert-squad" in cfg.get("server", {}).get("backends", ["bert-squad"])
 
 
+def bert_cma_mb(cfg: dict) -> Optional[int]:
+    """BERT's cma_mb: the config's server.bert_cma_mb, else cma_mb_of() the pool of the
+    platform's generated project (demo/bert_squad/build*/project: int16 216.3 MiB -> 243,
+    8-bit 135.6 MiB -> 158); None before it is generated (the server's default, 224)."""
+    v = cfg["server"].get("bert_cma_mb")
+    if v is not None:
+        return v
+    n = bert_common.pool_bytes()
+    return cma_mb_of(n) if n else None
+
+
 def platform_checks_cfg(cfg: dict) -> dict:
     """The BERT config's prerequisites with the UIO devices of the platform's kernels
     only (kernels.registry: the 8-bit configuration has no MatmulKernel)."""
@@ -419,8 +430,9 @@ def preflight(session: RemoteSession, cfg: dict) -> bool:
     print(f"    {_dim('info   ')} {'systemctl':<36} {_dim(out.strip())}")
     out, _, _ = session.exec("grep -E 'CmaFree|CmaTotal' /proc/meminfo | tr -s ' ' | tr '\\n' ' '",
                              timeout=15)
+    bert_mb = bert_cma_mb(cfg) if uses_bert(cfg) else None
     print(f"    {_dim('info   ')} {'CMA':<36} {_dim(out.strip())}"
-          + ("  (the BERT pool BO needs ~216 MiB)" if uses_bert(cfg) else ""))
+          + (f"  (BERT holds ~{bert_mb} MB)" if bert_mb else ""))
     # A core in the PSCI core power-down idle state can be parked forever by a
     # lost TF-A / PMU firmware handshake (doc/plans/CHAT_PLAN.md §18): every task
     # queued on it stalls, then all-CPU cross-calls hang the board.  Keep the
@@ -832,6 +844,9 @@ def server_argv(cfg: dict) -> List[str]:
     for b in s["backends"]:
         argv += ["--backend", b]
     argv += ["--resident", str(s["resident"])]
+    bert_mb = bert_cma_mb(cfg) if uses_bert(cfg) else None
+    if bert_mb is not None:
+        argv += ["--bert-cma-mb", str(bert_mb)]
     # every served LLM through its descriptor (llm_descriptor, uploaded with its tokenizer);
     # the smollm2 block's sampling and context options are the chat models' defaults, the
     # sampler library and the loop guard serve every LLM

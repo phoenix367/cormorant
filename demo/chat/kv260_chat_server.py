@@ -116,7 +116,7 @@ usage:
                        [--backend stories15m] [--backend echo] ...
                        [--resident auto|one|all] [--cma-margin-mb 32] [--no-interleave]
                        [--bert-lib lib/libbert_squad.so] [--bert-weights DIR]
-                       [--vocab vocab.txt] [--max-windows 8] [--doc-stride 128]
+                       [--vocab vocab.txt] [--max-windows 8] [--doc-stride 128] [--bert-cma-mb 224]
                        [--llm-lib lib/libsmollm2.so] [--llm-weights DIR]
                        [--llm-tokenizer tokenizer.json] [--llm-* sampling defaults]
                        [--llm-360m-lib lib/libsmollm2_360m.so] [--llm-360m-weights DIR]
@@ -1868,7 +1868,8 @@ def build_backends(args) -> Dict[str, Backend]:
         elif name == "bert-squad":
             from bert_squad_backend import BertSquadBackend, LibBertEngine
             b = BertSquadBackend(LibBertEngine(args.bert_lib, args.bert_weights), args.vocab,
-                                 max_windows=args.max_windows, doc_stride=args.doc_stride)
+                                 max_windows=args.max_windows, doc_stride=args.doc_stride,
+                                 cma_mb=args.bert_cma_mb)
         elif name in ("piper", "piper-lessac-medium"):
             from piper_backend import LibTtsEngine, PiperBackend
             b = PiperBackend(LibTtsEngine(args.tts_lib, args.tts_weights), args.tts_weights,
@@ -1927,6 +1928,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--max-windows", type=int, default=8,
                     help="256-token windows per question at most (latency cap, ~0.3 s each)")
     ap.add_argument("--doc-stride", type=int, default=128)
+    ap.add_argument("--bert-cma-mb", type=float, default=224.0,
+                    help="CMA the BERT library holds (MB); deploy.py derives it from the generated "
+                         "project's pool (int16 243, 8-bit 158)")
     ap.add_argument("--llm-model", action="append", metavar="NAME=DESCRIPTOR.json",
                     help="an LLM library to serve as backend NAME (list it in --backend too): a JSON "
                          "descriptor {kind: chat | text | vlm, lib, tokenizer, weights, model_id, "

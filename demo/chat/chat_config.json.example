@@ -23,6 +23,8 @@
     "_resident_note": "auto = keep the FPGA models loaded while CmaFree allows, else swap them on demand (least recently used first); one = one FPGA model at a time; all = load everything at startup.",
     "max_windows": 8,
     "doc_stride": 128,
+    "bert_cma_mb": null,
+    "_bert_cma_mb_note": "The CMA (MB) the server counts for BERT when it decides what to load or evict. null = from the pool of the platform's generated BERT project (pool x 1.05 + 16 MB, as for llm_models: int16 243, 8-bit 158); without a generated project the server's default, 224.",
     "queue_timeout": 120,
     "max_queue": 16,
     "launcher": "systemd",

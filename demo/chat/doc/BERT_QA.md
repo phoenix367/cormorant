@@ -23,7 +23,7 @@ the document once, then ask as many questions as you like.
 `bert-squad` is the default backend: `deploy.py` generates, uploads and
 builds everything it needs ([Deploying](DEPLOY.md)).  The model (435 MB)
 and its vocabulary are downloaded on the first run.  On the board it holds
-~224 MB of CMA.
+~243 MB of CMA (the 8-bit library ~158 MB: [Deploying](DEPLOY.md#the-8-bit-configuration)).
 
 ## Sending the document and the questions
 

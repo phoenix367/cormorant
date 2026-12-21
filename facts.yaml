@@ -880,7 +880,6 @@ facts:
     - {file: demo/chat/chat_config.json.example, regex: 'The (?P<smollm2_360m>\d+) MiB pool BO;'}
     - {file: demo/chat/chat_config.json.example, regex: 'The (?P<smolvlm_256m>\d+) MiB pool BO \+'}
     - {file: demo/chat/smolvlm_backend.py, regex: 'the (?P<smolvlm_256m>\d+) MiB pool BO'}
-    - {file: demo/chat/deploy.py, regex: 'BERT pool BO needs ~(?P<bert>\d+) MiB'}
     - {file: .claude/skills/model-study/SKILL.md, dotall: true,
        regex: 'Pools served today: BERT (?P<bert>\d+), SmolLM2-135M\s+(?P<smollm2_135m>\d+), SmolLM2-360M (?P<smollm2_360m>\d+), SmolVLM (?P<smolvlm_256m>\d+) MiB'}
     - {file: .claude/skills/llm-onboard/SKILL.md, dotall: true,
@@ -940,7 +939,7 @@ facts:
     --resident auto evicts until CmaFree covers it
   source:
     parts:
-      bert: {file: demo/chat/bert_squad_backend.py, regex: '^    cma_mb = (\d+)\.0 ', type: int}
+      bert: {file: demo/chat/kv260_chat_server.py, regex: '"--bert-cma-mb", type=float, default=(\d+)\.0', type: int}
       smollm2_135m: {file: demo/chat/kv260_chat_server.py, regex: '"--llm-cma-mb", type=float, default=(\d+)\.0', type: int}
       smollm2_360m: {file: demo/chat/kv260_chat_server.py, regex: '"--llm-360m-cma-mb", type=float, default=(\d+)\.0', type: int}
       smolvlm_256m: {file: demo/chat/kv260_chat_server.py, regex: '"--vlm-cma-mb", type=float, default=(\d+)\.0', type: int}
@@ -957,6 +956,7 @@ facts:
     - {file: demo/chat/deploy.py, regex: '\("model_id", None\), \("cma_mb", (?P<stories15m>\d+)\),\n\s+\("tokenizer", "assets/stories15m'}
     - {file: demo/chat/stories_backend.py, regex: '^    cma_mb = (?P<stories15m>\d+)\.0$'}
     # the other backends' own fallbacks (used when the server passes none)
+    - {file: demo/chat/bert_squad_backend.py, regex: '^    cma_mb = (?P<bert>\d+)\.0 '}
     - {file: demo/chat/smollm2_backend.py, regex: '^    cma_mb = (?P<smollm2_135m>\d+)\.0 '}
     - {file: demo/chat/smolvlm_backend.py, regex: '^    cma_mb = (?P<smolvlm_256m>\d+)\.0 '}
     - {file: demo/chat/piper_backend.py, regex: 'cma_mb: float = (?P<piper>\d+)\.0, model_id'}
@@ -974,7 +974,10 @@ facts:
     - {file: demo/chat/chat_config.json.example, dotall: true, regex: '"piper": \{[^}]*?"cma_mb": (?P<piper>\d+)'}
     - {file: demo/chat/kv260_chat_server.py, dotall: true,
        regex: 'BERT holds ~(?P<bert>\d+) MB, SmolLM2-135M ~(?P<smollm2_135m>\d+) MB, SmolLM2-360M ~(?P<smollm2_360m>\d+) MB, SmolVLM\s+~(?P<smolvlm_256m>\d+) MB, Piper ~(?P<piper>\d+) MB'}
-    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| BERT \| \d+ MiB \| (?P<bert>\d+) \|'}
+    # BERT's: the server's default, used without a generated project (deploy.py derives it from the pool)
+    - {file: demo/chat/kv260_chat_server.py, regex: '\[--bert-cma-mb (?P<bert>\d+)\]'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '`--bert-cma-mb (?P<bert>\d+)`'}
+    - {file: demo/chat/chat_config.json.example, regex: 'the server''s default, (?P<bert>\d+)\.'}
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| SmolLM2-135M \| \d+ MiB \| (?P<smollm2_135m>\d+) \|'}
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| SmolLM2-360M \| \d+ MiB \| (?P<smollm2_360m>\d+) \|'}
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| SmolVLM-256M \| \d+ MiB \| (?P<smolvlm_256m>\d+) \|'}
