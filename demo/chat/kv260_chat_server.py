@@ -728,6 +728,16 @@ class ChatServer(ThreadingHTTPServer):
         self.last_used: Dict[str, float] = {}
         self.n_loads = self.n_unloads = 0
 
+    def handle_error(self, request, client_address) -> None:
+        """A client that went away before its answer (a broken pipe or a reset) is no
+        error: no traceback.  The socket listens from __init__ on, so the requests that
+        arrive while the models load wait in the backlog; a client that gives up meanwhile
+        (deploy.py's /health polls) is answered on a closed connection once the server
+        serves.  Any other exception keeps socketserver's report."""
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
     def _index(self) -> None:
         """The served models of each kind and the defaults: the first chat
         backend (else the first backend), base model, speech backend and
