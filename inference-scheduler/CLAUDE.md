@@ -229,7 +229,8 @@ src/
   llm_nodes.py           axi.llm ops (LlmEmbed, LlmRMSNorm, LlmResAdd, LlmAttention,
                          LlmSiluMul, LlmGeluMul, LlmSelectRow, LlmDequant, LlmToHost, LlmAttnPrep /
                          LlmAttnSoftmax / LlmAttnMerge) + LlmAttnConvNode (FPGA q·Kᵀ / P·V;
-                         static keys for the vision encoder)
+                         static keys for the vision encoder); LlmAttnPrep with int8 caches is the
+                         8-bit platform's host prep (heads beyond the unit's ROPE: Gemma 3, hprep)
   graph_builder.py       the frontends' shared plumbing (GraphBuilder: an entry graph's tensors with
                          their axi.numeric metadata, its float32 initializers, nodes, the ModelProto and
                          its info record; ExponentTable: the formats JSONs, a missing class an error;

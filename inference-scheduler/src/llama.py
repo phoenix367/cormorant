@@ -199,10 +199,14 @@ class LlamaFrontend(GraphBuilder):
         # i8 (the 8-bit platform, platforms/kv260_i8.json; the study's ...+i8a16+i8r1+i8p16+i8o16,
         # doc/plans/INT8_PLAN.md §11.4 step 3, §11.9): int8 caches, q, the scores' int8 operands
         # on ConvKernel8, P.V on ConvKernel8 into o_proj's int16 input, every linear W8A16 on
-        # ConvKernel8 in P4's roles (src/matmul_conv8.py)
+        # ConvKernel8 in P4's roles (src/matmul_conv8.py).  The attention prep on the unit in
+        # prefill and decode (drope), or — heads beyond the unit's ROPE (Gemma 3's 256) — on the
+        # host in both (hprep: LlmAttnPrep's int8 mode, the study's i8r1 rounding on the host)
         self.i8 = bool(i8)
-        if self.i8 and not (self.drope and decode_attn == "fpga" and prefill_attn == "fpga"):
-            raise ValueError("i8 needs the attention on the FPGA, its prep on the unit in decode too (drope)")
+        if self.i8 and not (self.rowops and (self.drope or not self.uprep)
+                            and decode_attn == "fpga" and prefill_attn == "fpga"):
+            raise ValueError("i8 needs the attention on the FPGA and the row ops on the unit, its prep "
+                             "on the unit in decode too (drope) or on the host throughout (hprep)")
         if self.i8:
             pv_kw = 1                                  # ConvKernel8's P.V reads the V cache rows as x as they are
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
@@ -378,7 +382,8 @@ class LlamaFrontend(GraphBuilder):
         fp = fm.heads("p", li, H)
         # rowops (HOSTOPS_PLAN §10): the prefill's prep runs on the unit, which
         # writes the q image at kw = 1 (its TRANSPOSE granules are one column)
-        kw = 1 if self.uprep else self.choose_qk_kw(T)
+        # (and ConvKernel8's int8 q image, i8: kw = 1 too)
+        kw = 1 if (self.uprep or self.i8) else self.choose_qk_kw(T)
         common = dict(num_heads=H, num_kv_heads=KV, head_dim=HD, key_quantum=16 * self.pv_kw)
         i8 = {"dma": "i8"} if self.i8 else {}
         qx = self._t(f"{e}.l{li}.qx", [KV, HD, G * T], exp=0, **i8)

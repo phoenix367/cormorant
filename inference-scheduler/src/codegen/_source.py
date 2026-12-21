@@ -15,7 +15,7 @@ from ..host_nodes import (HOST_C_COMMON, HOST_C_HELPER_ORDER, HOST_C_POOL, Conca
                           SliceNode, host_c_helper)
 from ..attn8 import LlmAttnPV8Node, LlmAttnScores8Node
 from ..llm_nodes import (LLM_C_DMA, RUNTIME_GROUPS, LlmAttnConvNode, LlmKernelNode, LlmNode,
-                         llm_c_helpers, llm_ext_c_helpers)
+                         llm_c_helpers, llm_ext_c_helpers, llm_i8_c_helpers)
 from ..vit_nodes import vit_c_helpers
 from ..tts_nodes import tts_c_helpers
 from ..stereo_nodes import stereo_c_helpers
@@ -381,6 +381,8 @@ class _SourceMixin:
             parts.append(llm_c_helpers())
             if "llm_ext" in used:
                 parts.append(llm_ext_c_helpers())
+            if "llm_i8" in used:
+                parts.append(llm_i8_c_helpers())
             if self._dma_states:
                 parts.append(LLM_C_DMA)
         if "vit" in used:

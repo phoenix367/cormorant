@@ -139,8 +139,9 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     hprep = bool(rowops) and not unit_prep(cfg)
     if drope and hprep:
         raise ValueError(f"drope: head_dim {cfg.HD} beyond the unit's ROPE segment (128)")
-    if i8 and not (vsmx and rowops and drope):
-        raise ValueError("the 8-bit platform's policy is studied with vsmx, rowops and drope")
+    if i8 and not (vsmx and rowops and (drope or hprep)):
+        raise ValueError("the 8-bit platform's policy is studied with vsmx, rowops and drope (or hprep: "
+                         "heads beyond the unit's ROPE, the prep on the host)")
     return (base + ("+vsmx" if vsmx else "") + ("+rowops" if rowops else "") + ("+drope" if drope else "")
             + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else ""))
 

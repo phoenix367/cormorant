@@ -289,6 +289,13 @@ def _st(dtype, v, f):
     return dtype.quantize_exp(v, f)
 
 
+def _st8(v, f):
+    """An int8 write-back at exponent f (the 8-bit platform's caches): round half even,
+    saturate to [-127, 127] (RowOpsKernel8's K_I8) — LLM_I8_C's llm_st8."""
+    f = np.asarray(f, np.float64)
+    return np.clip(np.rint(np.asarray(v, np.float64) * np.power(2.0, f)), -127.0, 127.0) / np.power(2.0, f)
+
+
 def _f32(v):
     return np.asarray(v, np.float64).astype(np.float32).astype(np.float64)
 
@@ -1023,7 +1030,11 @@ class LlmAttnPrepNode(LlmNode):
     steps on the host write cache rows without flushing).  Without n (an
     empty input: a decode step on the FPGA, doc/plans/KV_DECODE_PLAN.md) n =
     T and only the rows written are flushed — every other writer of such a
-    project flushes its own."""
+    project flushes its own.  With int8 caches (dma i8: the 8-bit platform, heads beyond
+    RowOpsKernel8's ROPE — src/llama.py i8 with the prep on the host) the cache rows and the
+    q image are int8: RoPE(q0) / RoPE(k0) / v rounded once at q_exp's and the caches' int8
+    exponents, saturated to [-127, 127] (llm_study.Model.rope with i8r1), the image at
+    qk_kw = 1, the V rows not interleaved."""
     T:   int = 1
     H:   int = 1
     KV:  int = 1
@@ -1033,6 +1044,7 @@ class LlmAttnPrepNode(LlmNode):
     Q:   int = KEY_QUANTUM
     has_n: bool = True
     inval_cache: bool = False      # a decode step of a project whose prefill prep runs on the unit
+    i8:  bool = False              # int8 caches and q image (the 8-bit platform)
     fq:  Optional[np.ndarray] = field(default=None, repr=False)     # [H]
     cos: Optional[np.ndarray] = field(default=None, repr=False)
     sin: Optional[np.ndarray] = field(default=None, repr=False)
@@ -1060,17 +1072,24 @@ class LlmAttnPrepNode(LlmNode):
         _require(cos.shape == (C, HD // 2) and sin.shape == cos.shape, node, "cos / sin shape")
         _require(list(y.shape) == [KV, HD, G * T], node, f"qx must be [{KV}][{HD}][{G * T}]")
         fq = np.asarray(_attr_ints(a, "q_exp", node, H), np.int64)
+        i8 = ck.dma == "i8"
+        if i8:
+            _require(kw == 1 and cv.group_kw == 1 and HD % 2 == 0 and int(a.get("rowops_cache", 0)) == 0,
+                     node, "int8 caches: the q image at qk_kw = 1, the V rows not interleaved, an even "
+                           "head_dim")
+        d8 = "dma:i8" if i8 else None
         sn = cls(onnx_node=node, inputs=[q0, k0, v, pos] + ([n] if n is not None else []) + [ck, cv],
                  output=y, index=index, align_elems=align_elems, T=T, H=H, KV=KV, HD=HD, C=C,
                  kw=kw, Q=Q, has_n=n is not None, inval_cache=int(a.get("rowops_cache", 0)) != 0,
-                 fq=fq, cos=cos, sin=sin, F=ctx.frac_bits)
-        for t, w in ((q0, "q"), (k0, "k"), (v, "v"), (y, "output")):
+                 fq=fq, cos=cos, sin=sin, F=ctx.frac_bits, i8=i8)
+        for t, w in ((q0, "q"), (k0, "k"), (v, "v")):
             sn._want(t, None, w)
+        sn._want(y, d8, "output")
         sn._want(pos, "i32", "pos")
         if n is not None:
             sn._want(n, "i32", "n")
         for t, w in ((ck, "cache_k"), (cv, "cache_v")):
-            sn._want(t, None, w)
+            sn._want(t, d8, w)
             _require(t.is_state and t.group_layout == (KV, HD), node,
                      f"{w} must be a DMA state stored group-major [{KV}][{C}][{HD}]")
         _require(ck.group_kw == 1, node, "the K cache rows must not be interleaved")
@@ -1104,10 +1123,14 @@ class LlmAttnPrepNode(LlmNode):
         items.append(scale_item(self.fq)[2])
         return items
 
+    def c_helpers(self):
+        return ("llm", "llm_i8") if self.i8 else ("llm",)
+
     def describe(self):
         return (f"T={self.T} heads {self.H}/{self.KV} head_dim {self.HD}, cache {self.C} rows, "
                 f"q.K^T input image kw={self.kw} (FPGA "
-                f"{'prefill' if self.has_n else 'decode'} attention)")
+                f"{'prefill' if self.has_n else 'decode'} attention"
+                + ("; int8 caches and q image" if self.i8 else "") + ")")
 
     def c_call(self, ins, out, scratch, direct, dtype):
         s = {k: self._scales(t) for k, t in (("q", self.inputs[0]), ("k", self.inputs[1]),
@@ -1115,6 +1138,29 @@ class LlmAttnPrepNode(LlmNode):
                                              ("cv", self.cv))}
         iq = scale_item(self.fq)[1]
         p = self.table_prefix
+        if self.i8:
+            # int8 caches and q image (LLM_I8_C); the flushes count int16 elements: HD / 2 a row
+            d2 = self.HD // 2
+            return [
+                "{",
+                "    llm_prep8_t _a;",
+                f"    _a.q0 = {ins[0]}; _a.k0 = {ins[1]}; _a.v = {ins[2]};",
+                f"    _a.sq = {s['q'][0]}; _a.sk = {s['k'][0]}; _a.sv = {s['v'][0]};",
+                f"    _a.ck = {ins[-2]}; _a.cv = {ins[-1]};",
+                f"    _a.ick = {s['ck'][1]}; _a.icv = {s['cv'][1]}; _a.iq = {iq};",
+                f"    _a.qx = {out}; _a.cos = {p}_cos; _a.sin = {p}_sin;",
+                f"    _a.pos = (unsigned){ins[3]}[0]; _a.n = "
+                + (f"(unsigned){ins[4]}[0]" if self.has_n else f"{self.T}u") + f"; _a.T = {self.T}u;",
+                f"    _a.H = {self.H}u; _a.KV = {self.KV}u; _a.HD = {self.HD}u; _a.C = {self.C}u;"
+                f" _a.Q = {self.Q}u;",
+                "    llm_attn_prep8(&_a);",
+            ] + ([
+                f"    llm_cache_flush({self.ck.c_name}, _a.keys, {self.KV}u, {self.C}u, {d2}u);",
+                f"    llm_cache_flush({self.cv.c_name}, _a.keys, {self.KV}u, {self.C}u, {d2}u);",
+            ] if self.has_n else [
+                f"    llm_cache_flush_rows({self.ck.c_name}, _a.pos, _a.n, {self.KV}u, {self.C}u, {d2}u, 1u);",
+                f"    llm_cache_flush_rows({self.cv.c_name}, _a.pos, _a.n, {self.KV}u, {self.C}u, {d2}u, 1u);",
+            ]) + ["}"]
         return [
             "{",
             "    llm_prep_t _a;",
@@ -1154,15 +1200,17 @@ class LlmAttnPrepNode(LlmNode):
         ck, cv = ins[-2], ins[-1]                       # logical state arrays, in place
         fk = self.ck.exp_channels(self.F)
         fvc = self.cv.exp_channels(self.F)
+        st = _st8 if self.i8 else (lambda x, f: _st(dtype, x, f))
+        lo, hi = (-127, 127) if self.i8 else (-32768, 32767)
         for t in range(n):
             p = pos + t
-            ck[p] = _st(dtype, rope(k0[t], self.cos[p], self.sin[p]).reshape(-1), fk)
-            cv[p] = _st(dtype, v[t], fvc)
+            ck[p] = st(rope(k0[t], self.cos[p], self.sin[p]).reshape(-1), fk)
+            cv[p] = st(v[t], fvc)
         qx = np.zeros((KV, HD, G * T))
         s = np.power(2.0, self.fq.astype(np.float64))
         for t in range(n):
             qr = rope(q0[t], self.cos[pos + t], self.sin[pos + t])          # [H][HD]
-            raw = np.clip(np.round(qr * s[:, None]), -32768, 32767)
+            raw = np.clip(np.round(qr * s[:, None]), lo, hi)
             for h in range(H):
                 g, hh = divmod(h, G)
                 qx[g, :, hh * T + t] = raw[h]
@@ -3067,6 +3115,116 @@ static void llm_attn_merge(const Data_t *const *o, unsigned KV, unsigned G, unsi
 
 
 # DMA-state helpers (need inference_buf_t): emitted when a project has DMA states.
+LLM_I8_C = r"""
+/* LlmAttnPrep with int8 caches (the 8-bit platform; heads beyond RowOpsKernel8's ROPE
+ * segment, Gemma 3's 256: the prep on the host): as llm_attn_prep, but the cache rows
+ * and the q image int8 — RoPE(k0) / v / RoPE(q0) rounded once at the caches' and the q
+ * image's int8 exponents (half to even), saturated to [-127, 127] (RowOpsKernel8's K_I8;
+ * llm_study.Model.rope with i8r1); the q image at kw = 1, qx_g[d][p] (one byte), the V
+ * rows not interleaved. */
+static inline int8_t llm_st8(double v, double si)
+{
+    double r;
+    if (v != v) return 0;
+    r = nearbyint(v * si);
+    if (r > 127.0) r = 127.0;
+    if (r < -127.0) r = -127.0;
+    return (int8_t)r;
+}
+
+typedef struct {
+    const Data_t *q0, *k0, *v;
+    const double *sq, *sk, *sv;
+    int8_t       *ck, *cv, *qx;
+    const double *ick, *icv, *iq;
+    const float  *cos, *sin;
+    unsigned      pos, n, T, H, KV, HD, C, Q, keys;
+} llm_prep8_t;
+
+static void llm_prep8_kv_rows(void *p, unsigned t0, unsigned t1)
+{
+    const llm_prep8_t *a = (const llm_prep8_t *)p;
+    const unsigned     HD = a->HD, half = HD / 2u, KV = a->KV;
+    unsigned           t, g, d;
+    for (t = t0; t < t1; t++) {
+        const unsigned pp = a->pos + t;
+        const float   *cs = a->cos + (size_t)pp * half, *sn = a->sin + (size_t)pp * half;
+        for (g = 0u; g < KV; g++) {
+            const size_t  o = (size_t)t * KV * HD + (size_t)g * HD;
+            const Data_t *k = a->k0 + o, *v = a->v + o;
+            const double *sk = a->sk + (size_t)g * HD, *sv = a->sv + (size_t)g * HD;
+            const double *ick = a->ick + (size_t)g * HD, *icv = a->icv + (size_t)g * HD;
+            int8_t       *kc = a->ck + ((size_t)g * a->C + pp) * HD;
+            int8_t       *vc = a->cv + ((size_t)g * a->C + pp) * HD;
+            double        x[LLM_MAX_HD];
+            for (d = 0u; d < HD; d++)
+                x[d] = llm_ld(k[d], sk[d]);
+            for (d = 0u; d < half; d++)            /* rotate_half: -x[d + half], then x[d - half] */
+                kc[d] = llm_st8(x[d] * (double)cs[d] + -x[d + half] * (double)sn[d], ick[d]);
+            for (d = half; d < HD; d++)
+                kc[d] = llm_st8(x[d] * (double)cs[d - half] + x[d - half] * (double)sn[d - half],
+                                ick[d]);
+            for (d = 0u; d < HD; d++)
+                vc[d] = llm_st8(llm_ld(v[d], sv[d]), icv[d]);
+        }
+    }
+}
+
+/* Work item: rows [tb * LLM_PREP_TB, +LLM_PREP_TB) of one head, written to the image as
+ * one contiguous run of nt bytes per image row. */
+static void llm_prep8_q_items(void *p, unsigned i0, unsigned i1)
+{
+    const llm_prep8_t *a = (const llm_prep8_t *)p;
+    const unsigned     HD = a->HD, half = HD / 2u, G = a->H / a->KV, T = a->T, GT = G * T;
+    const unsigned     ntb = (T + LLM_PREP_TB - 1u) / LLM_PREP_TB;
+    unsigned           it, d, u;
+    for (it = i0; it < i1; it++) {
+        const unsigned h = it / ntb, t0 = (it % ntb) * LLM_PREP_TB;
+        const unsigned nt = t0 + LLM_PREP_TB < T ? LLM_PREP_TB : T - t0;
+        int8_t         q[LLM_PREP_TB][LLM_MAX_HD];
+        int8_t        *xg = a->qx + (size_t)(h / G) * HD * GT + (size_t)((h % G) * T + t0);
+        for (u = 0u; u < nt; u++) {
+            const unsigned t = t0 + u;
+            if (t < a->n) {
+                const unsigned pp = a->pos + t;
+                const Data_t  *qr = a->q0 + (size_t)t * a->H * HD + (size_t)h * HD;
+                const double  *sq = a->sq + (size_t)h * HD, iq = a->iq[h];
+                const float   *cs = a->cos + (size_t)pp * half, *sn = a->sin + (size_t)pp * half;
+                double         x[LLM_MAX_HD];
+                for (d = 0u; d < HD; d++)
+                    x[d] = llm_ld(qr[d], sq[d]);
+                for (d = 0u; d < half; d++)
+                    q[u][d] = llm_st8(x[d] * (double)cs[d] + -x[d + half] * (double)sn[d], iq);
+                for (d = half; d < HD; d++)
+                    q[u][d] = llm_st8(x[d] * (double)cs[d - half]
+                                      + x[d - half] * (double)sn[d - half], iq);
+            } else {
+                for (d = 0u; d < HD; d++)
+                    q[u][d] = 0;
+            }
+        }
+        for (d = 0u; d < HD; d++) {
+            int8_t *row = xg + (size_t)d * GT;
+            for (u = 0u; u < nt; u++)
+                row[u] = q[u][d];
+        }
+    }
+}
+
+static void llm_attn_prep8(llm_prep8_t *a)
+{
+    unsigned n = a->n;
+    if (n > a->T) n = a->T;
+    if (a->pos >= a->C) n = 0u;
+    else if (n > a->C - a->pos) n = a->C - a->pos;
+    a->n = n;
+    host_parallel(llm_prep8_kv_rows, a, n, 8u, 1u);
+    host_parallel(llm_prep8_q_items, a, a->H * ((a->T + LLM_PREP_TB - 1u) / LLM_PREP_TB), 1u, 1u);
+    a->keys = llm_keys(a->pos, n, a->T, a->C, a->Q);
+}
+"""
+
+
 LLM_C_DMA = r"""
 /* Flush (clean) rows [0, rows) of every group of a group-major [G][C][D]
  * DMA state — for a V cache interleaved by K the same prefix of rows * D
@@ -3384,6 +3542,12 @@ def llm_c_helpers() -> str:
             .replace("SEXP_EMIN_VALUE", str(SEXP_EMIN)).replace("SEXP_NE_VALUE", str(SEXP_NE)))
 
 
+def llm_i8_c_helpers() -> str:
+    """LlmAttnPrep's int8 mode (the 8-bit platform, the prep on the host), emitted after
+    llm_c_helpers() only where a node uses it (helpers "llm_i8")."""
+    return LLM_I8_C
+
+
 def llm_ext_c_helpers() -> str:
     """The host ops of the newer blocks' numerics (doc/plans/CHAT_PLAN.md §31), emitted
     after llm_c_helpers() only where a node uses them (helpers "llm_ext")."""
@@ -3395,6 +3559,6 @@ __all__ = ("LLM_DOMAIN", "LLM_OP_FACTORIES", "LlmNode", "LlmEmbedNode", "LlmResA
            "LlmDequantNode", "LlmAttnPrepNode", "LlmKernelNode", "LlmAttnConvNode", "LlmAttnSoftmaxNode",
            "LlmAttnMergeNode", "RuntimeItem", "HostTable", "llm_c_helpers", "dot8", "rope",
            "silu_table", "gelu_table", "sexp_table", "attn_keys", "v_row_base", "KEY_QUANTUM",
-           "llm_ext_c_helpers",
+           "llm_ext_c_helpers", "llm_i8_c_helpers",
            "TABLE_FILE_BYTES",
            "LLM_C_DMA")

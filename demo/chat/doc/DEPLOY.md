@@ -321,14 +321,16 @@ libraries drive the kernels from the A53.
 
 The 8-bit bitstream ([INT8_PLAN](../../../doc/plans/INT8_PLAN.md) §11.11) runs only
 libraries built for it (`AXI_PLATFORM=kv260_i8`, the 8-bit kernels' drivers), so a
-server on it serves the models that have one: SmolLM2-135M, SmolLM2-360M (the
-fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9), Moonshine base, Piper and BERT-SQuAD.  The
-keys that differ from the int16 server's:
+server on it serves the models that have one — since 2026-12-21 all eight of the int16
+server's: SmolLM2-135M, SmolLM2-360M (the fine-tuned checkpoints of INT8_PLAN §9.5 / §9.9),
+Moonshine base, Piper, BERT-SQuAD, SmolVLM, stories15M and Gemma 3.  The keys that differ
+from the int16 server's:
 
 ```json
 "platform": "kv260_i8",
 "remote": {"dir": "/root/kv260_chat_i8"},
-"server": {"backends": ["smollm2-360m", "moonshine", "smollm2", "bert-squad", "piper"]},
+"server": {"backends": ["smollm2-360m", "moonshine", "smollm2", "bert-squad", "piper", "smolvlm",
+                       "stories15m", "gemma-3-270m-it"]},
 "moonshine": {"weights_dir": "/root/kv260_chat_i8/moonshine_base_weights"},
 "piper": {"weights_dir": "/root/kv260_chat_i8/piper_weights"},
 "fpga": {"bitstream_config": "<the 8-bit bitstream's upload_bitstream.py config>"},
@@ -370,9 +372,19 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
 # generate_llm_project.py --model-name smolvlm-256m-instruct --driver-dirs "$DD" \
 #     --out-dir ../demo/chat/build/llm_project_smolvlm_256m_i8, then llm_board.py --project ... \
 #     --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/smolvlm_weights
+# stories15M: llm_study.py formats --base <the 8-bit policy> (STORIES.md, the 8-bit configuration), then
+# generate_llm_project.py --assets ../demo/chat/assets/stories15m --formats <its 8-bit formats> --model-name stories15m \
+#     --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_stories15m_i8, then llm_board.py --project ... \
+#     --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/stories15m_weights
 ```
 
-stories15M and Gemma 3 have no 8-bit libraries yet.  Piper's is there since
+stories15M's 8-bit library is there since 2026-12-21 (INT8_PLAN §11.11 step 7): 3.75 ms per
+token, `cma_mb` 40 and `weights_dir` `/root/kv260_chat_i8/stories15m_weights` in the
+`stories15m` block ([Stories](STORIES.md#the-8-bit-configuration)); Gemma 3's too: 47.7 ms per
+token, its `llm_models` entry with `project` `build/llm_project_gemma_3_270m_it_i8`,
+`weights_dir` `/root/kv260_chat_i8/gemma_3_270m_it_weights` and `cma_mb` 340 (the 8-bit
+formats from `llm_study.py formats --base pow2+sink+p12+xf5+vc6+a10+vsmx+rowops+hprep+i8a16+i8r1+i8p16+i8o16`,
+then the stories15M commands with its assets).  Piper's is there since
 2026-12-21 (INT8_PLAN §11.11 step 4), so Miranda can speak through this server again;
 BERT-SQuAD's since the same day (step 5): 145 ms per 256-token window, the demo's 50 / 50
 spans through the server (`tests/board_gate.py --results

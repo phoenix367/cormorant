@@ -2985,3 +2985,10 @@ with the host prep, everything on the unit — simulation = study and generated
 C = simulation, a library call sequence past the window, the 2^-13 residual,
 Qwen3; the policy names; the formats rules), the guard's Gemma 3 / Qwen3
 cases (`test_llm_arch.py`), the backend's fewer-rows case.
+
+**The 8-bit configuration** (2026-12-21, [INT8_PLAN](INT8_PLAN.md) §11.11 step 7, bitstream
+`88c703d97c53`): int8 weights and K / V caches, the attention prep on the host with int8
+caches (`LlmAttnPrep` `i8`).  Decode 47.7 ms / token (87.7 above), prefill 256 in 503 ms, a
+307 MiB pool (`cma_mb` 340); bit-exact on the board.  Post-training quantized: perplexity
+36.568 against float's 36.748, but the KL 12× the int16 library's — the answers keep the
+facts and leave float's wording sooner.

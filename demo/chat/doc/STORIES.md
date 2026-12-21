@@ -128,3 +128,34 @@ bit-exact with the simulation on the three story prompts and a second turn.
   intermediates 1.7), and in normal memory the embedding table, 17.6 MiB —
   int16 at the residual's 2^-15, exact for this checkpoint's float16 values
   (CHAT_PLAN §27) — and the tokenizer, ~17 MiB of Python objects.
+
+## The 8-bit configuration
+
+On the 8-bit bitstream (`88c703d97c53`, [INT8_PLAN](../../../doc/plans/INT8_PLAN.md)
+§11.11 step 7; [the server's 8-bit setup](DEPLOY.md#the-8-bit-configuration)) the library
+runs int8 weights with the 8-bit SmolLM2 libraries' policy
+(`pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16`): every linear W8A16 on
+ConvKernel8, int8 K / V caches.  The checkpoint is the original one, post-training
+quantized: no fine-tuning was needed.
+
+```bash
+F8=$PWD/demo/chat/assets/study/stories15m/formats_i8.json
+.venv-export/bin/python demo/chat/scripts/llm_study.py formats --assets demo/chat/assets/stories15m \
+    --base pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16 --out $F8   # ~1 min
+cd inference-scheduler
+AXI_PLATFORM=kv260_i8 $PY ../demo/chat/scripts/llm_sched_check.py --assets ../demo/chat/assets/stories15m \
+    --formats $F8 --save gate8.json                    # simulation == study, bit for bit
+AXI_PLATFORM=kv260_i8 $PY ../demo/chat/scripts/generate_llm_project.py --assets ../demo/chat/assets/stories15m \
+    --formats $F8 --model-name stories15m --driver-dirs "$DD" \
+    --out-dir ../demo/chat/build/llm_project_stories15m_i8          # the four 8-bit drivers
+AXI_PLATFORM=kv260_i8 $PY ../demo/chat/scripts/llm_board.py --project ../demo/chat/build/llm_project_stories15m_i8 \
+    --remote-dir /root/kv260_chat_i8 --weights-dir /root/kv260_chat_i8/stories15m_weights
+```
+
+| | int16 | 8-bit |
+|---|---:|---:|
+| perplexity, held-out TinyStories (float 3.314) | 3.322 (+0.24 %) | 3.339 (+0.75 %) |
+| next token as float's, held-out | 99.0 % | 97.8 % |
+| decode (the A53 driving) | 5.7–6.8 ms per token | 3.75 ms per token |
+| prefill 16 / 64 / 255 tokens | 8 / 12 / 32 ms | 4 / 9 / 30 ms |
+| DMA pool (`cma_mb`) | 34.8 MiB (50) | 20.8 MiB (40) |

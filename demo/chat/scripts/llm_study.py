@@ -848,6 +848,11 @@ class Model:
         input is ConvKernel's P.V output; int8 weights per output channel; the exact
         block-shifted sums; rne + saturation to int16 at the output's exponents (row ops read
         it)."""
+        if key == "lm" and x.shape[0] > self.LM8_ROWS:
+            # the head in row pieces (the rows are independent, the statistics take maxima and
+            # sums): a 1024-row window over Gemma 3's 262144 columns is 2 GiB per temporary
+            return np.concatenate([self.lin8(x[i:i + self.LM8_ROWS], l, key, ci, co)
+                                   for i in range(0, x.shape[0], self.LM8_ROWS)])
         s8 = i8spec()
         wq, fw = self.w[(l, key)]
         K = wq.shape[0]
@@ -932,6 +937,7 @@ class Model:
                        int(((r == I16_LO) | (r == I16_HI)).sum()), r.size)
         return r / p2(eo)[None, :]
 
+    LM8_ROWS = 128        # lin8: the LM head's rows per piece
     P8_BASE = 6           # P's int8 base exponent: 127 * 2^-6 > 1, blocks down to 2^-13
     P8_SRC = 14           # the softmax writes P at 2^-14 (int16) before the block rounding
 
@@ -1077,6 +1083,18 @@ class Model:
         if (self.hattn or self.xattn) and cls == "q":   # RoPE(q) stays inside the float attention region
             self.stats.add(cls, l, float(np.abs(y).max()), 0, y.size)
             return y.reshape(T, nh, HD)
+        if self.q and self.i8_r1 and cls in ("q", "k") and not self.exact(cls):
+            # the host prep of the 8-bit platform (heads beyond the unit's ROPE: hprep; src/llm_nodes.py
+            # LlmAttnPrep i8): the double RoPE rounded once at the int8 exponents, saturated to
+            # [-127, 127] as RowOpsKernel8's K_I8
+            c8 = cls + "8"
+            ev = (np.asarray(self.fmt[(c8, l)], np.int64).reshape(-1) if (c8, l) in self.fmt
+                  else np.asarray(self.Eh(cls, l, nh), np.int64) - 8)
+            ev = np.repeat(np.broadcast_to(ev, (nh,)).astype(np.int64), HD)
+            yr = np.clip(np.rint(y * p2(ev)[None, :]), -127, 127)
+            self.stats.add(cls, l, float(np.abs(yr / p2(ev)[None, :]).max()) if yr.size else 0.0,
+                           int((np.abs(yr) == 127).sum()), yr.size)
+            return (yr / p2(ev)[None, :]).reshape(T, nh, HD)
         return self.host(y, cls, l, e).reshape(T, nh, HD)
 
     def resadd(self, h, d, l):

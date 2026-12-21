@@ -3266,6 +3266,80 @@ encoders; no new RTL.
   2026-12-21 (`/root/kv260_chat_i8/smolvlm_weights`, `cma_mb` 320): a 48-token answer
   about an image in 4.2 s, a follow-up about the same image in 0.4 s.
 
+**Step 7: stories15M and Gemma 3 270M (2026-12-21).**  The chat server's last two int16 models
+on the 8-bit bitstream, with the 8-bit SmolLM2 libraries' Llama path (`LlamaFrontend(i8=True)`):
+every linear W8A16 on ConvKernel8, int8 K / V caches, P at 2^-14, o int16.
+- **stories15M** (`libstories15m.so`, policy `pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16`,
+  the original checkpoint post-training quantized — no fine-tuning):
+
+  | (`llm_study.py study`, against float: ppl 3.314) | ppl | top-1 held-out | KL held-out | identical |
+  |---|---:|---:|---:|---:|
+  | int16 (`pow2+sink+p12+vsmx+rowops+drope`) | 3.322 (+0.24 %) | 0.990 | 0.0008 | 2 / 12 |
+  | 8-bit | 3.339 (+0.75 %) | 0.978 | 0.0026 | 0 / 12 |
+
+  The stories read as float's, worded differently a little sooner.  Gates, all bit-exact:
+  `llm_sched_check.py` (the four prompts with a second turn, 32 decode steps each),
+  `llm_host_emu.py` (4 × 33 logits vectors, re-open identical), the board (`llm_board.py
+  --reopen`, 88c703d97c53: 4 × 33 with the R5 and then the A53 driving).
+
+  | board | int16 (b4e63457057a, 250 MHz) | 8-bit |
+  |---|---:|---:|
+  | decode | 5.7 / 6.3 / 6.8 ms at positions 32 / 128 / 240 | 3.75 ms (the gate's 128 steps) |
+  | prefill 16 / 64 / 255 | 8 / 12 / 32 ms | 4.2 / 9.2 / 29.8 ms |
+  | DMA pool (`cma_mb`) | 34.8 MiB (50) | 20.8 MiB (40) |
+
+  Decode runs on the A53 (the R5 policy: its overhead 7.4 % of the predicted 8.2 ms; forced
+  onto the R5 it takes 4.14 ms).  Served since 2026-12-21 (`/root/kv260_chat_i8/stories15m_weights`).
+- **Gemma 3 270M** (`libgemma_3_270m_it.so`, policy
+  `pow2+sink+p12+xf5+vc6+a10+vsmx+rowops+hprep+i8a16+i8r1+i8p16+i8o16`, post-training quantized).
+  Its 256-dim heads are beyond the row-ops unit's ROPE (≤ 128), so its int16 library preps the
+  attention on the host (`hprep`); the 8-bit platform needed that prep with int8 caches:
+  - **`LlmAttnPrep` `i8`** (`inference-scheduler/src/llm_nodes.py`, C `llm_attn_prep8`): RoPE
+    in double, K / V rounded once into the int8 caches (sat ±127, RowOpsKernel8's K_I8), q
+    into ConvKernel8's int8 q image at kw = 1 (`qx[g][d][p]`, p = h'·T + t); the caches
+    flushed as int16 pairs.  `LlamaFrontend(i8=True)` accepts `hprep` (prep on the host
+    throughout) besides `drope`; `llm_study.py`'s `rope()` rounds q / k once at the int8
+    exponents under `i8r1` without the unit (`test_attn8.py` `TestLlama8HostPrep`: the tiny
+    Llama with hprep, simulation = study, generated C = simulation).
+  - **The study's LM head in row pieces** (`Model.lin8`, `LM8_ROWS` = 128): a 1024-row
+    window over 262 144 columns took 32.7 GB and the OOM killer; in pieces 24.6 GB, the
+    stories15M study identical (metrics and texts).
+
+  | (`llm_study.py study`, against float: ppl 36.748) | top-1 prompts / held-out | KL held-out | ppl | identical |
+  |---|---:|---:|---:|---:|
+  | int16 library (CHAT_PLAN §31) | 0.966 / 0.971 | 0.0063 | 37.037 (+0.79 %) | — |
+  | 8-bit | 0.862 / 0.890 | 0.073 | 36.568 (−0.49 %) | 2 / 12 |
+
+  Within the perplexity gate, but the KL is 12× the int16 library's (SmolLM2-135M before
+  fine-tuning: 0.018, §9.5): the answers keep float's facts (the capital, Jane Austen,
+  17 + 25, the prime test) and leave its wording within about ten tokens; the word problem
+  comes out right (6 apples, where float stops at 8); the sky's answer loses "Rayleigh".
+  Fine-tuning against the specification (`llm_qat.py`, §9.5) is the lever if that matters;
+  it is untried on Gemma (it wraps the transformers model, whose Gemma 3 blocks it would
+  inherit).
+
+  Gates, all bit-exact: `llm_sched_check.py` (factual with a second turn, summarise,
+  multi-turn, long-summary — 652 tokens through the sliding window), `llm_host_emu.py`
+  (5 × 33 logits vectors, re-open identical), the board (5 × 33 with the R5 and then the A53
+  driving).  `llm_lib_check.py` reported `ok: false` on its CMA rule (14 MB short after a
+  close): the page cache of the 611 MB of weights in CMA pages — after a cache drop CmaFree
+  was back at 1406 MB, above where the session began.
+
+  | board | int16 (b4e63457057a, 250 MHz) | 8-bit |
+  |---|---:|---:|
+  | decode (the R5 driving) | 87.7 ms / token | 47.7 ms / token (A53: 49.3) |
+  | prefill 16 / 64 / 256 | 137 / 178 / 565 ms | 70 / 146 / 503 ms |
+  | the 652-token prompt | 1.61 s | 1.44 s |
+  | `llm_open` cold / warm | 58 s / 1.7 s | 42 s / 1.3 s |
+  | DMA pool (`cma_mb`) | 548 MiB (680) | 307 MiB (340; 294–320 MB measured) |
+  | weight files | 846 MiB | 611 MiB |
+
+  Served since 2026-12-21 (`llm_models.gemma-3-270m-it` with `project`
+  `build/llm_project_gemma_3_270m_it_i8`, `weights_dir`
+  `/root/kv260_chat_i8/gemma_3_270m_it_weights`): "The capital of France is Paris." after
+  the cold open, the word problem's 60 tokens in 3.4 s.  With it the 8-bit chat server
+  serves all eight models of the int16 one.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer
