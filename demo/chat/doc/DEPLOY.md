@@ -394,6 +394,32 @@ spans through the server (`tests/board_gate.py --results
 ../bert_squad/build_kv260_i8/results.json`); SmolVLM's too (step 6): one image in 1.18 s,
 38.5 tokens/s, `cma_mb` 320 in the `smolvlm` block ([SmolVLM](SMOLVLM.md#the-8-bit-configuration)).
 
+The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`) from the server
+process's XRT buffer mappings (`/dev/dri/renderD128` in `/proc/<pid>/maps`) with each model
+loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpga)):
+
+| Backend | Pool | `cma_mb` |
+|---|---:|---:|
+| `smollm2-135m-instruct` | 177.2 MiB | 210 |
+| `smollm2-360m-instruct` | 440.1 MiB | 490 |
+| `smolvlm-256m-instruct` | 289.6 MiB | 320 |
+| `gemma-3-270m-it` | 307.1 MiB | 340 |
+| `stories15m` | 20.8 MiB | 40 |
+| `bert-squad` | 135.6 MiB | 224 (fixed in its backend, sized for the int16 pool) |
+| `piper-lessac-medium` | 40.7 MiB | 55 |
+| `moonshine-base` | 111.0 MiB | 140 |
+
+- **Beside each pool** a library maps the R5 command ring (1 MiB) and a 4 KiB buffer;
+  SmolVLM also maps its image-patch input (1.5 MiB).  The pools equal the generated
+  projects' `INFERENCE_BUF_POOL_SIZE_BYTES`, except BERT's, which is the pool line of its
+  `report.md` (its header's figure is an upper bound without slot reuse).
+- **What fits.**  The eight pools add up to 1522 MiB, more than the about 1350 MB of CmaFree
+  after the deploy's clean-up.  With `resident` `auto` SmolLM2-360M, Moonshine base,
+  SmolLM2-135M, BERT, Piper and stories15M load at startup; SmolVLM's first request evicted
+  SmolLM2-360M, and Gemma then loaded beside the other six.
+- **Measuring a pool.**  A difference of CmaFree readings does not measure one: the
+  processes' own memory can sit in free CMA pages until a buffer needs them.
+
 ## Several models on one FPGA
 
 The board has 1400 MiB of CMA (`cma=1400M`; Ubuntu's image sets 1000M —

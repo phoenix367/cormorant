@@ -886,6 +886,54 @@ facts:
     - {file: .claude/skills/llm-onboard/SKILL.md, dotall: true,
        regex: 'Served pools: BERT (?P<bert>\d+), SmolLM2-135M (?P<smollm2_135m>\d+),\s+SmolLM2-360M (?P<smollm2_360m>\d+), SmolVLM (?P<smolvlm_256m>\d+) MiB'}
 
+- id: chat.pool_mib_i8
+  kind: recorded
+  title: DMA pool of each chat model's 8-bit library (platform kv260_i8), MiB
+  value: {bert: 135.6, smollm2_135m: 177.2, smollm2_360m: 440.1, smolvlm_256m: 289.6, gemma: 307.1, stories15m: 20.8,
+          piper: 40.7, moonshine_base: 111.0}
+  tolerance: 0.5                             # MiB: SMOLVLM.md rounds to whole MiB
+  provenance:
+    commit: 21550f5
+    date: 2026-12-21
+    how: "measured on the board (bitstream 88c703d97c53, the 8-bit chat server with every model loaded in
+          turn): the sizes of the server process's XRT buffer mappings (/dev/dri/renderD128 in /proc/<pid>/maps)
+          — beside each pool the R5 command ring (1 MiB) and a 4 KiB buffer, SmolVLM's image-patch input
+          (1.5 MiB); equal to the generated projects' INFERENCE_BUF_POOL_SIZE_BYTES (BERT: its report.md's pool;
+          its header's figure is an upper bound without slot reuse).  Moonshine base's library is the
+          round-on-load (i8eb) project, generated outside demo/asr/build, so it is not verified here.
+          CmaFree differences do not measure a pool: process memory sits in free CMA pages"
+  depends_on:                                # what changes a pool's size
+    - platforms/kv260_i8.json
+    - inference-scheduler/src/codegen/_core.py
+    - inference-scheduler/src/codegen/multi.py
+    - inference-scheduler/src/tensor.py
+    - inference-scheduler/src/llm_entries.py
+    - inference-scheduler/src/llama.py
+    - inference-scheduler/src/vit.py
+    - inference-scheduler/src/piper.py
+    - inference-scheduler/src/moonshine.py
+    - inference-scheduler/src/bert8.py
+    - inference-scheduler/src/matmul_conv8.py
+  verify:
+    bert: {file: demo/bert_squad/build_kv260_i8/project/report.md, regex: 'Pool size \(total incl\. weights\) \| [\d ]+ elem \(([\d.]+) MiB\)', type: float}
+    smollm2_135m: {file: demo/chat/build/llm_project_smollm2_135m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    smollm2_360m: {file: demo/chat/build/llm_project_smollm2_360m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    smolvlm_256m: {file: demo/chat/build/llm_project_smolvlm_256m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    gemma: {file: demo/chat/build/llm_project_gemma_3_270m_it_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    stories15m: {file: demo/chat/build/llm_project_stories15m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    piper: {file: demo/tts/build/piper_project_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+  mentions:
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `bert-squad` \| (?P<bert>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `smollm2-135m-instruct` \| (?P<smollm2_135m>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `smollm2-360m-instruct` \| (?P<smollm2_360m>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `smolvlm-256m-instruct` \| (?P<smolvlm_256m>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `gemma-3-270m-it` \| (?P<gemma>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `stories15m` \| (?P<stories15m>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `piper-lessac-medium` \| (?P<piper>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `moonshine-base` \| (?P<moonshine_base>[\d.]+) MiB'}
+    - {file: demo/chat/doc/STORIES.md, regex: '^\| DMA pool \(`cma_mb`\) \| [\d.]+ MiB \(\d+\) \| (?P<stories15m>[\d.]+) MiB'}
+    - {file: demo/chat/doc/SMOLVLM.md, regex: '^\| DMA pool \(`cma_mb`\) \| \d+ MiB \(\d+\) \| (?P<smolvlm_256m>\d+) MiB'}
+
 - id: chat.cma_mb
   kind: value
   title: the CMA (MB) each chat backend declares while loaded — its pool plus buffers and a margin;
