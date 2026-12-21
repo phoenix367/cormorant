@@ -1,0 +1,38 @@
+#!/bin/sh
+# Copyright 2026 Ivan Gubochkin
+# SPDX-License-Identifier: Apache-2.0
+
+# cormorant commit-msg hook: refuse a commit whose message has a
+# "Co-Authored-By: Claude" line (in any case, as a trailer or anywhere in a
+# line; git's comment lines, which it strips, do not count).  It checks the
+# message, so it is a commit-msg hook: git writes the message only after the
+# pre-commit hook (tools/facts/pre-commit) has run.
+#
+#   install (once per clone):  sh tools/hooks/commit-msg --install [--force]
+#   skip once:                 git commit --no-verify
+#
+# --install copies this file into the clone's hooks directory, so it guards
+# every branch and worktree, also those without tools/hooks; an existing
+# commit-msg hook that is not this one is replaced only with --force.
+mark="cormorant commit-msg hook"
+
+if [ "$1" = --install ]; then
+    hooks=$(git rev-parse --git-path hooks) || exit 2
+    dst="$hooks/commit-msg"
+    if [ -e "$dst" ] && ! grep -q "$mark" "$dst" && [ "$2" != --force ]; then
+        echo "$dst exists and is another hook; replace it: sh $0 --install --force" >&2
+        exit 1
+    fi
+    mkdir -p "$hooks" && cp "$0" "$dst" && chmod 755 "$dst" || exit 1
+    echo "installed $dst: git commit refuses a message with a Co-Authored-By: Claude line"
+    exit 0
+fi
+
+msg=${1:?usage: commit-msg MESSAGE_FILE | --install [--force]}
+if awk '!/^#/ && tolower($0) ~ /co-authored-by:[ \t]*claude/ { print "  line " NR ": " $0; found = 1 }
+        END { exit !found }' "$msg" >&2; then
+    echo "commit refused: the message has a Co-Authored-By: Claude line (tools/hooks/commit-msg);" \
+         "remove it and commit again" >&2
+    exit 1
+fi
+exit 0

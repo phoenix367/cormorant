@@ -45,7 +45,10 @@ python3 .claude/agents/run-tests/run_tests.py --list             # suites and ba
   ([README](../../tools/facts/README.md)).  Run it alone with
   `python3 tools/facts/facts.py check`; `fix` rewrites stale counts.
   `python3 tools/facts/facts.py install-hook` makes every `git commit`
-  check the facts its staged files touch (a pre-commit hook).
+  check the facts its staged files touch (a pre-commit hook), and
+  `sh tools/hooks/commit-msg --install` refuse a message with a
+  `Co-Authored-By: Claude` line (a commit-msg hook: git writes the message
+  after pre-commit).
 - **Where things go.**  Logs, JUnit XML and `report.json` are written to
   `$CLAUDE_JOB_DIR/tmp/run-tests-<time>/` (or `/tmp/run-tests-<uid>-<time>/`).
 - **The baselines.**  After adding tests,

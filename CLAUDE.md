@@ -14,6 +14,8 @@ Documentation index: `doc/README.md` — docs are grouped in `doc/build-and-test
 
 **Fact registry:** `facts.yaml` lists the facts that code and docs state in several places — test counts, the bitstream id, CLI flags and script-to-script flags, kernel register maps, VectorOP codes, the supported ops, event-stream kinds, HTTP routes, ctypes bindings, config keys, the platform JSON and kernel bounds, UIO names, clocks, the toolchain release, pool sizes, headline board results and FPGA utilization, the voice samples and the demo video link — with where each is true and every place that repeats it.  `python3 tools/facts/facts.py check` verifies them (`fix` rewrites stale counts; `impact FILE` lists what must change with a file; `changed` checks the facts a branch touches) — `tools/facts/README.md`.  `facts.py install-hook` (once per clone) makes `git commit` refuse a commit that leaves a fact it touches stale; `git commit --no-verify` skips it.  When you find the same fact stale in two places, add it to the registry.
 
+**Commit messages** carry no `Co-Authored-By: Claude` line: `tools/hooks/commit-msg` (a commit-msg hook, `sh tools/hooks/commit-msg --install` once per clone) refuses them.
+
 ## Build System
 
 All five kernels live under `kernels/` and are built from a single top-level CMake project, all five in SystemVerilog (`kernels/vectorop_rtl/`, `kernels/conv_rtl/`, `kernels/matmul_rtl/`, `kernels/pool_rtl/`, `kernels/rowops_rtl/`); the first four keep their C++ reference model in `model/` (`kernels/vectorop_rtl/model/`, `kernels/conv_rtl/model/`, `kernels/matmul_rtl/model/`, `kernels/pool_rtl/model/`: the retired Vitis HLS kernels' C++ without the HLS pragmas; `add_subdirectory(model)` in each RTL kernel's CMakeLists).
