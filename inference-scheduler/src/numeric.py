@@ -98,7 +98,7 @@ DMA_KINDS = ("i32", "f32", "i8")
 
 def empty() -> dict:
     return {"exp": {}, "chexp": {}, "host": {}, "state": [], "test_fill": {}, "layout": {}, "dma": {},
-            "u8": [], "engine": {}, "ablk": []}
+            "u8": [], "engine": {}, "ablk": [], "wenc": {}}
 
 
 def parse(model) -> dict:
@@ -186,6 +186,19 @@ def apply(tensors: dict, meta: dict, dtype) -> None:
             t.packed_data = None
     for name in meta["test_fill"]:
         _get(tensors, name, "test_fill")
+    for name, rec in meta.get("wenc", {}).items():
+        # a MatMul weight its frontend wrote encoded (encode_matmul_array, graph_builder):
+        # the exponents it was encoded for, checked by encode_matmul_weights
+        t = _get(tensors, name, "wenc")
+        if platform_config.is_i8():
+            raise NumericError(f"weight '{name}': encoded for the int16 platform "
+                               f"(AXI_PLATFORM={platform_config.name()})")
+        if t.data is None or t.exp is not None:
+            raise NumericError(f"weight '{name}': wenc on a tensor that is not a constant weight")
+        if int(rec.get("F", -1)) != dtype.frac_bits:
+            raise NumericError(f"weight '{name}': encoded for F = {rec.get('F')}, the type has "
+                               f"{dtype.frac_bits} fraction bits")
+        t.wenc = (np.asarray(rec["a"], np.int64), np.asarray(rec["c"], np.int64), int(rec["sat"]))
     for name in meta.get("ablk", []):
         _get(tensors, name, "ablk")
         if not platform_config.is_i8():
@@ -226,6 +239,49 @@ def has_numeric(t) -> bool:
 _ENCODE_BLOCK = 1 << 20          # weight elements per block of encode_matmul_weights
 
 
+def encode_matmul_array(w, rows, cols, F: int, lo: int, hi: int):
+    """``w`` ([K][M] or [..][K][M], any float type: read as float32 values, as the
+    initializer holds them) at the rank-1 exponent e[i][j] = rows[i] + cols[j]:
+    (float32 raw / 2^F, raw = clip(round(w * 2^e), lo, hi), the saturated count) —
+    a block of rows at a time (float64 temporaries of a whole LM head would take GBs).
+    What encode_matmul_weights makes of a weight; the frontends call it to write a
+    weight encoded (graph_builder.GraphBuilder._mm_init)."""
+    w = np.asarray(w)
+    k, m = w.shape[-2], w.shape[-1]
+    w3 = w.reshape(-1, k, m)
+    rows, cols = np.asarray(rows, np.int64), np.asarray(cols, np.int64)
+    out = np.empty(w3.shape, np.float32)
+    n_sat = 0
+    step = max(1, _ENCODE_BLOCK // max(1, w3.shape[0] * m))
+    for r0 in range(0, k, step):
+        e = np.add.outer(rows[r0:r0 + step], cols)
+        r = np.round(w3[:, r0:r0 + step].astype(np.float32).astype(np.float64)
+                     * np.power(2.0, e.astype(np.float64))[None])
+        n_sat += int(((r < lo) | (r > hi)).sum())
+        r = np.clip(r, lo, hi)
+        out[:, r0:r0 + step] = (r / float(1 << F)).astype(np.float32)
+    return out.reshape(w.shape), n_sat
+
+
+def weight_exponents(rows, cols, k: int, m: int) -> np.ndarray:
+    """wexp[i][j] = rows[i] + cols[j] in the narrowest integer type that holds it — a
+    broadcast view when ``rows`` or ``cols`` is one value (no array of K x M), else
+    filled a block of rows at a time."""
+    rows, cols = np.asarray(rows, np.int64), np.asarray(cols, np.int64)
+    e_lo, e_hi = int(rows.min() + cols.min()), int(rows.max() + cols.max())
+    etype = next(t for t in (np.int8, np.int16, np.int32, np.int64)
+                 if np.iinfo(t).min <= e_lo and e_hi <= np.iinfo(t).max)
+    if (rows == rows[0]).all():
+        return np.broadcast_to((rows[0] + cols).astype(etype)[None, :], (k, m))
+    if (cols == cols[0]).all():
+        return np.broadcast_to((rows + cols[0]).astype(etype)[:, None], (k, m))
+    wexp = np.empty((k, m), etype)
+    step = max(1, _ENCODE_BLOCK // max(1, m))
+    for r0 in range(0, k, step):
+        wexp[r0:r0 + step] = np.add.outer(rows[r0:r0 + step], cols)
+    return wexp
+
+
 def encode_matmul_weights(nodes, dtype) -> Dict[str, int]:
     """Encode the constant B of every MatMul whose A or C has an exponent at
     the rank-1 weight exponent.  Returns {weight name: saturated count}.
@@ -256,44 +312,40 @@ def encode_matmul_weights(nodes, dtype) -> Dict[str, int]:
         if fa.size != sn.k or fo.size != sn.m:
             raise NumericError(f"MatMul '{sn.onnx_node.name}': exponent sizes")
         rows, cols = F - fa.astype(np.int64), fo.astype(np.int64)
+        wenc = getattr(b, "wenc", None)
+        if wenc is not None:
+            for side, want, got in (("A", F - np.broadcast_to(wenc[0], (sn.k,)), rows),
+                                    ("C", np.broadcast_to(wenc[1], (sn.m,)), cols)):
+                bad = np.flatnonzero(want != got)
+                if bad.size:
+                    i = int(bad[0])
+                    raise NumericError(
+                        f"weight '{b.onnx_name}': written encoded for other exponents than "
+                        f"MatMul '{sn.onnx_node.name}' reads it at ({side} channel {i}: "
+                        f"{int(want[i])} written, {int(got[i])} read; the row term F - f_A for A)")
         if b.onnx_name in done:
             if not np.array_equal(done[b.onnx_name], np.add.outer(rows, cols)):
                 raise NumericError(f"weight '{b.onnx_name}' read by MatMuls with different "
                                    f"exponents")
             continue
-        # wexp[i][j] = f_out[j] + F - f_in[i], stored in the narrowest integer
-        # type that holds it — a broadcast view when the input or the output
-        # exponent is one per tensor (no array of K x M); the encoding runs in
-        # row blocks (float64 temporaries of a whole LM head would take GBs) —
-        # element-wise the same arithmetic
-        e_lo, e_hi = int(rows.min() + cols.min()), int(rows.max() + cols.max())
-        etype = next(t for t in (np.int8, np.int16, np.int32, np.int64)
-                     if np.iinfo(t).min <= e_lo and e_hi <= np.iinfo(t).max)
-        full = False
-        if (rows == rows[0]).all():
-            wexp = np.broadcast_to((rows[0] + cols).astype(etype)[None, :], (sn.k, sn.m))
-        elif (cols == cols[0]).all():
-            wexp = np.broadcast_to((rows + cols[0]).astype(etype)[:, None], (sn.k, sn.m))
+        # wexp[i][j] = f_out[j] + F - f_in[i] (weight_exponents); data = raw / 2^F
+        # (encode_matmul_array) — unless the frontend wrote the weight encoded (wenc)
+        if wenc is not None:
+            sat[b.onnx_name] = wenc[2]
         else:
-            wexp, full = np.empty((sn.k, sn.m), etype), True          # [K][M]
-        w = b.data.reshape(-1, sn.k, sn.m)
-        out = np.empty(w.shape, np.float32)
-        n_sat = 0
-        step = max(1, _ENCODE_BLOCK // max(1, w.shape[0] * sn.m))
-        for r0 in range(0, sn.k, step):
-            e = np.add.outer(rows[r0:r0 + step], cols)
-            if full:
-                wexp[r0:r0 + step] = e
-            r = np.round(w[:, r0:r0 + step].astype(np.float64)
-                         * np.power(2.0, e.astype(np.float64))[None])
-            n_sat += int(((r < lo) | (r > hi)).sum())
-            r = np.clip(r, lo, hi)
-            out[:, r0:r0 + step] = (r / float(1 << F)).astype(np.float32)
-        sat[b.onnx_name] = n_sat
-        b.data = out.reshape(b.data.shape)
-        b.wexp = wexp
-        del out, wexp
+            out, sat[b.onnx_name] = encode_matmul_array(b.data.reshape(-1, sn.k, sn.m), rows, cols,
+                                                        F, lo, hi)
+            b.data = out.reshape(b.data.shape)
+            del out
+        b.wexp = weight_exponents(rows, cols, sn.k, sn.m)
         done[b.onnx_name] = b.wexp          # (the weight store's copy, when one is active)
+    for sn in nodes:                        # a weight written encoded is read only as a MatMul's B
+        for i, t in enumerate(getattr(sn, "inputs", ())):
+            if getattr(t, "wenc", None) is not None and (
+                    i != 1 or not isinstance(sn, MatmulNode) or t.onnx_name not in done):
+                node = getattr(getattr(sn, "onnx_node", None), "name", "?")
+                raise NumericError(f"weight '{t.onnx_name}': written encoded, but read by "
+                                   f"{type(sn).__name__} '{node}' as values")
     return sat
 
 

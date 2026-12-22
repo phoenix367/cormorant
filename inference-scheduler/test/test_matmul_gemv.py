@@ -21,6 +21,7 @@ import host_emu  # noqa: E402
 from helpers import matmul_impl  # noqa: E402
 from src._matmul_hw_config import MATMUL_GEMV_MAX_M  # noqa: E402
 from src.codegen import CodeGenerator  # noqa: E402
+from src.dtype import AP_FIXED_16_8  # noqa: E402
 from src.graph import OnnxGraph  # noqa: E402
 from src.matmul_gemv import choose_gemv, ineligible_reason  # noqa: E402
 from src.nodes import MatmulNode, conv_lowered_b_image  # noqa: E402
@@ -88,7 +89,8 @@ class TestGemvSelection(unittest.TestCase):
         sn, = _mm(g)
         self.assertEqual(sn.gemv_kw, 4)
         b = sn.inputs[1]
-        np.testing.assert_array_equal(b.packed_data, conv_lowered_b_image(b.data, k, m, 4))
+        np.testing.assert_array_equal(AP_FIXED_16_8.image_values(b.packed_data),
+                                      conv_lowered_b_image(b.data, k, m, 4))
         self.assertEqual(g.matmul_gemv_stats["kw>1"], 1)
 
     def test_kw_hint_falls_back_to_plain_b(self):
@@ -154,7 +156,7 @@ class TestRtlImagePolicy(unittest.TestCase):
         sn, = _mm(g)
         self.assertEqual(sn.gemv_kw, 4)
         self.assertFalse(sn.b_packed)
-        np.testing.assert_array_equal(sn.inputs[1].packed_data,
+        np.testing.assert_array_equal(AP_FIXED_16_8.image_values(sn.inputs[1].packed_data),
                                       conv_lowered_b_image(sn.inputs[1].data, k, m, 4))
         # HLS: the pin only steers a ConvKernel lowering; 16 rows stay tiled
         with matmul_impl("hls"):

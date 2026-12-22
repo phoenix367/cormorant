@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.graph   import OnnxGraph
 from src.codegen import CodeGenerator
+from src.dtype   import AP_FIXED_16_8
 from src.nodes   import ConvNode, SchedulerError
 
 
@@ -852,8 +853,10 @@ class TestConvTwoLayerVGG(unittest.TestCase):
         # zero for padded lanes; W1's single tile is a half tile (8 lanes).
         from src._conv_hw_config import CONV_WEIGHT_PORT_ELEMS
         w1 = next(t for t in self.graph.weight_tensors if t.onnx_name == "W1")
-        logical = w1.data.reshape(64, 3, 3, 3)
-        packed  = w1.packed_data.reshape(64, 1, 3, 3, CONV_WEIGHT_PORT_ELEMS)
+        # (rounded: with a weight store the image is held as the .dat's words)
+        q = AP_FIXED_16_8
+        logical = q.quantize(w1.data.reshape(64, 3, 3, 3))
+        packed  = q.quantize(q.image_values(w1.packed_data)).reshape(64, 1, 3, 3, CONV_WEIGHT_PORT_ELEMS)
         for c in range(3):
             self.assertTrue((packed[:, 0, :, :, c] == logical[:, c]).all())
         self.assertTrue((packed[:, 0, :, :, 3:] == 0).all())
@@ -863,9 +866,10 @@ class TestConvTwoLayerVGG(unittest.TestCase):
         # tile's lane order and the per-m stride.
         from src._conv_hw_config import CONV_TILE_IC
         w2 = next(t for t in self.graph.weight_tensors if t.onnx_name == "W2")
-        logical = w2.data.reshape(64, 64, 3, 3)
+        q = AP_FIXED_16_8
+        logical = q.quantize(w2.data.reshape(64, 64, 3, 3))
         self.assertEqual(w2.numel, 64 * 4 * 3 * 3 * CONV_TILE_IC)
-        packed = w2.packed_data.reshape(64, 4, 3, 3, CONV_TILE_IC)
+        packed = q.quantize(q.image_values(w2.packed_data)).reshape(64, 4, 3, 3, CONV_TILE_IC)
         for ict in range(4):
             for c in range(CONV_TILE_IC):
                 self.assertTrue((packed[:, ict, :, :, c] == logical[:, ict * CONV_TILE_IC + c]).all())

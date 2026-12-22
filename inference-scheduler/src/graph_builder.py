@@ -28,7 +28,7 @@ import onnx.helper as oh
 import onnx.numpy_helper as nph
 from onnx import TensorProto
 
-from . import numeric, weight_store
+from . import numeric, platform_config, weight_store
 from .llm_nodes import LLM_DOMAIN
 
 F = 8               # the kernels' output shift (floor(acc / 2^F)); ap_fixed<16,8>
@@ -76,6 +76,8 @@ class GraphBuilder:
         self._inits: Dict[str, np.ndarray] = {}      # float32 when the graph is made (_make_model)
         self._int_inits: Dict[str, np.ndarray] = {}  # int64 (a Slice's starts / ends)
         self._meta = numeric.empty()
+        self._mm_reads: Dict[str, List[Tuple[str, str]]] = {}   # MatMul weight -> its (x, y)s
+        self._mm_late: set = set()                              # encoded by _mm_finish
         self._e = ename
 
     def _t(self, name, shape, elem=TensorProto.FLOAT, exp=None, chexp=None, host=None, state=False,
@@ -107,6 +109,69 @@ class GraphBuilder:
             self._inits[name] = arr
         return name
 
+    def _mm_init(self, x, wname, W, y):
+        """The initializer ``wname`` of a MatMul y = x . W (W [K][M]; after y's tensor).
+        On the int16 platform, with x's or y's exponent known, it holds the weight's
+        encoded values — numeric.encode_matmul_array, what encode_matmul_weights would
+        make of it — and the record ``wenc`` says for which exponents, so no raw float32
+        copy of the weight reaches the weight store.  Encoded here when x and y exist
+        already; else (a row piece's input made later) the raw weight now and encoded in
+        ``_mm_finish``, when every exponent is final."""
+        self._mm_reads.setdefault(wname, []).append((x, y))
+        if wname in self._inits:
+            return wname
+        W = np.asarray(W)
+        if W.ndim != 2 or platform_config.is_i8():
+            return self._init(wname, W)
+        if x not in self._vi or y not in self._vi:
+            self._mm_late.add(wname)
+            return self._init(wname, W)
+        e = self._mm_exps(x, y, *W.shape)
+        if e is None:
+            return self._init(wname, W)
+        self._init(wname, self._mm_encode(wname, W, *e))
+        return wname
+
+    def _mm_exps(self, x, y, k, m):
+        """(f_x [k], f_y [m]) of a MatMul, or None when neither has an exponent (no
+        encoding: numeric.encode_matmul_weights leaves such a MatMul alone)."""
+        ex, ey = self._meta["exp"].get(x), self._meta["exp"].get(y)
+        if ex is None and ey is None:
+            return None
+        return (np.broadcast_to(np.asarray(F if ex is None else ex, np.int64), (k,)),
+                np.broadcast_to(np.asarray(F if ey is None else ey, np.int64), (m,)))
+
+    def _mm_encode(self, wname, W, fa, fo) -> np.ndarray:
+        enc, sat = numeric.encode_matmul_array(W, F - fa, fo, F, -(1 << 15), (1 << 15) - 1)
+        self._meta["wenc"][wname] = {"a": compact_exp(fa), "c": compact_exp(fo), "F": F, "sat": sat}
+        return enc
+
+    def _mm_finish(self):
+        """Before the model is made: encode the weights ``_mm_init`` left raw (their
+        MatMuls' exponents final now, one set for all of them), and check that no
+        weight it encoded is read at exponents set after it (a frontend error: the
+        weight would be mis-scaled)."""
+        for wname, reads in self._mm_reads.items():
+            arr = self._inits.get(wname)
+            if arr is None or np.ndim(arr) != 2:
+                continue
+            es = [self._mm_exps(x, y, *arr.shape) for x, y in reads]
+            rec = self._meta["wenc"].get(wname)
+            if rec is not None:
+                for (x, y), e in zip(reads, es, strict=True):
+                    if e is None or compact_exp(e[0]) != rec["a"] or compact_exp(e[1]) != rec["c"]:
+                        raise ValueError(f"MatMul weight '{wname}' was written encoded for other "
+                                         f"exponents than {x} . W -> {y} has now (an exponent set "
+                                         f"after the weight)")
+            elif wname in self._mm_late and es[0] is not None and all(
+                    e is not None and np.array_equal(e[0], es[0][0]) and np.array_equal(e[1], es[0][1])
+                    for e in es):
+                enc = self._mm_encode(wname, arr, *es[0])
+                if weight_store.current() is not None:
+                    enc = weight_store.spill(enc, (wname, "init"))
+                self._inits[wname] = enc            # (the same place in the initializers)
+        self._mm_reads, self._mm_late = {}, set()
+
     def _int_init(self, name, arr):
         """An int64 initializer (after the float32 ones in the graph)."""
         if name not in self._int_inits:
@@ -127,8 +192,8 @@ class GraphBuilder:
 
     def _matmul(self, x, wname, W, T, y, exp, name):
         """y [T][M] = x . W (W [K][M] the initializer ``wname``) at exponents ``exp``."""
-        self._init(wname, W)
         self._t(y, [T, W.shape[1]], exp=exp)
+        self._mm_init(x, wname, W, y)
         self._node("MatMul", [x, wname], [y], name, domain="")
         return y
 
@@ -137,6 +202,7 @@ class GraphBuilder:
         """The entry's ModelProto: the graph, the numeric metadata, ``info`` under INFO_KEY."""
         inputs, outputs = list(inputs), list(outputs)
         io = set(inputs) | set(outputs)
+        self._mm_finish()
         g = graph_with_initializers(
             self._nodes, graph_name, [self._vi[n] for n in inputs], [self._vi[n] for n in outputs],
             self._inits, value_info=[vi for n, vi in self._vi.items() if n not in io])

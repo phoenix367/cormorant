@@ -62,7 +62,7 @@ import numpy as np
 
 from . import int8_spec as _s8
 from . import platform_config
-from .matmul8 import BLOCK_ELEMS, column_nonzero, encode_b, encode_columns, records
+from .matmul8 import BLOCK_ELEMS, column_nonzero, encode_b, encode_columns, records, weight_q
 
 KWS = (4, 2, 1)                 # the kernel widths, preferred first (Verilator: 1 x 4 ~2x 1 x 1)
 MIN_ROWS = 1                    # every row count: no MatmulKernel8 on the 8-bit platform (INT8_PLAN §11.9)
@@ -363,14 +363,13 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     if sn.p4_blk:                          # A rounded into int8 blocks on load (fmt b5 + b6)
         aq, ad = _s8.w16blk_round(xi)      # (matmul_w16blk, A's blocks rounded once)
     fo = sn.output.exp_channels(8).astype(np.int64)
-    data = np.asarray(b.data).reshape(sn.k, sn.m)
     out = np.empty((xi.shape[0], sn.m), np.float64)
     # a block of columns at a time: each column's sums are its own (and exact), so no copy of
     # the whole weight in float64 / int64
     cols = max(1, BLOCK_ELEMS // max(sn.k, 1))
     for j0 in range(0, sn.m, cols):
         j1 = min(sn.m, j0 + cols)
-        wq = np.rint(data[:, j0:j1].astype(np.float64) * np.power(2.0, fw[j0:j1])[None, :]).astype(np.int64)
+        wq = weight_q(b, sn.k, sn.m, j0, j1)
         if sn.p4_blk:
             acc, g = _s8.matmul_ablk(aq, e - _s8.W16BLK_SHIFT, ad, wq, fw[j0:j1])
         else:

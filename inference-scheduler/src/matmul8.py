@@ -17,9 +17,11 @@ output channel {int32 bias, u8 shift} (``records``).
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 
-from . import platform_config
+from . import platform_config, weight_store
 from . import int8_spec as _s8
 from .nodes import SchedulerError
 
@@ -110,14 +112,26 @@ def encode_columns(data, k: int, m: int, f_max=None) -> "tuple[np.ndarray, np.nd
 
 
 def column_nonzero(data, k: int, m: int) -> np.ndarray:
-    """Per column of [k][m]: any weight != 0 (``np.abs(w).max(axis=0) > 0``, a block of
-    rows at a time)."""
+    """Per column of [k][m]: any weight != 0, a block of rows at a time (values or the
+    int8 weights alike)."""
     w = np.asarray(data).reshape(k, m)
     nz = np.zeros(m, bool)
     rows = max(1, BLOCK_ELEMS // max(m, 1))
     for r0 in range(0, k, rows):
-        nz |= np.abs(w[r0:r0 + rows]).max(axis=0) > 0
+        nz |= (w[r0:r0 + rows] != 0).any(axis=0)
     return nz
+
+
+def weight_q(b, k: int, m: int, j0: int = 0, j1: Optional[int] = None) -> np.ndarray:
+    """The int8 weights of B's columns j0:j1 ([k][j1 - j0], int64), after encode_b: ``data``
+    itself where it holds them (int8, with a weight store), else rint(data * 2^wexp8)."""
+    j1 = m if j1 is None else j1
+    data = np.asarray(b.data).reshape(k, m)
+    if data.dtype == np.int8:
+        return data[:, j0:j1].astype(np.int64)
+    fw = np.asarray(b.wexp8, np.int64)
+    return np.rint(data[:, j0:j1].astype(np.float64)
+                   * np.power(2.0, fw[j0:j1])[None, :]).astype(np.int64)
 
 
 def records(bias: np.ndarray, shift: np.ndarray) -> bytes:
@@ -133,8 +147,10 @@ def records(bias: np.ndarray, shift: np.ndarray) -> bytes:
 def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
     """A constant B's int8 weights (int8_spec.encode_weights, per output column) in the
     layout ``(packed, kw)`` or ``(packed, kw, mc)`` (b_index's column chunks): sets
-    b.packed_data (the image), b.wexp8 and the exact b.data once; a second reader must read
-    the same layout.  Returns (wq, fw).  The MatMuls on
+    b.packed_data (the image), b.wexp8 and the exact b.data once — with a weight store
+    b.data holds the int8 weights themselves instead (1 byte an element, not 4; the
+    exact value is wq * 2^-wexp8, ``TensorInfo.values``, ``weight_q``); a second reader
+    must read the same layout.  Returns (wq, fw).  The MatMuls on
     ConvKernel8 (src/matmul_conv8.py) read the kw image as x."""
     if getattr(b, "mm8_layout", None) is not None:
         if b.mm8_layout != layout:
@@ -147,6 +163,8 @@ def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
                 raise Matmul8Error(f"weight '{b.onnx_name}' read by MatMuls whose unsigned outputs cap "
                                    f"its exponents otherwise (MatMul '{name}')")
         data = np.asarray(b.data).reshape(k, m)
+        if data.dtype == np.int8:                     # the int8 weights themselves
+            return np.array(data), fw
         wq = np.empty((k, m), np.int8)
         rows = max(1, BLOCK_ELEMS // max(m, 1))
         scale = np.power(2.0, fw)[None, :]
@@ -155,13 +173,17 @@ def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
         return wq, fw
     wq, fw = encode_columns(b.data, k, m, f_max)
     b.mm8_fmax = None if f_max is None else np.broadcast_to(np.asarray(f_max, np.int64), fw.shape).copy()
-    exact = np.empty((k, m), np.float32)
-    rows = max(1, BLOCK_ELEMS // max(m, 1))
-    scale = np.power(2.0, -fw)[None, :]
-    for r0 in range(0, k, rows):
-        exact[r0:r0 + rows] = (wq[r0:r0 + rows].astype(np.int64) * scale).astype(np.float32)
-    b.data = exact.reshape(b.shape)
-    del exact
+    if weight_store.current() is not None:
+        b.wexp8 = fw                                  # (before data: values() reads both)
+        b.data = wq.reshape(b.shape)
+    else:
+        exact = np.empty((k, m), np.float32)
+        rows = max(1, BLOCK_ELEMS // max(m, 1))
+        scale = np.power(2.0, -fw)[None, :]
+        for r0 in range(0, k, rows):
+            exact[r0:r0 + rows] = (wq[r0:r0 + rows].astype(np.int64) * scale).astype(np.float32)
+        b.data = exact.reshape(b.shape)
+        del exact
     b.packed_data = bytes_as_data(b_image_array(wq, *layout))
     b.packed_note = (f"int8 weights [{k}][{m}], "
                      + (f"image kw={layout[1]}" + (f", chunks of {layout[2]} columns" if len(layout) > 2 else "")

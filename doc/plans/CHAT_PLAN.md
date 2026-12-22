@@ -3053,8 +3053,8 @@ What changed, largest first:
 
 What remains scales with the largest single tensor (a conversion block or the simulator's
 float64 copy of the head being multiplied) and the activations of one entry.  The store needs
-disk space beside the output directory while it runs — at most about 13 bytes per parameter
-(SmolLM2-360M 4.6 GB, Gemma 3.4 GB; §32.1), deleted at the end; `AXI_WEIGHT_STORE=DIR` puts it
+disk space beside the output directory while it runs — about 7 bytes per parameter
+(SmolLM2-360M 2.5 GB, Gemma 2.3 GB; §32.2), deleted at the end; `AXI_WEIGHT_STORE=DIR` puts it
 elsewhere, `AXI_WEIGHT_STORE=off` restores the in-memory behaviour.  Checks: the scheduler
 suite, and again with a store forced on for every test (`MIN_BYTES` 1 KiB); the new
 `test_weight_store.py` (the store, byte-identical projects from frontends and from ONNX
@@ -3111,8 +3111,8 @@ is unchanged (135M 0.60 GiB), and so is the time.
 What the peak still holds is, per weight, its raw value, its encoded value and its kernel
 image — about 12.6 bytes per parameter for the int16 Llama libraries; on the 8-bit platform
 the raw float32, the exact float32 of the int8 weights and the int8 image (Gemma: its 640 MiB
-LM head three times, beside the 640 MiB embedding).  Two further steps would cut it, neither
-done:
+LM head three times, beside the 640 MiB embedding).  Two further steps would cut it (the
+first, and the storage words for the images, are done: §32.2):
 
 * **The frontends emit encoded weights.**  `GraphBuilder` knows a MatMul's exponents, so it
   could store the encoded weight and mark it (the numeric pass would skip it), and no raw copy
@@ -3128,3 +3128,62 @@ Checks: the scheduler suite (2051 tests) and again with a store forced on for ev
 `test_weight_store.py` (holes, compact arrays, `trim`, the broadcast exponents, a project
 generated after `trim` byte-identical with the in-memory one), and the six projects above
 compared file by file with the previous generator's.
+
+### 32.2 One copy of each weight, in its narrowest form (2026-12-22)
+
+After §32.1 the peak still held each weight three times — its raw float32, its encoded value
+as float32 and its kernel image as float32 — plus the project's `.dat` files written beside
+the store.  Three changes:
+
+1. **The frontends write encoded weights.**  `GraphBuilder._mm_init` (every MatMul weight of
+   the Llama, ViT, Moonshine, SmolVLA, Piper and V-JEPA 2 frontends) knows its MatMul's
+   exponents, so it writes the weight as `encode_matmul_weights` would encode it — raw / 2^8
+   at f_w = f_out + 8 − f_in, `numeric.encode_matmul_array`, the one arithmetic both share —
+   and records the exponents in the `axi.numeric` key `wenc`.  The numeric pass checks them
+   against the graph's (`TensorInfo.wenc`; another exponent, or a reader other than a MatMul's
+   B, is an error, never a mis-scaled weight) and only sets `wexp`.  No raw copy reaches the
+   disk, and the graph tensor's `data` is the initializer's file itself.  A row piece's input
+   is declared after its weight (the ViT / SmolVLA / V-JEPA 2 pipelines): such a weight is
+   written raw and encoded when the model is made, its exponents final then; an exponent set
+   after a weight was encoded raises in the frontend.  Not on the 8-bit platform, whose int8
+   weights take their per-column shifts from the raw values.
+2. **Kernel images as storage words, the project's files hard links.**  While `OnnxGraph`
+   builds a graph with a store active, a large `packed_data` is held as the type's storage
+   words (`DataType.storage_words`: uint16 for ap_fixed<16,8>, 2 bytes an element instead of 4)
+   — exactly the `.dat` file's bytes; the writers take either form (`dat_bytes`,
+   `encode_weight`).  `CodeGenerator.write_weight_dat` makes the project's
+   `weights/<name>.dat` a hard link to the store's file (`weight_store.link`; a copy when the
+   store is on another file system), so the output takes no second copy while the store
+   lives.
+3. **The 8-bit weights as int8.**  `matmul8.encode_b` keeps a MatMul weight's `data` as its
+   int8 values with a store active (1 byte an element, not the exact float32 `wq · 2^-fw`);
+   `TensorInfo.values()` and `matmul8.weight_q` read either form (the simulator, the report,
+   the W8A16 simulation, the second reader of a weight).
+
+Disk peak, §32.1 → now (same sampling; a hard-linked file counted once):
+
+| model (generator) | §32.1 | now |
+|---|---|---|
+| SmolLM2-135M (`generate_llm_project.py`) | 1658 MiB | **961 MiB** (−42 %) |
+| SmolLM2-360M | 4362 MiB | **2410 MiB** (−45 %) |
+| Gemma 3 270M, 8-bit | 3245 MiB | **2223 MiB** (−31 %) |
+| SmolVLA (`generate_vla_project.py`) | 4085 MiB | **2363 MiB** (−42 %) |
+| Moonshine base, 8-bit (`generate_asr_project.py`) | 606 MiB | **428 MiB** (−29 %) |
+| BERT-SQuAD (`inference_scheduler.py`) | 948 MiB | **624 MiB** (−34 %) |
+
+From the first store (§32) to now the peaks are 34–62 % lower (360M 5732 → 2410 MiB).  About
+7 bytes per parameter remain for the int16 Llama libraries: the encoded values (float32, read
+by the simulator) and the images (storage words), the project's weight files included.
+Gemma's peak is still before the trim: its 640 MiB embedding and the raw LM head the 8-bit
+encoding starts from.  The projects are byte-identical, the anonymous memory and the time
+unchanged (135M 0.63 GiB, 60 s).  What is left: the encoded values as int16 words (−2 bytes
+per parameter, but every reader of `data` computes in float), and on the 8-bit platform the
+raw float32 the int8 encoding starts from.
+
+Checks: the scheduler suite (2060 tests) and again with a store forced on for every test
+(`MIN_BYTES` 1 KiB: seven tests that read a kernel image as values now read it through
+`DataType.image_values`, which takes either form); the new tests in `test_weight_store.py`
+(a frontend's encoded weights give the raw path's project byte for byte, an exponent other than
+the encoded one raises, the storage words and the hard link, the 8-bit int8 form in
+`encode_b` and the W8A16 simulation) and `test_graph_builder.py` (encoded, deferred, raw on the
+8-bit platform); the nine projects of §32 compared file by file with §32.1's.

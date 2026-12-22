@@ -25,6 +25,7 @@ from onnx import helper as oh
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src._matmul_hw_config import MATMUL_TILE_M
+from src.dtype import AP_FIXED_16_8
 from src.graph import OnnxGraph
 from src.nodes import MatmulNode, SchedulerError, matmul_packed_m
 
@@ -245,7 +246,7 @@ class TestMatmulPackedB(unittest.TestCase):
         self.assertTrue(node.b_packed)
         pm = matmul_packed_m(m)
         self.assertEqual(pm, MATMUL_TILE_M)
-        packed = node.inputs[1].packed_data
+        packed = AP_FIXED_16_8.image_values(node.inputs[1].packed_data)
         self.assertEqual(packed.size, k * pm)
         img = packed.reshape(pm // MATMUL_TILE_M, k, MATMUL_TILE_M)
         for kk in range(k):

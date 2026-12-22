@@ -44,6 +44,7 @@ import gc
 import mmap
 import os
 import shutil
+import sys
 import tempfile
 import weakref
 from typing import Dict, Hashable, Iterator, List, Optional, Tuple
@@ -157,7 +158,9 @@ class WeightStore:
         if any(n == name for n in self._names.values()):
             return                          # another mapping of the file is alive
         try:
-            self.freed += os.stat(os.path.join(self.root, name)).st_size
+            st = os.stat(os.path.join(self.root, name))
+            if st.st_nlink == 1:            # (else an output file shares it: link())
+                self.freed += st.st_size
             os.unlink(os.path.join(self.root, name))
         except OSError:
             pass
@@ -264,6 +267,31 @@ def spill(arr, key: Optional[Hashable] = None):
             or arr.dtype.hasobject or (arr.size > 1 and 0 in arr.strides)):
         return arr                          # (a zero stride: a broadcast view, compact already)
     return s.put(arr, key)
+
+
+def link(arr, path: str) -> bool:
+    """Make ``path`` a hard link to the store's file of ``arr`` when ``arr`` is the
+    whole file (a view ``put`` returned) and its bytes are what ``path`` is to hold —
+    an integer array of the store, on a little-endian host: a kernel image held as
+    storage words is its .dat file's content already, so the project's file costs no
+    disk.  False (nothing done) otherwise, or when the link fails (another file
+    system: ``AXI_WEIGHT_STORE``); ``path`` is then the caller's to write."""
+    s = _ACTIVE
+    if (s is None or sys.byteorder != "little" or not isinstance(arr, np.ndarray)
+            or arr.dtype.kind not in "ui" or not arr.flags.c_contiguous):
+        return False
+    name = s.location(arr)
+    if name is None:
+        return False
+    tmp = f"{path}.{os.getpid()}.lnk"
+    try:
+        os.link(os.path.join(s.root, name), tmp)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        return False
+    return True
 
 
 def trim() -> int:

@@ -46,6 +46,7 @@ from helpers import conv_impl, matmul_impl
 from src.codegen import CodeGenerator
 from src.codegen._simulate import _conv2d_ref
 from src.cost_model import conv_cycles, matmul_cycles
+from src.dtype import AP_FIXED_16_8
 from src.graph import OnnxGraph
 from src.matmul_lowering import (LOWER_MARGIN, conv_plans, ineligible_reason,
                                  normalize_mode)
@@ -424,7 +425,7 @@ class TestSimulation(_Models):
         img = conv_lowered_b_image(q, sn.k, sn.m, sn.kw)
         if raw is not None:
             np.testing.assert_array_equal(raw, img)
-        np.testing.assert_array_equal(np.round(b.emit_data.astype(np.float64) * 256), img)
+        np.testing.assert_array_equal(np.round(AP_FIXED_16_8.image_values(b.emit_data) * 256), img)
 
 
 # --------------------------------------------------------------------------- #

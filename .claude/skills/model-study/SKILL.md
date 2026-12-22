@@ -56,7 +56,7 @@ op (`src/host_nodes.py`: numpy reference + C helper), a pattern fusion
   table, image buffers) plus the server; generated projects build `-j1`.
 - Dev PC (46 GB): generating a Llama library takes 0.6 GiB (135M) /
   0.8 GiB (360M) of RAM, its weights in a store on disk beside the output
-  (at most about 13 bytes per parameter: 360M 4.6 GB; CHAT_PLAN §32);
+  (about 7 bytes per parameter: 360M 2.5 GB; CHAT_PLAN §32.2);
   `llm_sched_check.py` more (135M: 5.1 GB) — one at a time.
 
 **2.3 Numerics — the core.**

@@ -12,6 +12,7 @@ and knows how to emit:
 """
 
 from __future__ import annotations
+import contextlib
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
@@ -51,6 +52,25 @@ INT_DTYPE_NAMES = frozenset({
 # the array attributes a weight store holds (src/weight_store.py)
 _SPILLED = frozenset({"data", "packed_data", "wexp", "wexp8", "init_data"})
 
+# the element type whose storage words a large kernel image (packed_data) is held
+# in while a weight store is active: the ROM / .dat content, 2 bytes an element
+# for ap_fixed<16,8> instead of a float32 value (OnnxGraph sets it, image_words)
+_WORDS: "Optional[DataType]" = None
+
+
+@contextlib.contextmanager
+def image_words(dtype: "DataType"):
+    """While the block runs, with a weight store active, a large ``packed_data``
+    assigned as values is held as ``dtype``'s storage words (``DataType.
+    storage_words``: the bytes its .dat file gets; the readers — ``emit_data``'s
+    ROM / .dat writers — take either form)."""
+    global _WORDS
+    outer, _WORDS = _WORDS, dtype
+    try:
+        yield
+    finally:
+        _WORDS = outer
+
 
 @dataclass
 class TensorInfo:
@@ -63,7 +83,8 @@ class TensorInfo:
     # wants a layout other than the ONNX row-major one — e.g. ConvKernel's
     # tile-major weights and word-padded bias (ConvNode.from_onnx sets it).
     # `data`/`shape` stay logical for the simulator; `numel`, the ROM array,
-    # the .dat file and the DMA buffer size follow the packed image.
+    # the .dat file and the DMA buffer size follow the packed image.  With a
+    # weight store a large one is held as the storage words (image_words).
     packed_data: Optional[np.ndarray] = field(default=None, repr=False)
     packed_note: str = ""
 
@@ -124,20 +145,40 @@ class TensorInfo:
     #      group (the V cache P.V reads with kw = K: 4x fewer weight requests).
     group_kw: int = 1
     # wexp8: the 8-bit platform's int8 weight exponent per output column
-    #      (src/matmul8.py: data = wq * 2^-wexp8, the image the int8 bytes)
+    #      (src/matmul8.py: data = wq * 2^-wexp8, the image the int8 bytes;
+    #      with a weight store a MatMul B's data holds wq itself, int8 — see
+    #      values())
     wexp8: Optional[np.ndarray] = field(default=None, repr=False)
+    # wenc: a MatMul weight its frontend wrote encoded (axi.numeric "wenc",
+    #      graph_builder.GraphBuilder._mm_init): (A's exponents, C's exponents,
+    #      the saturated count) it was encoded for — data is raw / 2^F already,
+    #      numeric.encode_matmul_weights checks them and only sets wexp
+    wenc: Optional[tuple] = field(default=None, repr=False)
 
     def __setattr__(self, name, value):
         # while a weight store is active (src/weight_store.py) a large constant
         # array goes to its file as soon as it is assigned: the tensor keeps a
         # read-only memory-mapped view of it
         if name in _SPILLED and value is not None:
+            if (name == "packed_data" and _WORDS is not None and isinstance(value, np.ndarray)
+                    and value.nbytes >= weight_store.MIN_BYTES and weight_store.current() is not None):
+                value = _WORDS.storage_words(value)
             value = weight_store.spill(value, (self.onnx_name, name))
         object.__setattr__(self, name, value)
 
     # ------------------------------------------------------------------ #
     # Derived properties                                                   #
     # ------------------------------------------------------------------ #
+
+    def values(self) -> np.ndarray:
+        """``data`` as float64 values in ``shape``: a MatMul B whose ``data``
+        holds its int8 weights (matmul8.encode_b with a weight store) scaled by
+        its column exponents ``wexp8`` (wq * 2^-wexp8, the exact values)."""
+        d = np.asarray(self.data)
+        if d.dtype == np.int8 and self.wexp8 is not None:
+            return (d.reshape(self.shape).astype(np.float64)
+                    * np.power(2.0, -np.asarray(self.wexp8, np.float64)))
+        return d.reshape(self.shape).astype(np.float64)
 
     @property
     def is_host(self) -> bool:

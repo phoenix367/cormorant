@@ -534,9 +534,7 @@ def _run(args):
         weights_dir = os.path.join(out_dir, "weights")
         os.makedirs(weights_dir, exist_ok=True)
         for t in large_weights:
-            dat_path = os.path.join(weights_dir, f"{t.c_name}.dat")
-            with open(dat_path, "wb") as f:
-                f.write(gen.generate_weight_dat(t))
+            gen.write_weight_dat(t, os.path.join(weights_dir, f"{t.c_name}.dat"))
         print(f"Weights    : {len(large_weights)} large weight(s) written to"
               f" {weights_dir}/", file=sys.stderr)
     host_tables = gen.host_table_files()

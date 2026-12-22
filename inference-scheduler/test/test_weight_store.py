@@ -327,6 +327,111 @@ class TestLoadedModel(unittest.TestCase):
                 np.testing.assert_array_equal(ws.to_array(t), onnx.numpy_helper.to_array(byname[t.name]))
 
 
+class TestFrontendEncoded(unittest.TestCase):
+    """The frontends write their MatMul weights encoded (GraphBuilder._mm_init,
+    axi.numeric "wenc"): the project equals the one made from the raw weights, which
+    numeric.encode_matmul_weights encodes."""
+
+    @staticmethod
+    def _raw():
+        from src.graph_builder import GraphBuilder
+        return mock.patch.object(GraphBuilder, "_mm_init", lambda s, x, n, W, y: s._init(n, W))
+
+    def _write(self, d, raw: bool, store: bool):
+        with (self._raw() if raw else contextlib.nullcontext()), \
+                mock.patch.object(ws, "MIN_BYTES", 256), _store(enable=store):
+            entries = _tiny_entries()
+            sat = {k: v for _, g in entries for k, v in g.weights_saturated.items()}
+            enc = sum(t.wenc is not None for _, g in entries for t in g.weight_tensors)
+            ws.trim()
+            MultiEntryGenerator(entries, "tiny").write_project(d)
+        return _tree(d), sat, enc
+
+    def test_same_project(self):
+        with tempfile.TemporaryDirectory(dir=_TMP) as a, tempfile.TemporaryDirectory(dir=_TMP) as b:
+            (ref, sat0, n0), (got, sat1, n1) = self._write(a, True, False), self._write(b, False, True)
+        self.assertEqual(n0, 0)
+        self.assertGreater(n1, 0)
+        self.assertEqual(sat0, sat1)
+        self.assertEqual(sorted(got), sorted(ref))
+        for k in ref:
+            self.assertEqual(got[k], ref[k], k)
+
+    def test_encoded_initializer(self):
+        """The initializer holds raw / 2^8 (no raw float32 copy reaches the store)."""
+        from src import numeric
+        with _store(enable=False):
+            m = G.tiny(0)[3].entry("decode")
+        meta = numeric.parse(m)
+        self.assertTrue(meta["wenc"])
+        inits = {t.name: onnx.numpy_helper.to_array(t) for t in m.graph.initializer}
+        for name, rec in meta["wenc"].items():
+            raw = inits[name] * 256.0
+            np.testing.assert_array_equal(raw, np.rint(raw))
+            self.assertTrue((np.abs(raw) <= 32768).all())
+            self.assertEqual(rec["F"], 8)
+
+    def test_other_exponents_raise(self):
+        """A weight read at exponents other than those it was written for is an error,
+        not a silently mis-scaled weight."""
+        from src import numeric
+        from src.graph import OnnxGraph
+        with _store(enable=False):
+            m = G.tiny(0)[3].entry("decode")
+            meta = numeric.parse(m)
+            name, rec = next(iter(meta["wenc"].items()))
+            rec["c"] = (np.asarray(rec["c"]) + 1).tolist()
+            for p in m.metadata_props:
+                if p.key == numeric.METADATA_KEY:
+                    p.value = numeric.to_metadata(meta)
+            with self.assertRaisesRegex(numeric.NumericError, name):
+                OnnxGraph(m)
+
+
+class TestImageWords(unittest.TestCase):
+    """With a store a large kernel image (packed_data) is held as the type's storage
+    words — the .dat file's bytes, written as a hard link to the store's file."""
+
+    def test_storage_words(self):
+        rng = np.random.default_rng(7)
+        x = (rng.normal(size=(5, 9)) * 200).astype(np.float32)          # out of range too
+        with mock.patch.object(dtype_mod, "DAT_BLOCK_ELEMS", 7):
+            w = AP_FIXED_16_8.storage_words(x)
+            self.assertEqual(w.dtype, AP_FIXED_16_8.np_storage)
+            self.assertTrue(AP_FIXED_16_8.is_words(w) and not AP_FIXED_16_8.is_words(x))
+            self.assertEqual(AP_FIXED_16_8.dat_bytes(w), AP_FIXED_16_8.dat_bytes(x))
+            self.assertEqual(AP_FIXED_16_8.encode_weight(w), AP_FIXED_16_8.encode_weight(x))
+        np.testing.assert_array_equal(AP_FIXED_16_8.image_values(w), AP_FIXED_16_8.quantize(x))
+        np.testing.assert_array_equal(AP_FIXED_16_8.image_values(x), x.astype(np.float64))
+        self.assertIs(FLOAT32.storage_words(x), x)
+        self.assertFalse(FLOAT32.is_words(x))
+        np.testing.assert_array_equal(FLOAT32.image_values(x), x.astype(np.float64))
+
+    def test_words_and_link(self):
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        src = os.path.join(os.path.dirname(__file__), "models", "mm_packed_fc_512x1000.onnx")
+        if not os.path.exists(src):
+            self.skipTest("run test/gen_all_models.py")
+        with _store(enable=False):
+            ref = {t.onnx_name: CodeGenerator(g0, src).generate_weight_dat(t)
+                   for g0 in [OnnxGraph(src)] for t in g0.weight_tensors if t.packed_data is not None}
+        self.assertTrue(ref)
+        with _store(), tempfile.TemporaryDirectory(dir=_TMP) as d:
+            g = OnnxGraph(src)
+            cg = CodeGenerator(g, src)
+            for t in g.weight_tensors:
+                if t.packed_data is None:
+                    continue
+                self.assertTrue(AP_FIXED_16_8.is_words(t.packed_data), t.onnx_name)
+                self.assertTrue(ws.is_backed(t.packed_data))
+                p = os.path.join(d, t.c_name + ".dat")
+                self.assertEqual(cg.write_weight_dat(t, p), len(ref[t.onnx_name]))
+                self.assertEqual(os.stat(p).st_nlink, 2)               # the store's file
+                with open(p, "rb") as f:
+                    self.assertEqual(f.read(), ref[t.onnx_name])
+
+
 class TestBlockwise(unittest.TestCase):
     """The block loops change no value: the whole-tensor arithmetic they replace."""
 
@@ -415,7 +520,8 @@ class TestBlockwise8(unittest.TestCase):
         k, m = 64, 40
         w = rng.normal(size=(k, m)).astype(np.float32)
         b = TensorInfo("w", [k, m], "float32", data=w.copy())
-        wq, fw = m8.encode_b(b, k, m, (False, 2), "mm")
+        with _store(enable=False):                                    # (the exact values in data)
+            wq, fw = m8.encode_b(b, k, m, (False, 2), "mm")
         q0, f0 = s8.encode_weights(w.astype(np.float64), axis=1)
         np.testing.assert_array_equal(wq, q0)
         np.testing.assert_array_equal(fw, f0)
@@ -425,6 +531,34 @@ class TestBlockwise8(unittest.TestCase):
         np.testing.assert_array_equal(wq2, q0)
         np.testing.assert_array_equal(fw2, f0)
 
+    def test_encode_b_int8(self):
+        """With a store the weight's data holds its int8 values (1 byte an element):
+        values() == the exact float32 data of the store-less path, the second reader
+        and column_nonzero the same."""
+        rng = np.random.default_rng(5)
+        k, m = 64, 40
+        w = rng.normal(size=(k, m)).astype(np.float32)
+        w[:, 7] = 0.0
+        ref = TensorInfo("w", [k, m], "float32", data=w.copy())
+        with _store(enable=False):
+            m8.encode_b(ref, k, m, (False, 2), "mm")
+        with _store():
+            b = TensorInfo("w", [k, m], "float32", data=w.copy())
+            wq, fw = m8.encode_b(b, k, m, (False, 2), "mm")
+            self.assertEqual(b.data.dtype, np.int8)
+            np.testing.assert_array_equal(b.data, wq)
+            np.testing.assert_array_equal(b.values(), ref.data.astype(np.float64))
+            np.testing.assert_array_equal(b.packed_data, ref.packed_data)   # (values outside OnnxGraph)
+            wq2, fw2 = m8.encode_b(b, k, m, (False, 2), "mm2")
+            np.testing.assert_array_equal(wq2, wq)
+            np.testing.assert_array_equal(fw2, fw)
+            np.testing.assert_array_equal(m8.column_nonzero(b.data, k, m), m8.column_nonzero(ref.data, k, m))
+            np.testing.assert_array_equal(m8.weight_q(b, k, m, 3, 17), m8.weight_q(ref, k, m, 3, 17))
+            cg = mock.Mock()
+            cg._dtype = AP_FIXED_16_8
+            np.testing.assert_array_equal(sim_mod._SimulateMixin._weight_value(cg, b),
+                                          sim_mod._SimulateMixin._weight_value(cg, ref))
+
     def test_simulate(self):
         rng = np.random.default_rng(6)
         k, m, n, e = 64, 40, 3, 6
@@ -432,6 +566,8 @@ class TestBlockwise8(unittest.TestCase):
         fw = rng.integers(4, 9, size=m)
         b = TensorInfo("w", [k, m], "float32", data=(q * np.power(2.0, -fw)[None, :]).astype(np.float32))
         b.wexp8 = fw
+        b8 = TensorInfo("w", [k, m], "float32", data=q.astype(np.int8))       # (a store's form)
+        b8.wexp8 = fw
         fo = rng.integers(3, 7, size=m)
         out = mock.Mock()
         out.exp_channels.return_value = fo
@@ -444,6 +580,8 @@ class TestBlockwise8(unittest.TestCase):
             else:
                 acc, g = s8.matmul_w8a16(x, e, q, fw, clamp=True)
             ref = s8.requant(acc, g[None, :], fo[None, :], -32768, 32767) / np.power(2.0, fo)[None, :]
+            np.testing.assert_array_equal(mc8.simulate(sn, a), ref)
+            sn.inputs = [None, b8]
             np.testing.assert_array_equal(mc8.simulate(sn, a), ref)
 
 

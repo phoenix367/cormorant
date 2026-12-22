@@ -292,7 +292,7 @@ python3 -m venv .venv
 .venv/bin/python inference_scheduler.py --entry decode=test/models/llama_tiny_decode.onnx \
     --entry head=test/models/llama_tiny_head.onnx --out-dir /tmp/multi
 
-# Run the full test suite (2051 tests; test_bert_base.py downloads bertsquad-12 on its first run)
+# Run the full test suite (2060 tests; test_bert_base.py downloads bertsquad-12 on its first run)
 .venv/bin/python -m pytest test/ -v
 ```
 
@@ -509,13 +509,30 @@ directory beside the output directory, deleted at the end:
   weight's exponents `f_out[j] + 8 - f_in[i]` are a broadcast view when the
   input or the output exponent is one per tensor (`numeric.
   encode_matmul_weights`), not an array of K × M.
+* **One copy of each weight, in its narrowest form.**  The frontends
+  write a MatMul weight encoded (`GraphBuilder._mm_init`: raw / 2^8 at
+  its rank-1 exponent, `numeric.encode_matmul_array` — the arithmetic of
+  `encode_matmul_weights`) and record the exponents in the `axi.numeric`
+  key `wenc`; the numeric pass checks them (`TensorInfo.wenc`) and only
+  sets `wexp`, so no raw float32 copy reaches the store.  A weight whose
+  MatMul's input is declared later (a row piece's) is encoded when the
+  model is made, and an exponent set after its weight was encoded is an
+  error.  A large kernel image is held as the element type's storage words
+  (`DataType.storage_words`, 2 bytes an element, set while `OnnxGraph`
+  builds the graph with a store active) — exactly its `.dat` file (its
+  values: `DataType.image_values`), which the project's writer makes a hard
+  link to the store's file
+  (`weight_store.link`, `CodeGenerator.write_weight_dat`; a copy where the
+  link fails).  On the 8-bit platform a MatMul weight's `data` holds its
+  int8 values (`matmul8.encode_b`; `TensorInfo.values()` and
+  `matmul8.weight_q` read either form), not their exact float32.
 
 `AXI_WEIGHT_STORE=DIR` puts the store under `DIR` instead; `off` keeps
 everything in memory (the previous behaviour).  While it exists the store
-takes at most about 13 bytes of disk per parameter, at the end of the
-graph build (the raw values, the encoded values and the kernel images);
+takes about 7 bytes of disk per parameter (the encoded values and the
+kernel images; SmolLM2-360M 2.5 GB), the project's weight files included;
 the generated projects are byte-identical with and without it
-(CHAT_PLAN §32; `test/test_weight_store.py`).
+(CHAT_PLAN §32.2; `test/test_weight_store.py`).
 
 ### Fully-connected Convs
 
@@ -1067,8 +1084,12 @@ outputs exactly (printed with `%d`).
  "test_fill": {"pos": 3},
  "dma":       {"tensor": "i32" | "f32" | "i8"},
  "u8":        ["relu_out", ...],
- "engine":    {"vision.l0.q0.p4": "matmul"}}
+ "engine":    {"vision.l0.q0.p4": "matmul"},
+ "wenc":      {"w.l0.q": {"a": 11, "c": [9, 10, ...], "F": 8, "sat": 0}}}
 ```
+
+(`wenc`: a MatMul weight the frontend wrote already encoded, and the A / C exponents
+it was encoded for — [§Generator memory](#generator-memory-the-weight-store).)
 
 (`dma: "i8"` and `u8` only on the 8-bit platform, doc/plans/INT8_PLAN.md §11.2 /
 §11.7: int8 tensors one byte an element, `u8` those holding unsigned values stored as

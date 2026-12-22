@@ -316,6 +316,7 @@ it as JSON under the model's `metadata_props` key `axi.numeric`;
 | `state` | persistent across runs and shared by the entries of a project (KV caches, `h_last`) | `is_state`, `init_data` |
 | `layout` | a state stored group-major `[G][R][D]` (optionally row-interleaved as a 1 × K conv image) | `group_layout`, `group_kw` |
 | `test_fill` | the constant the test harness writes into an integer host input | — |
+| `wenc` | a MatMul weight its frontend wrote encoded (`GraphBuilder._mm_init`): the A / C exponents, F and the saturated count it was encoded for; `encode_matmul_weights` checks them and only sets `wexp` | `wenc` |
 
 Constant weights get their exponents by rule, not by annotation.
 `numeric.encode_matmul_weights` encodes a MatMul's B at the rank-1 exponent
@@ -398,7 +399,8 @@ The registry is a flat `{onnx_name: TensorInfo}`:
 Older opsets list some initializers in `graph.input` too; a name already
 registered as an initializer is not a graph input.  States
 (`numeric.apply`) are removed from the input list: they are not run-time
-arguments.  `TensorInfo.data` is always float32; initializers up to
+arguments.  `TensorInfo.data` is float32 (on the 8-bit platform, with a
+weight store, a MatMul weight's int8 values: `values()` reads either); initializers up to
 `_RAW_CONST_MAX` elements are also kept in their original dtype
 (`OnnxGraph._raw_consts`) for host-op factories that need exact integer
 values (Slice starts, OneHot depth).
@@ -409,8 +411,10 @@ later stages attach to it:
 | Field | Meaning |
 |---|---|
 | `onnx_name`, `shape`, `dtype`, `data` | the ONNX tensor (`data` float32, or None) |
-| `packed_data` | the kernel's image of a weight (Conv tile-major, MatMul B packed, MatMul-on-Conv B image); `data` stays logical for the simulator |
+| `packed_data` | the kernel's image of a weight (Conv tile-major, MatMul B packed, MatMul-on-Conv B image); `data` stays logical for the simulator; with a weight store a large one is held as the type's storage words (`DataType.storage_words`, the `.dat` file's bytes) |
 | `exp`, `chexp`, `wexp` | power-of-two exponents (§4.3) |
+| `wenc` | a MatMul weight its frontend wrote encoded (`axi.numeric` `wenc`): the exponents it was encoded for, checked by `numeric.encode_matmul_weights` |
+| `wexp8` | the 8-bit platform's int8 weight exponent per output column (`src/matmul8.py`) |
 | `host`, `dma` | host-memory kind, or a wider DMA element (§4.3) |
 | `is_state`, `init_data`, `group_layout`, `group_kw` | persistent states and their layout |
 

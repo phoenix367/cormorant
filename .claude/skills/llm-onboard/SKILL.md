@@ -165,7 +165,7 @@ $PY demo/chat/scripts/generate_llm_project.py --assets demo/chat/assets/$N --mod
   bitstream; gains ≤ ~1 %, TACTICS_PLAN §9).
 - **Host RAM peak** (dev PC 46 GB): 135M 0.6 GiB / ~55 s, 360M 0.8 GiB /
   ~2.8 min (CHAT_PLAN §32: the weights in a store on disk beside the output,
-  at most about 13 bytes per parameter — 360M 4.6 GB — deleted at the end;
+  about 7 bytes per parameter — 360M 2.5 GB — deleted at the end;
   `AXI_WEIGHT_STORE=DIR` moves it); `llama_fit.py` interpolates.  `llm_sched_check.py`,
   `llm_host_emu.py` and the host side of `llm_board.py` rebuild the
   simulation and hold the study model too (`llm_sched_check.py` on 135M:

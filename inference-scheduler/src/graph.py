@@ -19,6 +19,7 @@ OnnxGraph
 """
 
 from __future__ import annotations
+import functools
 import os
 from typing import Dict, List, Sequence, Tuple
 
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from .planning import PlanOptions
-from .tensor import TensorInfo
+from .tensor import TensorInfo, image_words
 from .nodes  import (
     ACT_NONE, ACTIVATION_OPS, _pack_matmul_b, _s2d_stem_geometry, _s2d_stem_weight,
     ScheduledNode, MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode,
@@ -228,6 +229,16 @@ def share_constant_arrays(g: "OnnxGraph", pool: Dict[Tuple[str, str], np.ndarray
         if isinstance(tab, HostTable):
             share(tab, "data", (f"table:{tab.name}", "data"))
 
+
+
+def _with_image_words(init):
+    """OnnxGraph.__init__ with the graph's kernel images held as its element type's
+    storage words while a weight store is active (tensor.image_words)."""
+    @functools.wraps(init)
+    def wrapper(self, model_path, dtype=None, *args, **kwargs):
+        with image_words(dtype if dtype is not None else AP_FIXED_16_8):
+            return init(self, model_path, dtype, *args, **kwargs)
+    return wrapper
 
 class OnnxGraph:
     """Parsed, validated, and resolved ONNX computation graph."""
@@ -563,6 +574,7 @@ class OnnxGraph:
                     pad_top=pt2, pad_left=pl2, pad_bottom=pb2, pad_right=pr2,
                     src_pad_top=pads[0], src_pad_left=pads[1])
 
+    @_with_image_words
     def __init__(self, model_path: "Union[str, onnx.ModelProto]",
                  dtype: DataType = None,
                  fuse_act: bool = False,

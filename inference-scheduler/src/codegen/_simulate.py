@@ -558,6 +558,8 @@ class _SimulateMixin:
         ``data``."""
         dtype = self._dtype
         w = t.data.reshape(t.shape)
+        if w.dtype == np.int8 and t.wexp8 is not None:
+            return dtype.quantize(t.values())     # the 8-bit weights held as int8 (matmul8)
         shape = w.shape if t.wexp is None else np.broadcast_shapes(w.shape, t.wexp.shape)
         if w.ndim == 0 or w.size <= DAT_BLOCK_ELEMS or shape != w.shape:
             v = dtype.quantize(w.astype(np.float64))
@@ -668,16 +670,17 @@ class _SimulateMixin:
                 # an ap_fixed<32,16> sum, floor + saturate — one model for
                 # both engines (test_matmul_on_conv.py checks the conv view).
                 a = arrays[sn.inputs[0].onnx_name]
-                b = arrays[sn.inputs[1].onnx_name]
                 if getattr(sn, "k8", False):
                     # P4 on ConvKernel8 (the 8-bit platform): int8_spec's W8A16 arithmetic
+                    # (B's int8 weights from the node; its values only for the errors)
                     from ..matmul_conv8 import simulate as _p4
                     q = _p4(sn, a)
                     arrays[sn.output.onnx_name] = q.reshape(sn.output.shape)
                     if errors_out is not None:
                         errors_out[sn.output.onnx_name] = _residual_stats(
-                            np.matmul(a, b).reshape(q.shape), q)
+                            np.matmul(a, arrays[sn.inputs[1].onnx_name]).reshape(q.shape), q)
                     continue
+                b = arrays[sn.inputs[1].onnx_name]
                 if any(t.exp is not None or t.wexp is not None
                        for t in (sn.inputs[0], sn.inputs[1], sn.output)):
                     self._matmul_exp(sn, a, b, arrays, errors_out)
