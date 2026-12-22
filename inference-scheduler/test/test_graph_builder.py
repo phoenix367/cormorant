@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 from onnx import TensorProto
 
-from src import numeric
+from src import numeric, weight_store
 from src.graph_builder import (F, ExponentTable, GraphBuilder, entry_info, expand_exp, group_order,
                                pv_exp, score_exp)
 from src.rope import RopeSpec, half_tables, perm
@@ -53,6 +53,57 @@ class TestGraphBuilder(unittest.TestCase):
         self.assertEqual((meta["host"], meta["dma"]), ({"x": "f32"}, {"s": "i32"}))
         self.assertEqual(entry_info(m), {"entry": "e", "rows": 2})
         self.assertIsNone(entry_info(m, "axi.tts.entry"))
+
+
+class Encoded(GraphBuilder):
+    """MatMul weights written encoded (GraphBuilder._mm_init): at once, or — the
+    input declared later, as a row piece's — when the model is made."""
+    PRODUCER = "test"
+    W = np.arange(-6, 6, dtype=np.float32).reshape(4, 3) / 7.0
+
+    def build(self, late_exp=None):
+        self._new("e")
+        x = self._t("x", [2, 4], exp=3)
+        y = self._matmul(x, "w", self.W, 2, "y", [5, 5, 6], "mm")         # encoded at once
+        self._t("z", [2, 3], exp=4)
+        self._mm_init("x2", "w2", self.W * 2, "z")                          # x2 comes later
+        self._t("x2", [2, 4], exp=[2, 3, 2, 3])
+        self._node("MatMul", ["x2", "w2"], ["z"], "mm2", domain="")
+        if late_exp is not None:
+            self._t("x", [2, 4], exp=late_exp)                              # after its weight
+        return self._make_model("enc_e", [x, "x2"], [y, "z"], {})
+
+
+class TestEncodedWeights(unittest.TestCase):
+
+    @staticmethod
+    def _enc(w, fa, fo):
+        fa, fo = np.broadcast_to(fa, (w.shape[0],)), np.broadcast_to(fo, (w.shape[1],))
+        return numeric.encode_matmul_array(w, F - fa, fo, F, -32768, 32767)
+
+    def test_encoded(self):
+        m = Encoded().build()
+        inits = {t.name: weight_store.to_array(t) for t in m.graph.initializer}
+        meta = numeric.parse(m)
+        for name, w, fa, fo in (("w", Encoded.W, 3, [5, 5, 6]), ("w2", Encoded.W * 2, [2, 3, 2, 3], 4)):
+            enc, sat = self._enc(w, np.asarray(fa), np.asarray(fo))
+            np.testing.assert_array_equal(inits[name], enc, name)
+            self.assertEqual(meta["wenc"][name], {"a": fa, "c": fo, "F": F, "sat": sat})
+        self.assertEqual([t.name for t in m.graph.initializer], ["w", "w2"])
+
+    def test_exponent_after_weight(self):
+        with self.assertRaisesRegex(ValueError, "'w'"):
+            Encoded().build(late_exp=4)
+
+    def test_raw_on_8bit(self):
+        from unittest import mock
+
+        from src import platform_config
+        with mock.patch.object(platform_config, "is_i8", return_value=True):
+            m = Encoded().build()
+        self.assertFalse(numeric.parse(m)["wenc"])
+        w = weight_store.to_array(m.graph.initializer[0])
+        np.testing.assert_array_equal(w, Encoded.W)
 
 
 class TestExponents(unittest.TestCase):

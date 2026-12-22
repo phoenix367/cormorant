@@ -346,8 +346,9 @@ class TestPlannedImageTactic(unittest.TestCase):
                 b = sn.inputs[1]
                 if kw > 1:                      # re-imaged for MatmulKernel alone
                     import numpy as np
-                    np.testing.assert_array_equal(
-                        b.packed_data, conv_lowered_b_image(b.data, self.K, self.M, kw))
+                    from src.dtype import AP_FIXED_16_8
+                    np.testing.assert_array_equal(AP_FIXED_16_8.image_values(b.packed_data),
+                                                  conv_lowered_b_image(b.data, self.K, self.M, kw))
                 else:
                     self.assertIsNone(b.packed_data)
                 import host_emu

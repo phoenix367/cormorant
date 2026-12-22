@@ -266,7 +266,7 @@ class ReportGenerator:
         for t in self.graph.weight_tensors:
             if t.data is None:
                 continue
-            full  = t.data.reshape(t.shape).astype(np.float64)
+            full  = t.values()
             quant = dtype.quantize(full)
             out[t.onnx_name] = _residual_stats(full, quant)
         return out

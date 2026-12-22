@@ -68,7 +68,8 @@ repetition-aware resampling of the semantic token (window 10).  At most
   beside SmolLM2-360M (740 MiB), so under `--resident auto` it swaps.
 - **Host:** the embedding tables in bf16, 112 MiB.
 - **Dev PC:** generating the library takes about 7 GB (CHAT_PLAN §25:
-  ~23 bytes per parameter).
+  ~23 bytes per parameter; since CHAT_PLAN §32 the weights wait on disk
+  instead, under 1 GiB of RAM).
 
 ### Speed (gate 4): the blocker
 

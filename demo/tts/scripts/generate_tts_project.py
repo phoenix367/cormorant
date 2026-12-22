@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(REPO, "inference-scheduler"))
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
 from src import platform_config                         # noqa: E402
+from src import weight_store                            # noqa: E402
 from src.matmul_lowering import shared_weight_layouts    # noqa: E402
 from src.piper import (ENC_BUCKETS, PiperChunkFrontend, PiperEncoderFrontend,   # noqa: E402
                        entry_info, load_weights)
@@ -235,8 +236,17 @@ def main(argv=None) -> int:
     t0 = time.time()
     vsmx = vsmx_default() if a.vsmx == "auto" else a.vsmx == "on"
     rowops = rowops_default() if a.rowops == "auto" else a.rowops == "on"
+    # the weights in a disk-backed store beside the output while they are encoded, not in RAM
+    # (inference-scheduler/src/weight_store.py; AXI_WEIGHT_STORE=off keeps them in memory)
+    with weight_store.active(os.path.dirname(os.path.abspath(a.out_dir))):
+        return _write(a, t0, vsmx, rowops)
+
+
+def _write(a, t0: float, vsmx: bool, rowops: bool) -> int:
+    """The project of ``main``'s parsed arguments."""
     W = load_weights(os.path.join(a.assets, "en_US-lessac-medium.onnx"))
     entries, info = _entries(a.assets, W, vsmx, rowops)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     g = entries[0][1]
     cg = MultiEntryGenerator(entries, "piper_lessac_medium")
     out = os.path.abspath(a.out_dir)

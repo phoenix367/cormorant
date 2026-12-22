@@ -19,6 +19,7 @@ OnnxGraph
 """
 
 from __future__ import annotations
+import functools
 import os
 from typing import Dict, List, Sequence, Tuple
 
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from .planning import PlanOptions
-from .tensor import TensorInfo
+from .tensor import TensorInfo, image_words
 from .nodes  import (
     ACT_NONE, ACTIVATION_OPS, _pack_matmul_b, _s2d_stem_geometry, _s2d_stem_weight,
     ScheduledNode, MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode,
@@ -66,6 +67,7 @@ from . import pool8
 from . import fuse8
 from . import platform_config
 from . import fc_conv as fc_conv_mod
+from . import weight_store
 
 _ALL_SUPPORTED_OP_TYPES: frozenset = (
     {"MatMul", "Conv", "Gemm", "Split", "Constant", "LeakyRelu"} | POOL_OP_TYPES
@@ -171,7 +173,8 @@ def _checked_inferred(model: onnx.ModelProto):
     _copy_fields(light.graph, g, skip="initializer")
     have = {vi.name for vi in g.input}
     for init in g.initializer:
-        if _numel(init) <= _LIGHT_INIT_ELEMS:
+        # (a weight store's reference carries no values for the checker to read)
+        if _numel(init) <= _LIGHT_INIT_ELEMS and not weight_store.is_ref(init):
             light.graph.initializer.append(init)
         elif init.name not in have:
             light.graph.input.append(onnx_helper.make_tensor_value_info(
@@ -226,6 +229,16 @@ def share_constant_arrays(g: "OnnxGraph", pool: Dict[Tuple[str, str], np.ndarray
         if isinstance(tab, HostTable):
             share(tab, "data", (f"table:{tab.name}", "data"))
 
+
+
+def _with_image_words(init):
+    """OnnxGraph.__init__ with the graph's kernel images held as its element type's
+    storage words while a weight store is active (tensor.image_words)."""
+    @functools.wraps(init)
+    def wrapper(self, model_path, dtype=None, *args, **kwargs):
+        with image_words(dtype if dtype is not None else AP_FIXED_16_8):
+            return init(self, model_path, dtype, *args, **kwargs)
+    return wrapper
 
 class OnnxGraph:
     """Parsed, validated, and resolved ONNX computation graph."""
@@ -319,7 +332,7 @@ class OnnxGraph:
                         f"to be a constant initializer; runtime transpose is "
                         f"not supported."
                     )
-                arr = nph.to_array(b_init)
+                arr = weight_store.to_array(b_init)
                 if arr.ndim != 2:
                     raise SchedulerError(
                         f"Gemm node '{node.name}': transB=1 with non-2D B "
@@ -476,7 +489,7 @@ class OnnxGraph:
                 while w_s2d in shape_map:
                     w_s2d += "_"
                 weight_for[key] = w_s2d
-                w_arr = nph.to_array(inits[w_name])
+                w_arr = weight_store.to_array(inits[w_name])
                 w_new = _s2d_stem_weight(w_arr, geo["src_pad_top"], geo["src_pad_left"])
                 new_inits.append(nph.from_array(np.ascontiguousarray(w_new), name=w_s2d))
                 shape_map[w_s2d] = list(w_new.shape)
@@ -561,6 +574,7 @@ class OnnxGraph:
                     pad_top=pt2, pad_left=pl2, pad_bottom=pb2, pad_right=pr2,
                     src_pad_top=pads[0], src_pad_left=pads[1])
 
+    @_with_image_words
     def __init__(self, model_path: "Union[str, onnx.ModelProto]",
                  dtype: DataType = None,
                  fuse_act: bool = False,
@@ -672,7 +686,7 @@ class OnnxGraph:
         else:
             if not os.path.isfile(model_path):
                 raise FileNotFoundError(f"ONNX model not found: {model_path}")
-            model = onnx.load(model_path)
+            model = weight_store.load(model_path)
         _dtype      = dtype if dtype is not None else AP_FIXED_16_8
         align_elems = _dtype.align_elems
 
@@ -727,14 +741,16 @@ class OnnxGraph:
         # 1. Constant weights / initializers
         self._raw_consts: Dict[str, np.ndarray] = {}
         for init in graph.initializer:
-            arr = nph.to_array(held.get(init.name, init))
+            arr = weight_store.to_array(held.get(init.name, init))
             if arr.size <= _RAW_CONST_MAX:
                 self._raw_consts[init.name] = arr.copy()
             ti  = TensorInfo(
                 onnx_name=init.name,
                 shape=list(arr.shape),
                 dtype=_onnx_dtype_name(init.data_type),
-                data=np.array(arr, dtype=np.float32),   # always store as float32
+                # always store as float32 (a float32 view of the weight store as is)
+                data=(arr if weight_store.is_backed(arr) and arr.dtype == np.float32
+                      else np.array(arr, dtype=np.float32)),
             )
             del arr
             self._tensors[init.name] = ti

@@ -505,8 +505,8 @@ class VitFrontend(GraphBuilder):
         return y
 
     def _mm_piece(self, pipe, x, wname, W, n, y, exp, name, eng):
-        self._init(wname, W)
         self._t(y, [n, W.shape[1]], exp=exp)
+        self._mm_init(x, wname, W, y)
         self._meta["engine"][y] = eng
         pipe.add(eng, n * W.shape[0] * W.shape[1] * PIECE_US_PER_MAC[eng], [x], [y],
                  lambda: self._node("MatMul", [x, wname], [y], name))

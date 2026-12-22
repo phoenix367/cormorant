@@ -43,6 +43,7 @@ registers; inference_buf_ptr() returns the virtual pointer for CPU access.
 """
 
 from __future__ import annotations
+import os
 from typing import List, Optional
 
 from ..graph   import OnnxGraph
@@ -54,6 +55,7 @@ from ..llm_nodes import LlmAttnConvNode, LlmAttnMergeNode, LlmKernelNode
 from ..kernels  import KernelDesc, KERNEL_REGISTRY
 from ..schedule import Dag
 from ..tensor  import TensorInfo
+from .. import weight_store
 from ..dtype   import DataType, AP_FIXED_16_8
 from ..layout  import TensorLayout
 
@@ -1138,6 +1140,19 @@ class _CoreMixin:
         fread() at runtime.
         """
         return tensor.to_dat_bytes(self._dtype)
+
+    def write_weight_dat(self, tensor: TensorInfo, path: str) -> int:
+        """Write weights/<c_name>.dat at ``path`` (``generate_weight_dat``'s bytes);
+        returns its size.  A kernel image the weight store holds as storage words
+        is the file's content already: ``path`` becomes a hard link to the store's
+        file (weight_store.link), not a second copy."""
+        d = tensor.emit_data
+        if self._dtype.is_words(d) and weight_store.link(d, path):
+            return os.path.getsize(path)
+        data = self.generate_weight_dat(tensor)
+        with open(path, "wb") as f:
+            f.write(data)
+        return len(data)
 
     def _broadcast_io_map(self) -> dict:
         """

@@ -179,15 +179,16 @@ first message, which the 135M model did not manage on the same questions.
   they take turns on the FPGA.  A swap takes 1–2 s
   with the weights in the page cache.  The first load from the SD card
   takes 53 s for 360M and 21 s for 135M.
-- **Build.**  Generating the project takes ~2.5 min and 7.7 GiB of host
-  RAM (CHAT_PLAN §25).
+- **Build.**  Generating the project takes ~2.8 min, 0.8 GiB of host RAM
+  and 4.9 GB of disk beside the output for its weight store while it runs
+  (CHAT_PLAN §32).
 
 ```bash
 cd demo/chat
 python3 scripts/llm_calibrate.py all smollm2-360m-instruct   # checkpoint (Apache-2.0, 724 MB),
                                           # texts, formats -> assets/study/smollm2-360m-instruct/
 $PY scripts/generate_llm_project.py --assets assets/smollm2-360m-instruct \
-    --model-name smollm2-360m-instruct   # -> build/llm_project_smollm2_360m (~2.5 min, 7.7 GiB RAM)
+    --model-name smollm2-360m-instruct   # -> build/llm_project_smollm2_360m (~2.8 min, 0.8 GiB RAM)
 $PY deploy.py --stop
 $PY scripts/llm_board.py --install-only --project build/llm_project_smollm2_360m
                                           # -> <dir>/lib/libsmollm2_360m.so, /root/smollm2_360m_weights

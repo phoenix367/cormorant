@@ -34,6 +34,7 @@ from typing import Dict, List
 import numpy as np
 
 from .nodes import ACT_NONE, ACT_RELU, ACT_RELU6, ACTIVATION_OPS, OP_RELU, OP_RELU6, SchedulerError
+from . import weight_store
 
 
 class Fuse8Error(SchedulerError):
@@ -124,7 +125,7 @@ def gemm_convs(model, meta: dict) -> int:
               and not a.get("transA", 0) and abs(a.get("alpha", 1.0) - 1.0) < 1e-6
               and abs(a.get("beta", 1.0) - 1.0) < 1e-6 and shapes.get(node.input[0], [0])[0] == 1
               and len(shapes.get(node.input[0], [])) == 2)
-        B = numpy_helper.to_array(inits[node.input[1]]).astype(np.float32) if ok else None
+        B = weight_store.to_array(inits[node.input[1]]).astype(np.float32) if ok else None
         if ok:
             B = B.T if a.get("transB", 0) else B
             K, M = B.shape

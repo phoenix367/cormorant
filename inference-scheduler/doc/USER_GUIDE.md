@@ -309,6 +309,16 @@ python inference_scheduler.py --entry NAME=MODEL.onnx [--entry ...] [options]
 | `--timeline-profile [PHASE=]FILE` | none | With `--plan` / `--plan-report`: a board profile of the project whose measured per-layer times `timeline.html` shows next to the prediction ([Timeline](#timeline)). |
 | `--entry-weights NAME=W,...` | decode 64, head 64, others 1 | `--plan`: how often each entry runs, for the kernel widths a Llama project's entries share (`llm_entries.entry_graphs`, i.e. `generate_llm_project.py`, which takes the same planning options). |
 
+**Memory.**  While it runs, the scheduler keeps the model's weights in a temporary
+weight store next to the output directory (`axi-weights-*`, removed at the end): every
+large array is written there and read back through memory mapping, so the run needs
+little RAM even for a large model, and about 7 bytes of disk per parameter
+(what nothing reads any more is deleted as the run goes on; the project's weight files are
+hard links to the store's, so they take no second copy).
+`AXI_WEIGHT_STORE=DIR` makes the store inside `DIR` instead; `AXI_WEIGHT_STORE=off` keeps
+the weights in memory.  The generated project is the same either way
+([§Generator memory](../../doc/scheduler/INFERENCE_SCHEDULER.md#generator-memory-the-weight-store)).
+
 ### Examples
 
 ```bash
@@ -863,7 +873,7 @@ See `driver/README.md`.
 ```bash
 cd inference-scheduler
 
-# Run the full test suite (2030 tests; test_bert_base.py downloads the 435 MB
+# Run the full test suite (2060 tests; test_bert_base.py downloads the 435 MB
 # bertsquad-12 model into demo/bert_squad/assets/ on its first run)
 .venv/bin/python -m pytest test/ -v
 

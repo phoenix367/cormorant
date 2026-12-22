@@ -45,6 +45,7 @@ from onnx import helper as oh
 from onnx import numpy_helper as nph
 
 from . import numeric
+from . import weight_store
 from .host_nodes import HostContext
 from .llm_nodes import LLM_DOMAIN, LlmNode, _llm_inputs, _require, _resolve
 
@@ -186,7 +187,7 @@ def rewrite(model: onnx.ModelProto, formats: dict, eb: bool = False) -> onnx.Mod
         drop.add(id(n))
         out = n.output[0]
         y0 = out + "__mm"
-        m_ = int(nph.to_array(inits[n.input[1]]).shape[1])
+        m_ = int(weight_store.to_array(inits[n.input[1]]).shape[1])
         qkv = re.search(r"/(layer_\d+)/attention/self/(query|key|value)/BiasAdd:0$", out)
         if qkv:                         # the bias goes to the prep; q at f_q, k / v Q8.8
             fy = int(lays[qkv.group(1)]["q"]) if qkv.group(2) == "query" else 8
@@ -195,8 +196,8 @@ def rewrite(model: onnx.ModelProto, formats: dict, eb: bool = False) -> onnx.Mod
             t(y0, [T, m_], exp=fy)
         elif m_ % 8:                    # the span head (2 columns): padded to 8, the 2 sliced back
             mp = -(-m_ // 8) * 8
-            w = nph.to_array(inits[n.input[1]]).astype(np.float32)
-            b = nph.to_array(inits[n.input[2]]).astype(np.float32).reshape(-1)
+            w = weight_store.to_array(inits[n.input[1]]).astype(np.float32)
+            b = weight_store.to_array(inits[n.input[2]]).astype(np.float32).reshape(-1)
             wp, bp, yp = n.input[1] + "__pad", n.input[2] + "__pad", out + "__pad"
             g.initializer.extend([nph.from_array(np.pad(w, ((0, 0), (0, mp - m_))), wp),
                                   nph.from_array(np.pad(b, (0, mp - m_)), bp)])

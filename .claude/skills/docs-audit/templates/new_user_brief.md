@@ -129,8 +129,9 @@ gaps; you do not fix them.
    backends: deploy, the clients, the curl examples, `board_gate.py`),
    `demo/miranda` (deploy on top of your chat server; the client with an audio
    file as input), `demo/camera` (as far as it goes without a display).  Only if
-   time allows: SmolVLM-256M (its generation peaks at ~3.3 GiB RAM — never
-   beside another generation).  Skip the SmolLM2-360M generation (7.7 GiB RAM).
+   time allows: SmolVLM-256M (its generation takes ~1 GiB of RAM and ~2.5 GB of
+   disk for its weight store — never beside another generation).  The SmolLM2-360M
+   generation takes ~1 GiB of RAM and ~5 GB of disk (CHAT_PLAN §32).
 9. The test suites as the docs give them (TESTING, README §Testing): the
    scheduler and chat pytest suites, the run-tests helper, the fact registry.
 

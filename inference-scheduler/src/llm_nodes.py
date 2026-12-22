@@ -73,6 +73,7 @@ import numpy as np
 from .host_nodes import (HostContext, HostNode, _attrs, _c_double, _c_float, _label,
                          _resolve, libm)
 from .nodes import SchedulerError
+from . import weight_store
 
 LLM_DOMAIN = "axi.llm"
 
@@ -158,6 +159,11 @@ class HostTable:
     name:  str               # C identifier (and weights/<name>.dat)
     kind:  str               # "bf16" | "f32" | "i16" / "i32" (integers, e.g. TtsPcm's lookup)
     data:  np.ndarray        # the values (float64 / float32 / integers), flat
+
+    def __setattr__(self, name, value):
+        if name == "data":                  # a large table into the weight store, if active
+            value = weight_store.spill(value, ("table:" + self.name, name))
+        object.__setattr__(self, name, value)
 
     @property
     def c_type(self) -> str:

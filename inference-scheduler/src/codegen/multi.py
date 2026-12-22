@@ -374,6 +374,9 @@ class MultiEntryGenerator:
     def generate_weight_dat(self, t) -> bytes:
         return self.cg.generate_weight_dat(t)
 
+    def write_weight_dat(self, t, path: str) -> int:
+        return self.cg.write_weight_dat(t, path)
+
     def host_table_files(self):
         return self.cg.host_table_files()
 
@@ -533,10 +536,7 @@ class MultiEntryGenerator:
             wd = os.path.join(out_dir, "weights")
             os.makedirs(wd, exist_ok=True)
             for t in self.large_weight_tensors:
-                data = self.generate_weight_dat(t)
-                nbytes += len(data)
-                with open(os.path.join(wd, f"{t.c_name}.dat"), "wb") as f:
-                    f.write(data)
+                nbytes += self.write_weight_dat(t, os.path.join(wd, f"{t.c_name}.dat"))
             for name, tb in self.host_table_files():
                 data = tb.dat_bytes()
                 nbytes += len(data)

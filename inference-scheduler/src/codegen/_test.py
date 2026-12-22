@@ -40,7 +40,7 @@ class _TestMixin:
         bcast_map = self._broadcast_io_map()  # onnx_name → (n, chunk_macro, stride_macro)
 
         # --- Run fixed-point simulation; classify outputs by size --------- #
-        sim_arrays   = self._simulate()
+        sim_arrays   = self._simulate_outputs()
         large_names  = {t.onnx_name for t in self.large_expected_tensors}
         has_large    = bool(large_names)
 

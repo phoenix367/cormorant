@@ -51,6 +51,7 @@ from src.nodes            import SchedulerError
 from src.planning         import add_plan_args, plan_options_from_args
 from src.report           import ReportGenerator
 from src.tensor           import LARGE_WEIGHT_THRESHOLD
+from src                  import weight_store
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +379,7 @@ def main_multi(args) -> int:
         entries.append((name, g))
         print(f"Entry {name:<10}: {path}  ({len(g.nodes)} nodes)", file=sys.stderr)
     out_dir = os.path.abspath(args.out_dir or "multi_inference")
+    weight_store.trim()            # the entries' models are read: what only they held goes
     try:
         gen = MultiEntryGenerator(entries, os.path.basename(out_dir.rstrip("/")),
                                   embed_large_weights=args.embed_large_weights,
@@ -412,6 +414,14 @@ def main_multi(args) -> int:
 
 def main(argv=None):
     args = parse_args(argv)
+    # the weights in a disk-backed store beside the output while they are encoded, not in RAM
+    # (src/weight_store.py; AXI_WEIGHT_STORE=off keeps them in memory)
+    root = os.path.dirname(os.path.abspath(args.out_dir)) if args.out_dir else os.getcwd()
+    with weight_store.active(root):
+        return _run(args)
+
+
+def _run(args):
     if args.timeline_profile and not (args.plan or args.plan_report):
         print("warning: --timeline-profile is used only with --plan / --plan-report "
               "(timeline.html)", file=sys.stderr)
@@ -481,6 +491,7 @@ def main(argv=None):
     # ---------------------------------------------------------------- #
     # 4. Generate code                                                  #
     # ---------------------------------------------------------------- #
+    weight_store.trim()            # the model is read: what only it held goes
     try:
         gen        = CodeGenerator(graph=graph, model_path=args.model,
                                    embed_large_weights=args.embed_large_weights,
@@ -523,9 +534,7 @@ def main(argv=None):
         weights_dir = os.path.join(out_dir, "weights")
         os.makedirs(weights_dir, exist_ok=True)
         for t in large_weights:
-            dat_path = os.path.join(weights_dir, f"{t.c_name}.dat")
-            with open(dat_path, "wb") as f:
-                f.write(gen.generate_weight_dat(t))
+            gen.write_weight_dat(t, os.path.join(weights_dir, f"{t.c_name}.dat"))
         print(f"Weights    : {len(large_weights)} large weight(s) written to"
               f" {weights_dir}/", file=sys.stderr)
     host_tables = gen.host_table_files()

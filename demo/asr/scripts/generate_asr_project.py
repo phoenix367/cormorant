@@ -46,7 +46,8 @@ from src import platform_config                         # noqa: E402
 from src.asr_nodes import AsrArgmaxNode                 # noqa: E402
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
-from src.checkpoint import load_safetensors             # noqa: E402
+from src import weight_store                             # noqa: E402
+from src.checkpoint import LazySafetensors             # noqa: E402
 from src.matmul_lowering import shared_weight_layouts    # noqa: E402
 from src.moonshine import BUCKETS, MoonshineConfig, MoonshineFormats, MoonshineFrontend, samples   # noqa: E402
 
@@ -108,7 +109,8 @@ def default_formats(model: str) -> str:
 def load(assets_dir: str, formats: str):
     """(MoonshineConfig, weights by Hugging Face name, MoonshineFormats)."""
     cfg = MoonshineConfig.from_file(os.path.join(assets_dir, "config.json"))
-    W = load_safetensors(os.path.join(assets_dir, "model.safetensors"))
+    # memory-mapped: a tensor becomes float32 when the frontend reads it
+    W = LazySafetensors(os.path.join(assets_dir, "model.safetensors"))
     return cfg, W, MoonshineFormats.from_file(formats, cfg)
 
 
@@ -204,12 +206,21 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def generate(out: str, cfg: MoonshineConfig, W: dict, fmt: MoonshineFormats, model: str, buckets=BUCKETS,
+def generate(out: str, *args, **kw) -> dict:
+    """``_generate`` with the weights in a disk-backed store beside ``out`` while they are
+    encoded, not in RAM (inference-scheduler/src/weight_store.py; AXI_WEIGHT_STORE=off keeps
+    them in memory)."""
+    with weight_store.active(os.path.dirname(os.path.abspath(out))):
+        return _generate(out, *args, **kw)
+
+
+def _generate(out: str, cfg: MoonshineConfig, W: dict, fmt: MoonshineFormats, model: str, buckets=BUCKETS,
              driver_dirs: dict = None, tokenizer: str = None, extra: dict = None) -> dict:
     """Write the project into ``out`` (replaced); returns project.json's contents."""
     t0 = time.time()
     lib = lib_name(model)
     entries = entry_graphs(cfg, W, fmt, buckets, name=lib)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

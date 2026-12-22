@@ -40,7 +40,8 @@ sys.path.insert(0, os.path.join(REPO, "inference-scheduler"))
 
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
-from src.checkpoint import load_safetensors             # noqa: E402
+from src import weight_store                             # noqa: E402
+from src.checkpoint import LazySafetensors             # noqa: E402
 from src.matmul_lowering import shared_weight_layouts    # noqa: E402
 from src.smolvla import SmolVLAConfig, SmolVLAFormats, SmolVLAFrontend   # noqa: E402
 
@@ -89,7 +90,8 @@ def load(assets: str, formats: str):
     """(SmolVLAConfig, the checkpoint's tensors, SmolVLAFormats)."""
     cfg = SmolVLAConfig.from_files(os.path.join(assets, "smolvla_base", "config.json"),
                                    os.path.join(assets, "smolvlm2-500m-video-instruct", "config.json"))
-    W = load_safetensors(os.path.join(assets, "smolvla_base", "model.safetensors"))
+    # memory-mapped: a tensor becomes float32 when the frontend reads it
+    W = LazySafetensors(os.path.join(assets, "smolvla_base", "model.safetensors"))
     return cfg, W, SmolVLAFormats.from_file(formats, cfg)
 
 
@@ -194,12 +196,21 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def generate(out: str, cfg: SmolVLAConfig, W: dict, fmt: SmolVLAFormats, cameras: int = None, lib: str = "smolvla",
+def generate(out: str, *args, **kw) -> dict:
+    """``_generate`` with the weights in a disk-backed store beside ``out`` while they are
+    encoded, not in RAM (inference-scheduler/src/weight_store.py; AXI_WEIGHT_STORE=off keeps
+    them in memory)."""
+    with weight_store.active(os.path.dirname(os.path.abspath(out))):
+        return _generate(out, *args, **kw)
+
+
+def _generate(out: str, cfg: SmolVLAConfig, W: dict, fmt: SmolVLAFormats, cameras: int = None, lib: str = "smolvla",
              driver_dirs: dict = None, tokenizer: str = None, extra: dict = None) -> dict:
     """Write the project into ``out`` (replaced); returns project.json's contents."""
     t0 = time.time()
     cameras = cfg.cameras if cameras is None else int(cameras)
     entries = entry_graphs(cfg, W, fmt, cameras, name=lib)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

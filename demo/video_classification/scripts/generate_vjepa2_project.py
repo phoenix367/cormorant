@@ -35,7 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, os.path.join(REPO, "inference-scheduler"))
 
-from src.checkpoint import load_safetensors             # noqa: E402
+from src import weight_store                             # noqa: E402
+from src.checkpoint import LazySafetensors             # noqa: E402
 from src.codegen.multi import MultiEntryGenerator       # noqa: E402
 from src.graph import OnnxGraph                         # noqa: E402
 from src.vjepa2 import VJepa2Config, VJepa2Formats, VJepa2Frontend   # noqa: E402
@@ -86,7 +87,8 @@ def default_formats() -> str:
 def load(assets: str, formats: str):
     """(VJepa2Config, the checkpoint's tensors, VJepa2Formats)."""
     cfg = VJepa2Config.from_dir(os.path.join(assets, CKPT))
-    W = load_safetensors(os.path.join(assets, CKPT, "model.safetensors"))
+    # memory-mapped: a tensor becomes float32 when the frontend reads it
+    W = LazySafetensors(os.path.join(assets, CKPT, "model.safetensors"))
     return cfg, W, VJepa2Formats.from_file(formats, cfg)
 
 
@@ -167,13 +169,22 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def generate(out: str, cfg: VJepa2Config, W: dict, fmt: VJepa2Formats, lib: str = "vjepa2",
+def generate(out: str, *args, **kw) -> dict:
+    """``_generate`` with the weights in a disk-backed store beside ``out`` while they are
+    encoded, not in RAM (inference-scheduler/src/weight_store.py; AXI_WEIGHT_STORE=off keeps
+    them in memory)."""
+    with weight_store.active(os.path.dirname(os.path.abspath(out))):
+        return _generate(out, *args, **kw)
+
+
+def _generate(out: str, cfg: VJepa2Config, W: dict, fmt: VJepa2Formats, lib: str = "vjepa2",
              driver_dirs: dict = None, extra: dict = None, **fe_kw) -> dict:
     """Write the project into ``out`` (replaced); returns project.json's contents.
     ``fe_kw``: VJepa2Frontend's pieces / parts (tests)."""
     t0 = time.time()
     fe = VJepa2Frontend(cfg, W, fmt, name=lib, **fe_kw)
     entries = [("clip", OnnxGraph(fe.entry()))]
+    weight_store.trim()                 # the entry's model is read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

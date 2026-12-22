@@ -319,8 +319,8 @@ class VJepa2Frontend(GraphBuilder):
         return out
 
     def _mm(self, pipe, x, wname, W, n, y, exp, name, eng):
-        self._init(wname, W)
         self._t(y, [n, W.shape[1]], exp=exp)
+        self._mm_init(x, wname, W, y)
         if eng is not None:                          # a row piece: pinned to its kernel
             self._meta["engine"][y] = eng
         if pipe is None:
@@ -576,7 +576,7 @@ class VJepa2Frontend(GraphBuilder):
         xc = self._t("vj.xc", [1, D], exp=fm.get("xc", lk, D))
         self._node("VjResCopy", [r2, self._vec("vj.zero", np.zeros(D))], [xc], "vj.pooled", domain=LLM_DOMAIN)
         lg0 = self._t("vj.logits0", [1, c.C], exp=fm.get("logits", lk, c.C))
-        self._init("vj.w.cls", np.ascontiguousarray(W["classifier.weight"].T))
+        self._mm_init(xc, "vj.w.cls", W["classifier.weight"].T, lg0)
         self._node("MatMul", [xc, "vj.w.cls"], [lg0], "vj.classifier")
         logits = self._t("clip.logits", [1, c.C], host="f32")
         self._node("VjLogits", [lg0, self._vec("vj.b.cls", W["classifier.bias"])], [logits], "vj.logits",

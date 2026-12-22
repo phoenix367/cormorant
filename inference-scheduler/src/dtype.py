@@ -39,6 +39,21 @@ import numpy as np
 ALIGN_BYTES: int = 16
 
 
+# Elements converted at once when a weight is serialised (dat_bytes): its
+# float64 temporaries stay a few MiB whatever the tensor's size.
+DAT_BLOCK_ELEMS = 1 << 20
+
+
+def _flat_blocks(data: np.ndarray):
+    """``data`` flattened, in consecutive blocks of DAT_BLOCK_ELEMS elements."""
+    flat = np.asarray(data).reshape(-1)
+    if flat.size == 0:
+        yield flat
+        return
+    for i in range(0, flat.size, DAT_BLOCK_ELEMS):
+        yield flat[i:i + DAT_BLOCK_ELEMS]
+
+
 class DataType(ABC):
     """Abstract base for element data types used in inference buffers."""
 
@@ -150,15 +165,49 @@ class DataType(ABC):
     # Weight encoding                                                      #
     # ------------------------------------------------------------------ #
 
+    def is_words(self, data) -> bool:
+        """True for an array of this type's integer storage words (``storage_words``:
+        a kernel image held as what the ROM / .dat holds), not of values."""
+        st = np.dtype(self.np_storage)
+        return st.kind in "ui" and isinstance(data, np.ndarray) and data.dtype == st
+
+    def storage_to_float(self, words: np.ndarray) -> np.ndarray:
+        """Storage words (``storage_words``) as float64 values."""
+        raise NotImplementedError(f"{self.name}: no integer storage words")
+
+    def image_values(self, data) -> np.ndarray:
+        """``data`` as float64 values whether it holds values or this type's storage
+        words (a kernel image with a weight store, ``tensor.image_words``)."""
+        a = np.asarray(data)
+        return self.storage_to_float(a) if self.is_words(a) else a.astype(np.float64)
+
+    def storage_words(self, data: np.ndarray) -> np.ndarray:
+        """``data`` (values) as its storage words (np_storage, same shape), in
+        blocks: exactly what ``dat_bytes`` / ``encode_weight`` write for it.  Values
+        unchanged for a floating-point storage type, words as they are."""
+        a = np.asarray(data)
+        if np.dtype(self.np_storage).kind not in "ui" or self.is_words(a):
+            return a
+        out = np.empty(a.shape, self.np_storage)
+        flat, i = out.reshape(-1), 0
+        for b in _flat_blocks(a):
+            flat[i:i + b.size] = self.float_to_storage(b.astype(np.float64))
+            i += b.size
+        return out
+
     def encode_weight(self, data: np.ndarray) -> List[str]:
         """
         Encode a weight array as a list of C literal strings suitable for
         embedding in a static ROM array.  The order matches data.flatten().
+        Storage words (``is_words``) are written as they are.
 
         Example (ap_fixed<16,8>):  ["0x0100", "0x0080", ...]
         Example (float32):         ["0.25000000f", "0.50000000f", ...]
         """
-        storage = self.float_to_storage(data.flatten().astype(np.float64))
+        if self.is_words(data):
+            storage = data.reshape(-1)
+        else:
+            storage = self.float_to_storage(data.flatten().astype(np.float64))
         return [self.format_literal(v) for v in storage]
 
     @abstractmethod
@@ -394,10 +443,16 @@ class ApFixed(DataType):
         int_vals = np.round(clipped * self._scale).astype(self._np_int)
         return int_vals.view(self._np_uint)
 
+    def storage_to_float(self, words: np.ndarray) -> np.ndarray:
+        return np.asarray(words).view(self._np_int).astype(np.float64) / self._scale
+
     def dat_bytes(self, data: np.ndarray) -> bytes:
-        storage = self.float_to_storage(data.flatten().astype(np.float64))
-        # Force little-endian for cross-platform .dat files
-        return storage.astype(storage.dtype.newbyteorder('<')).tobytes()
+        # in blocks: the float64 temporaries of a whole LM head would take GBs
+        le = np.dtype(self._np_uint).newbyteorder('<')  # little-endian for cross-platform .dat files
+        if self.is_words(data):                         # storage words already (storage_words)
+            return b"".join(b.astype(le).tobytes() for b in _flat_blocks(data))
+        return b"".join(self.float_to_storage(b.astype(np.float64)).astype(le).tobytes()
+                        for b in _flat_blocks(data))
 
     # Code generation
     def c_display(self, ptr: str, idx: str) -> str:
@@ -578,8 +633,8 @@ class Float32(DataType):
         return x.astype(np.float32)
 
     def dat_bytes(self, data: np.ndarray) -> bytes:
-        storage = self.float_to_storage(data.flatten().astype(np.float64))
-        return storage.astype('<f4').tobytes()
+        return b"".join(self.float_to_storage(b.astype(np.float64)).astype('<f4').tobytes()
+                        for b in _flat_blocks(data))
 
     def c_display(self, ptr: str, idx: str) -> str:
         return f"(double){ptr}[{idx}]"
