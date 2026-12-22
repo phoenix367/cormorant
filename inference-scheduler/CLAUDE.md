@@ -244,8 +244,10 @@ src/
   weight_store.py        the generators' weights on disk (active(): a store beside the output, deleted
                          at the end; spill(): arrays >= 64 KiB as read-only mapped views of its files —
                          TensorInfo / HostTable attributes, the frontends' initializers as references,
-                         load(): an ONNX file's initializers moved in as it is read); AXI_WEIGHT_STORE=off
-                         keeps them in memory — ../doc/scheduler/INFERENCE_SCHEDULER.md §Generator memory
+                         load(): an ONNX file's initializers moved in as it is read; zero pages as holes;
+                         trim(), once the entries' graphs are built: a file goes when its last view does);
+                         AXI_WEIGHT_STORE=off keeps them in memory —
+                         ../doc/scheduler/INFERENCE_SCHEDULER.md §Generator memory
   llm_weights.py         the block's linears (LINEARS) and a checkpoint under the plain Llama names with
                          the extras folded in (fused q/k/v and gate/up, partial rotation's q/k
                          permutation, yarn / longrope's attention factor, Granite's multipliers, the
@@ -377,7 +379,7 @@ test/
                          VectorOP / Matmul / Conv / RowOps kernels and runs test_inference
   models/                Generated ONNX models (single_add.onnx, etc.)
   c/                     C harness for test_profiler_overlap.py
-  test_*.py              111 pytest modules, 2046 tests, all pass (test_bert_base.py
+  test_*.py              111 pytest modules, 2051 tests, all pass (test_bert_base.py
                          downloads bertsquad-12, 435 MB, on its first run) — includes
                          test_dag.py (DAG correctness), test_parallel_waits.py (split
                          start/wait emission), test_nop_corner_cases.py (NOP-layer

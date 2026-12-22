@@ -3053,10 +3053,78 @@ What changed, largest first:
 
 What remains scales with the largest single tensor (a conversion block or the simulator's
 float64 copy of the head being multiplied) and the activations of one entry.  The store needs
-disk space beside the output directory while it runs — about 14 bytes per parameter
-(SmolLM2-360M 4.9 GB, Gemma 3.4 GB), deleted at the end; `AXI_WEIGHT_STORE=DIR` puts it
+disk space beside the output directory while it runs — at most about 13 bytes per parameter
+(SmolLM2-360M 4.6 GB, Gemma 3.4 GB; §32.1), deleted at the end; `AXI_WEIGHT_STORE=DIR` puts it
 elsewhere, `AXI_WEIGHT_STORE=off` restores the in-memory behaviour.  Checks: the scheduler
 suite, and again with a store forced on for every test (`MIN_BYTES` 1 KiB); the new
 `test_weight_store.py` (the store, byte-identical projects from frontends and from ONNX
 files with embedded or external data, the blockwise conversions equal to the whole-tensor
 ones); the nine projects above compared file by file with the old generator's.
+
+### 32.1 Only what is still read stays on disk (2026-12-22)
+
+The store of §32 kept every file it wrote until the end, so the disk peak was the whole
+store plus the project written next to it.  Most of it is not needed that long:
+
+| store content at the end of the graph build, SmolLM2-135M | MiB |
+|---|---|
+| the frontends' raw float32 initializers (`init`) | 667 |
+| the encoded weights, raw / 2^F as float32 (`data`) | 516 |
+| the kernel images (`packed_data`) | 513 |
+| the weights' exponents, int8 per element (`wexp`) | 128 |
+| the states' initial contents, almost all zeros (`init_data`) | 92 |
+
+Three changes in `src/weight_store.py` and `src/numeric.py`:
+
+1. **`trim()` once the graphs are built.**  The generators and the CLI call
+   `weight_store.trim()` after the entries' graphs exist; from then on a file is deleted as
+   soon as its last view goes (a `weakref.finalize` on the mapped buffer).  The raw
+   initializers go at once — only the entries' ModelProtos referred to them, and a MatMul
+   weight's graph tensor holds its encoded values — before the project's files are written.
+   Equal arrays put again still share a file while it lives.  `trim()` acts only in the
+   `active()` block that opened the store: a generator run inside a program that has a store
+   of its own (the test suite with a store forced on) leaves the program's files alone — its
+   models may still refer to them.
+2. **Zero pages are holes.**  A page of zeros is skipped (`seek`), not written: the KV caches'
+   and other states' initial contents take no disk.
+3. **Compact exponents.**  `encode_matmul_weights` keeps `wexp` (f_out[j] + 8 − f_in[i]) as a
+   broadcast view when the input or the output exponent is one per tensor, as it is in every
+   frontend's graphs, instead of an array of K × M; the store leaves a broadcast view as it is.
+
+Disk peak (the store and the output directory, sampled every 0.2 s), before → after:
+
+| model (generator) | before | after |
+|---|---|---|
+| SmolLM2-135M (`generate_llm_project.py`) | 2246 MiB | **1658 MiB** (−26 %) |
+| SmolLM2-360M | 5732 MiB | **4362 MiB** (−24 %) |
+| Gemma 3 270M, 8-bit | 3989 MiB | **3245 MiB** (−19 %) |
+| SmolVLA (`generate_vla_project.py`) | 5330 MiB | **4085 MiB** (−23 %) |
+| Moonshine base, 8-bit (`generate_asr_project.py`) | 1112 MiB | **606 MiB** (−46 %) |
+| BERT-SQuAD (`inference_scheduler.py`) | 948 MiB | 948 MiB |
+
+Before, the peak was at the very end (the full store plus the project); now it is at the end
+of the graph build, and the project is written into the space the raw initializers left.
+BERT does not change: an ONNX file's initializers are the graph's own values (no exponents to
+encode), so nothing becomes unread.  The projects are byte-identical, the anonymous memory
+is unchanged (135M 0.60 GiB), and so is the time.
+
+What the peak still holds is, per weight, its raw value, its encoded value and its kernel
+image — about 12.6 bytes per parameter for the int16 Llama libraries; on the 8-bit platform
+the raw float32, the exact float32 of the int8 weights and the int8 image (Gemma: its 640 MiB
+LM head three times, beside the 640 MiB embedding).  Two further steps would cut it, neither
+done:
+
+* **The frontends emit encoded weights.**  `GraphBuilder` knows a MatMul's exponents, so it
+  could store the encoded weight and mark it (the numeric pass would skip it), and no raw copy
+  would reach the disk: −4 of the 12.6 bytes per parameter.  The ModelProtos would then no
+  longer hold real-valued weights, and the 8-bit path (per-column int8 shifts from the raw
+  values) needs its own variant.
+* **Storage words instead of float32.**  The encoded values and the images are integers
+  (raw / 2^F); as int16 (int8 on the 8-bit platform) they would take half (a quarter) of the
+  space, but every reader of `data` / `packed_data` — the simulator, the packers, the `.dat`
+  writer — computes in float.
+
+Checks: the scheduler suite (2051 tests) and again with a store forced on for every test,
+`test_weight_store.py` (holes, compact arrays, `trim`, the broadcast exponents, a project
+generated after `trim` byte-identical with the in-memory one), and the six projects above
+compared file by file with the previous generator's.

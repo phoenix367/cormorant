@@ -9,6 +9,7 @@ byte-identical with or without it.  Also the blockwise weight conversions
 arithmetic they replace."""
 
 import contextlib
+import gc
 import os
 import tempfile
 import unittest
@@ -130,6 +131,65 @@ class TestStore(unittest.TestCase):
             np.testing.assert_array_equal(sm, b)
 
 
+    def test_zero_pages_are_holes(self):
+        a = np.zeros((300, 1024), np.float32)
+        a[5, 3], a[250:] = 1.5, 2.0
+        with _store() as s:
+            v = s.put(a, ("w", "data"))
+            st = os.stat(os.path.join(s.root, s.location(v)))
+            np.testing.assert_array_equal(v, a)
+            self.assertEqual(st.st_size, a.nbytes)
+            self.assertLess(st.st_blocks * 512, a.nbytes // 2)       # the zero pages take no blocks
+            z = s.put(np.zeros(100_001, np.float32))
+            self.assertEqual(os.stat(os.path.join(s.root, s.location(z))).st_blocks, 0)
+            self.assertEqual(float(np.abs(z).max()), 0.0)
+
+    def test_compact_arrays_stay(self):
+        e = np.broadcast_to(np.arange(64, dtype=np.int8)[None, :], (1 << 14, 64))
+        with _store() as s:
+            self.assertIs(ws.spill(e, ("w", "wexp")), e)              # a broadcast view: no file
+            self.assertEqual(s.files, 0)
+
+    def test_trim(self):
+        a = np.arange(1 << 15, dtype=np.float32)
+        with _store() as s:
+            kept = ws.spill(a, ("kept", "data"))
+            ref = ws.initializer(ws.spill(a + 1, ("raw", "init")), "raw")   # only a model refers to it
+            fk = os.path.join(s.root, s.location(kept))
+            fr = ws._store_ref(ref)
+            gc.collect()
+            self.assertTrue(os.path.exists(fr))                       # held until trim()
+            self.assertEqual(ws.trim(), a.nbytes)
+            self.assertFalse(os.path.exists(fr))
+            self.assertTrue(os.path.exists(fk))
+            with self.assertRaisesRegex(ValueError, "freed"):
+                ws.to_array(ref)                                      # its file is gone
+            again = ws.spill(a.copy(), ("kept", "data"))              # dedup with the live version
+            self.assertTrue(np.shares_memory(again, kept))
+            np.testing.assert_array_equal(kept, a)
+            del kept, again
+            gc.collect()
+            self.assertFalse(os.path.exists(fk))                      # its last view went
+            self.assertEqual(s.freed, 2 * a.nbytes)
+        with ws.active(enable=False):
+            self.assertEqual(ws.trim(), 0)                            # no store: nothing
+
+    def test_trim_leaves_an_outer_store(self):
+        a = np.arange(1 << 15, dtype=np.float32)
+        with _store() as s:
+            ref = ws.initializer(ws.spill(a, ("raw", "init")), "raw")
+            with ws.active() as inner:                                # a generator inside a program
+                self.assertIs(inner, s)
+                self.assertEqual(ws.trim(), 0)                        # not its store to trim
+            gc.collect()
+            np.testing.assert_array_equal(ws.to_array(ref), a)        # the outer model still reads
+            with ws.active(enable=False), _store() as own:            # a store of its own: trimmed
+                ws.spill(a + 1, ("x", "init"))
+                self.assertEqual(ws.trim(), a.nbytes)
+                self.assertIsNot(own, s)
+            self.assertEqual(ws.trim(), a.nbytes)                     # the opener trims
+
+
 class TestSpillOnAssign(unittest.TestCase):
     def test_tensor_and_table(self):
         big = np.ones((256, 128), np.float32)
@@ -180,6 +240,7 @@ class TestSameProject(unittest.TestCase):
                 self.assertGreater(s.files, 0)
                 n = sum(ws.is_backed(t.data) for _, g in entries for t in g.weight_tensors)
                 self.assertGreater(n, 0)
+                self.assertGreater(ws.trim(), 0)          # as the generators: the raw initializers go
             MultiEntryGenerator(entries, "tiny").write_project(d)
         return _tree(d)
 
@@ -190,6 +251,16 @@ class TestSameProject(unittest.TestCase):
         self.assertTrue(any(k.startswith("weights") for k in mem))
         for k in mem:
             self.assertEqual(mem[k], disk[k], k)
+
+    def test_weight_exponents_broadcast(self):
+        """The MatMul weights' exponents f_out[j] + 8 - f_in[i] at a per-tensor input
+        exponent are a broadcast view, not an array of K x M."""
+        with _store(enable=False):
+            entries = _tiny_entries()
+        wexp = [t.wexp for _, g in entries for t in g.weight_tensors
+                if t.wexp is not None and t.wexp.ndim == 2]
+        self.assertTrue(wexp)
+        self.assertTrue(all(0 in w.strides for w in wexp))
 
     def test_entry_model_holds_no_weights(self):
         with mock.patch.object(ws, "MIN_BYTES", 256), _store():

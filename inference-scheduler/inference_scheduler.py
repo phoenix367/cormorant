@@ -379,6 +379,7 @@ def main_multi(args) -> int:
         entries.append((name, g))
         print(f"Entry {name:<10}: {path}  ({len(g.nodes)} nodes)", file=sys.stderr)
     out_dir = os.path.abspath(args.out_dir or "multi_inference")
+    weight_store.trim()            # the entries' models are read: what only they held goes
     try:
         gen = MultiEntryGenerator(entries, os.path.basename(out_dir.rstrip("/")),
                                   embed_large_weights=args.embed_large_weights,
@@ -490,6 +491,7 @@ def _run(args):
     # ---------------------------------------------------------------- #
     # 4. Generate code                                                  #
     # ---------------------------------------------------------------- #
+    weight_store.trim()            # the model is read: what only it held goes
     try:
         gen        = CodeGenerator(graph=graph, model_path=args.model,
                                    embed_large_weights=args.embed_large_weights,

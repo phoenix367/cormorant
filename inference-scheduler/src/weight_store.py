@@ -25,7 +25,12 @@ values, so an entry's ModelProto holds no weights either.
 An array spilled under the same key (a tensor name and attribute) with the
 same contents as an earlier one reuses its file, so the entries of one model
 share one copy on disk, as they share one in memory without a store
-(``graph.share_constant_arrays``).  The generated project is byte-identical
+(``graph.share_constant_arrays``).  Pages of zeros are holes in their file
+(no disk blocks), and an array that is already compact — a broadcast view
+with a zero stride — stays as it is.  The store holds every file until
+``trim()``: from then on a file is deleted as soon as no view of it is left
+(the frontends' raw initializers once their entries' graphs are built, the
+arrays a later stage replaced).  The generated project is byte-identical
 with or without a store.
 
 ``AXI_WEIGHT_STORE`` names the directory the store is made in (``off``
@@ -35,18 +40,20 @@ disables it); the generators put it beside their output directory.
 from __future__ import annotations
 
 import contextlib
+import gc
 import mmap
 import os
 import shutil
 import tempfile
+import weakref
 from typing import Dict, Hashable, Iterator, List, Optional, Tuple
 
 import numpy as np
 import onnx
 import onnx.numpy_helper as nph
 
-__all__ = ("WeightStore", "active", "current", "spill", "is_backed", "is_ref", "load", "to_array",
-           "initializer", "MIN_BYTES", "ENV")
+__all__ = ("WeightStore", "active", "current", "spill", "trim", "is_backed", "is_ref", "load",
+           "to_array", "initializer", "MIN_BYTES", "ENV")
 
 ENV = "AXI_WEIGHT_STORE"
 
@@ -57,6 +64,10 @@ MIN_BYTES = int(os.environ.get("AXI_WEIGHT_STORE_MIN_BYTES", 64 << 10))
 # the external-data location prefix of a store-backed initializer
 _LOCATION_PREFIX = "axi-weight-store:"
 
+# zero pages become holes in a store file (the file system's block size or a multiple)
+_PAGE = 4096
+_WRITE_CHUNK = 16 << 20                  # bytes scanned for zero pages at a time
+
 
 class WeightStore:
     """Files in ``root``, one per array, each memory-mapped read-only."""
@@ -65,14 +76,18 @@ class WeightStore:
         self.root = os.path.abspath(root)
         os.makedirs(self.root, exist_ok=True)
         self._own = own
-        self._by_key: Dict[Hashable, List[np.ndarray]] = {}
+        # key -> its versions: (file name, dtype, shape, the view put returned)
+        self._by_key: Dict[Hashable, List[Tuple[str, np.dtype, tuple, weakref.ref]]] = {}
         self._maps: Dict[int, mmap.mmap] = {}            # id(mmap) -> mmap: what is ours
-        self._views: Dict[str, np.ndarray] = {}           # file name -> its flat view
+        self._views = weakref.WeakValueDictionary()       # file name -> its flat view
+        self._held: Dict[str, np.ndarray] = {}            # the store's own references, until trim()
         self._names: Dict[Tuple[int, int], str] = {}      # (address, bytes) -> file name
+        self._trimmed = False
         self._n = 0
         self.files = 0
         self.bytes = 0
         self.reused = 0
+        self.freed = 0                                    # bytes of files deleted since trim()
 
     # ------------------------------------------------------------------ #
     def put(self, arr: np.ndarray, key: Optional[Hashable] = None) -> np.ndarray:
@@ -81,8 +96,15 @@ class WeightStore:
         if self.owns(arr):
             return arr
         versions = self._by_key.setdefault(key, []) if key is not None else []
-        for v in versions:
-            if v.dtype == arr.dtype and v.shape == arr.shape and np.array_equal(v, arr):
+        versions[:] = [ver for ver in versions if ver[0] in self._views]   # (freed since trim())
+        for name, dtype, shape, ref in versions:
+            flat = self._views.get(name)
+            if flat is None or dtype != arr.dtype or shape != arr.shape:
+                continue
+            v = ref()                       # the same view object while it lives
+            if v is None:
+                v = flat.view(dtype).reshape(shape)
+            if np.array_equal(v, arr):
                 self.reused += 1
                 return v
         a = np.ascontiguousarray(arr)
@@ -91,25 +113,65 @@ class WeightStore:
         path = os.path.join(self.root, name)
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(memoryview(a).cast("B"))
+            _write_sparse(f, np.frombuffer(memoryview(a).cast("B"), np.uint8))
         os.replace(tmp, path)
         view = self._map(name, a.dtype).reshape(a.shape)
         del a
         self.files += 1
         self.bytes += view.nbytes
         if key is not None:
-            versions.append(view)
+            versions.append((name, view.dtype, view.shape, weakref.ref(view)))
         return view
 
     def _map(self, name: str, dtype) -> np.ndarray:
         flat = self._views.get(name)
         if flat is None:
-            with open(os.path.join(self.root, name), "rb") as f:
+            path = os.path.join(self.root, name)
+            try:
+                f = open(path, "rb")
+            except FileNotFoundError:
+                raise ValueError(f"weight store file {name} was freed (trim(): nothing "
+                                 f"referred to it any more)") from None
+            with f:
                 m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             self._maps[id(m)] = m
             flat = self._views[name] = np.frombuffer(m, dtype=np.uint8)
-            self._names[(flat.ctypes.data, flat.nbytes)] = name
+            addr = (flat.ctypes.data, flat.nbytes)
+            self._names[addr] = name
+            if not self._trimmed:
+                self._held[name] = flat
+            # the last view of the mapping gone (after trim()): the file goes
+            weakref.finalize(flat.base, self._free, name, id(m), addr)
         return flat.view(dtype)
+
+    def _free(self, name: str, mid: int, addr: Tuple[int, int]) -> None:
+        m = self._maps.pop(mid, None)
+        if self._names.get(addr) == name:
+            del self._names[addr]
+        if m is None:                       # close() came first
+            return
+        try:
+            m.close()
+        except (BufferError, ValueError):
+            pass
+        if any(n == name for n in self._names.values()):
+            return                          # another mapping of the file is alive
+        try:
+            self.freed += os.stat(os.path.join(self.root, name)).st_size
+            os.unlink(os.path.join(self.root, name))
+        except OSError:
+            pass
+
+    def trim(self) -> int:
+        """Drop the store's own references: from now on a file is deleted
+        when the last view of it goes.  The files no view refers to any more
+        go at once; returns their bytes.  A model whose initializers refer to
+        a deleted file can no longer be read (``to_array`` raises)."""
+        before = self.freed
+        self._trimmed = True
+        self._held.clear()
+        gc.collect()
+        return self.freed - before
 
     def owns(self, arr) -> bool:
         """``arr`` is a view of one of this store's files."""
@@ -143,6 +205,7 @@ class WeightStore:
         and delete the directory if the store made it."""
         self._by_key.clear()
         self._views.clear()
+        self._held.clear()
         self._names.clear()
         self._maps.clear()
         if self._own:
@@ -150,6 +213,7 @@ class WeightStore:
 
 
 _ACTIVE: Optional[WeightStore] = None
+_SHARED = 0             # active() blocks inside the one that opened _ACTIVE
 
 
 def current() -> Optional[WeightStore]:
@@ -162,18 +226,23 @@ def active(root: Optional[str] = None, enable: bool = True) -> Iterator[Optional
     new directory inside ``$AXI_WEIGHT_STORE`` when that is set, else inside
     ``root`` (default: the system's temporary directory), deleted when the
     block ends.  ``AXI_WEIGHT_STORE=off`` or ``enable=False`` runs the block
-    without a store; a block inside another one uses the outer store."""
-    global _ACTIVE
+    without a store; a block inside another one uses the outer store (and
+    ``trim`` leaves it to the block that opened it)."""
+    global _ACTIVE, _SHARED
     env = os.environ.get(ENV, "")
     if not enable or env.lower() in ("off", "0", "no", "false"):
-        outer, _ACTIVE = _ACTIVE, None
+        outer, shared, _ACTIVE, _SHARED = _ACTIVE, _SHARED, None, 0
         try:
             yield None
         finally:
-            _ACTIVE = outer
+            _ACTIVE, _SHARED = outer, shared
         return
     if _ACTIVE is not None:
-        yield _ACTIVE
+        _SHARED += 1
+        try:
+            yield _ACTIVE
+        finally:
+            _SHARED -= 1
         return
     parent = env or root
     if parent:
@@ -192,9 +261,43 @@ def spill(arr, key: Optional[Hashable] = None):
     ndarray; anything else unchanged."""
     s = _ACTIVE
     if (s is None or not isinstance(arr, np.ndarray) or arr.nbytes < MIN_BYTES
-            or arr.dtype.hasobject):
-        return arr
+            or arr.dtype.hasobject or (arr.size > 1 and 0 in arr.strides)):
+        return arr                          # (a zero stride: a broadcast view, compact already)
     return s.put(arr, key)
+
+
+def trim() -> int:
+    """``WeightStore.trim`` of the active store (0 without one): call it when
+    the models whose initializers refer to the store are no longer read —
+    the entries' graphs are built.  Only in the ``active()`` block that opened
+    the store: inside an outer one's (a generator called by a program with a
+    store of its own) it does nothing — the outer program may still read
+    models that refer to the store's files."""
+    if _ACTIVE is None or _SHARED:
+        return 0
+    return _ACTIVE.trim()
+
+
+def _write_sparse(f, b: np.ndarray) -> None:
+    """Write the bytes ``b`` to the new file ``f``, its whole zero pages as
+    holes (seek over them; the size set at the end)."""
+    n = b.size
+    for c0 in range(0, n, _WRITE_CHUNK):
+        c = b[c0:c0 + _WRITE_CHUNK]
+        full = c.size // _PAGE
+        if full:
+            nz = c[:full * _PAGE].reshape(full, _PAGE).any(axis=1)
+            edges = np.flatnonzero(np.diff(nz.astype(np.int8))) + 1
+            starts = np.concatenate(([0], edges))
+            ends = np.concatenate((edges, [full]))
+            for p0, p1 in zip(starts.tolist(), ends.tolist(), strict=True):
+                if nz[p0]:
+                    f.seek(c0 + p0 * _PAGE)
+                    f.write(c[p0 * _PAGE:p1 * _PAGE])
+        if c.size > full * _PAGE and c[full * _PAGE:].any():
+            f.seek(c0 + full * _PAGE)
+            f.write(c[full * _PAGE:])
+    f.truncate(n)
 
 
 def is_backed(arr) -> bool:

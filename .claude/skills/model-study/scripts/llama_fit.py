@@ -52,7 +52,7 @@ DECODE_GBS = 2.89               # weight bytes streamed per second in decode (GE
 DECODE_FIXED_MS = 5.8           # host ops per token beyond the weight stream
 PREFILL256_S = (0.321, 0.00713)  # s = a + b * M params (1.28 s at 134.5 M, 2.90 s at 361.8 M)
 GEN_RAM_GB = (0.65, 134.5, 0.90, 361.8)   # anonymous memory peak generating the library (135M, 360M)
-GEN_DISK_B_PER_PARAM = 14.3              # its weight store's disk use (CHAT_PLAN §32)
+GEN_DISK_B_PER_PARAM = 12.6              # its weight store's disk peak (CHAT_PLAN §32)
 
 
 def main(argv=None) -> int:

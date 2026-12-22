@@ -184,6 +184,7 @@ def _generate(out: str, cfg: VJepa2Config, W: dict, fmt: VJepa2Formats, lib: str
     t0 = time.time()
     fe = VJepa2Frontend(cfg, W, fmt, name=lib, **fe_kw)
     entries = [("clip", OnnxGraph(fe.entry()))]
+    weight_store.trim()                 # the entry's model is read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

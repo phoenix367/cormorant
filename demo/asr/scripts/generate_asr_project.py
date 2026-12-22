@@ -220,6 +220,7 @@ def _generate(out: str, cfg: MoonshineConfig, W: dict, fmt: MoonshineFormats, mo
     t0 = time.time()
     lib = lib_name(model)
     entries = entry_graphs(cfg, W, fmt, buckets, name=lib)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

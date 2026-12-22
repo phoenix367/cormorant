@@ -292,7 +292,7 @@ python3 -m venv .venv
 .venv/bin/python inference_scheduler.py --entry decode=test/models/llama_tiny_decode.onnx \
     --entry head=test/models/llama_tiny_head.onnx --out-dir /tmp/multi
 
-# Run the full test suite (2046 tests; test_bert_base.py downloads bertsquad-12 on its first run)
+# Run the full test suite (2051 tests; test_bert_base.py downloads bertsquad-12 on its first run)
 .venv/bin/python -m pytest test/ -v
 ```
 
@@ -496,11 +496,25 @@ directory beside the output directory, deleted at the end:
   report errors use the simulator's lean mode as the multi-entry ones do
   (`_simulate_outputs`).  Same values bit for bit; what is left in memory
   scales with the largest tensor and the activations, not with the model.
+* **Only what is still read stays on disk.**  The store holds every file
+  until `weight_store.trim()`, which the generators call once the entries'
+  graphs are built (the models whose initializers refer to the store are
+  no longer read): from then on a file is deleted as soon as no view of it
+  is left — the frontends' raw float32 initializers go at once (a MatMul
+  weight's graph tensor holds its encoded values instead), before the
+  project's files are written next to the store (only in the `active()`
+  block that opened the store: a generator called inside another program's
+  store leaves it to that program).  Whole pages of zeros
+  (the states' initial contents) are holes in their files, and a MatMul
+  weight's exponents `f_out[j] + 8 - f_in[i]` are a broadcast view when the
+  input or the output exponent is one per tensor (`numeric.
+  encode_matmul_weights`), not an array of K × M.
 
 `AXI_WEIGHT_STORE=DIR` puts the store under `DIR` instead; `off` keeps
-everything in memory (the previous behaviour).  The store takes about
-14 bytes of disk per parameter while it exists (float32 values, images and
-exponents).  The generated projects are byte-identical with and without it
+everything in memory (the previous behaviour).  While it exists the store
+takes at most about 13 bytes of disk per parameter, at the end of the
+graph build (the raw values, the encoded values and the kernel images);
+the generated projects are byte-identical with and without it
 (CHAT_PLAN §32; `test/test_weight_store.py`).
 
 ### Fully-connected Convs

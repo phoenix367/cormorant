@@ -210,6 +210,7 @@ def _generate(out: str, cfg: SmolVLAConfig, W: dict, fmt: SmolVLAFormats, camera
     t0 = time.time()
     cameras = cfg.cameras if cameras is None else int(cameras)
     entries = entry_graphs(cfg, W, fmt, cameras, name=lib)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     cg = MultiEntryGenerator(entries, lib)
     out = os.path.abspath(out)
     if os.path.exists(out):

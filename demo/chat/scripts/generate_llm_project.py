@@ -468,6 +468,7 @@ def generate(args) -> int:
     del models, fe                      # the frontends hold the float32 checkpoint
     if vcfg:
         del fe_v
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     mg = MultiEntryGenerator(entries, args.model_name.replace("-", "_").replace(".", "_"))
     out = os.path.abspath(args.out_dir)
     if os.path.exists(out):
@@ -518,8 +519,8 @@ def generate(args) -> int:
           f"{len(summary['renamed_weights'])} weights; {time.time() - t0:.0f} s")
     store = weight_store.current()
     if store is not None:
-        print(f"  weight store: {store.files} files, {store.bytes / 2**20:.0f} MiB on disk "
-              f"({store.reused} reused)")
+        print(f"  weight store: {store.files} files, {store.bytes / 2**20:.0f} MiB written "
+              f"({store.reused} reused), {store.freed / 2**20:.0f} MiB freed")
     if missing:
         print(f"  warning: missing driver files: {missing}")
     return 0

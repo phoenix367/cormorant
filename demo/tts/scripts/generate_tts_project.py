@@ -246,6 +246,7 @@ def _write(a, t0: float, vsmx: bool, rowops: bool) -> int:
     """The project of ``main``'s parsed arguments."""
     W = load_weights(os.path.join(a.assets, "en_US-lessac-medium.onnx"))
     entries, info = _entries(a.assets, W, vsmx, rowops)
+    weight_store.trim()                 # the entries' models are read: the raw initializers go
     g = entries[0][1]
     cg = MultiEntryGenerator(entries, "piper_lessac_medium")
     out = os.path.abspath(a.out_dir)

@@ -262,20 +262,28 @@ def encode_matmul_weights(nodes, dtype) -> Dict[str, int]:
                                    f"exponents")
             continue
         # wexp[i][j] = f_out[j] + F - f_in[i], stored in the narrowest integer
-        # type that holds it; the encoding runs in row blocks (float64
-        # temporaries of a whole LM head would take GBs) — element-wise the
-        # same arithmetic
+        # type that holds it — a broadcast view when the input or the output
+        # exponent is one per tensor (no array of K x M); the encoding runs in
+        # row blocks (float64 temporaries of a whole LM head would take GBs) —
+        # element-wise the same arithmetic
         e_lo, e_hi = int(rows.min() + cols.min()), int(rows.max() + cols.max())
         etype = next(t for t in (np.int8, np.int16, np.int32, np.int64)
                      if np.iinfo(t).min <= e_lo and e_hi <= np.iinfo(t).max)
-        wexp = np.empty((sn.k, sn.m), etype)                # [K][M]
+        full = False
+        if (rows == rows[0]).all():
+            wexp = np.broadcast_to((rows[0] + cols).astype(etype)[None, :], (sn.k, sn.m))
+        elif (cols == cols[0]).all():
+            wexp = np.broadcast_to((rows + cols[0]).astype(etype)[:, None], (sn.k, sn.m))
+        else:
+            wexp, full = np.empty((sn.k, sn.m), etype), True          # [K][M]
         w = b.data.reshape(-1, sn.k, sn.m)
         out = np.empty(w.shape, np.float32)
         n_sat = 0
         step = max(1, _ENCODE_BLOCK // max(1, w.shape[0] * sn.m))
         for r0 in range(0, sn.k, step):
             e = np.add.outer(rows[r0:r0 + step], cols)
-            wexp[r0:r0 + step] = e
+            if full:
+                wexp[r0:r0 + step] = e
             r = np.round(w[:, r0:r0 + step].astype(np.float64)
                          * np.power(2.0, e.astype(np.float64))[None])
             n_sat += int(((r < lo) | (r > hi)).sum())
