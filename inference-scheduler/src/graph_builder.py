@@ -28,7 +28,7 @@ import onnx.helper as oh
 import onnx.numpy_helper as nph
 from onnx import TensorProto
 
-from . import numeric
+from . import numeric, weight_store
 from .llm_nodes import LLM_DOMAIN
 
 F = 8               # the kernels' output shift (floor(acc / 2^F)); ap_fixed<16,8>
@@ -48,7 +48,8 @@ def graph_with_initializers(nodes, name, inputs, outputs, inits: Dict[str, np.nd
     weight, not a second set of TensorProtos beside the graph's."""
     g = oh.make_graph(nodes, name, inputs, outputs, value_info=value_info)
     for n, arr in inits.items():
-        g.initializer.append(nph.from_array(np.ascontiguousarray(arr, np.float32), n))
+        # an array of the active weight store: a reference to its file, no values
+        g.initializer.append(weight_store.initializer(arr, n))
     return g
 
 
@@ -97,8 +98,12 @@ class GraphBuilder:
         return name
 
     def _init(self, name, arr):
-        """A float32 initializer (the first one of a name wins)."""
+        """A float32 initializer (the first one of a name wins); with a weight
+        store active a large one goes to its file at once, so the entry's
+        weights are not all in memory before its ModelProto is made."""
         if name not in self._inits:
+            if weight_store.current() is not None:
+                arr = weight_store.spill(np.ascontiguousarray(arr, np.float32), (name, "init"))
             self._inits[name] = arr
         return name
 

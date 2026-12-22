@@ -135,7 +135,7 @@ BLAS) and `TestMatmulRtl TestVectorOpRtl TestPoolRtl TestConvRtl TestRowOpsRtl`
 cd inference-scheduler
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python test/gen_all_models.py          # the test ONNX models
-.venv/bin/python -m pytest test/ -q              # 2030 tests (the first run downloads the 435 MB BERT model)
+.venv/bin/python -m pytest test/ -q              # 2046 tests (the first run downloads the 435 MB BERT model)
 .venv/bin/python inference_scheduler.py mymodel.onnx --out-dir /tmp/mymodel
 python3 ../tools/facts/facts.py install-hook     # optional: git commit checks the facts of facts.yaml it touches
 sh ../tools/hooks/commit-msg --install          # optional: git commit refuses a Co-Authored-By: Claude line

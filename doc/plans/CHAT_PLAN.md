@@ -16,7 +16,8 @@ study GO (§22), then implemented — bit-exact on the board, 3.9 s per image
 (7.7 s at first, §24; 3.84 s built with `--plan`, TACTICS_PLAN.md §9) +
 ~9.5 tok/s, served by the chat server with OpenAI image_url parts (§23).
 Generating a library needs 4× less host RAM than before (360M: 30 → 7.7 GiB,
-§25).
+§25), and with the weights in a store on disk under 1 GiB (360M 0.84 GiB, the 8-bit
+Gemma 3 1.6 GiB; §32).
 Against the CPU (§26, 2026-10-19): onnxruntime fp32 on the board's four
 A53 cores decodes SmolLM2 / SmolVLM 2.1–2.5× slower than the FPGA, prefills
 256 tokens 10× and encodes an image 8.9× slower; its int8 decodes about as
@@ -2995,3 +2996,67 @@ its exponent.  The served checkpoint is equalized (`scripts/llm_equalize.py`: q 
 per channel by powers of two, folded into the q / k norms, the float model unchanged) and
 then fine-tuned against the 8-bit specification (`scripts/llm_qat.py --a16`).  KL 0.028,
 top-1 0.913 / 0.930 against the original float (INT8_PLAN §11.11 step 7).
+
+## 32. Generator memory, step 2 — weights on disk (2026-12-22)
+
+After §25 the generators still held about 20–25 bytes of RAM per parameter
+(SmolLM2-360M 7.7 GiB, the 8-bit Gemma 3 270M 19 GiB), so a model a few times larger would not
+fit the 46 GB dev PC.  Now a run's weights live in a disk-backed **weight store**
+(`inference-scheduler/src/weight_store.py`, [INFERENCE_SCHEDULER.md §Generator
+memory](../scheduler/INFERENCE_SCHEDULER.md#generator-memory-the-weight-store)): every large
+array the generator makes is written to a file as soon as it exists and kept as a read-only
+memory-mapped view, the frontends' initializers refer to those files, and the checkpoints
+are memory-mapped (`LazySafetensors`, now in every generator).  The kernel can drop the
+mapped pages whenever it needs the memory, so what a generator really needs is its
+anonymous memory, and that no longer grows with the model:
+
+| model (generator) | anonymous memory before → after | peak RSS before → after | time before → after |
+|---|---|---|---|
+| SmolLM2-135M (`generate_llm_project.py`) | 2.85 → **0.61 GiB** | 3.13 → 2.51 GiB | 63 → 55 s |
+| SmolLM2-360M | 7.01 → **0.84 GiB** | 7.71 → 5.81 GiB | 176 → 167 s |
+| Gemma 3 270M, 8-bit | 18.79 → **1.58 GiB** | 19.77 → 5.52 GiB | 367 → 248 s |
+| SmolVLM-256M, 8-bit | 5.16 → **0.79 GiB** | 5.49 → 3.22 GiB | 253 → 216 s |
+| Moonshine base, 8-bit (`generate_asr_project.py`) | 2.57 → **0.52 GiB** | 2.59 → 1.66 GiB | 141 → 116 s |
+| Piper, 8-bit (`generate_tts_project.py`) | 0.72 → **0.46 GiB** | 0.76 → 0.66 GiB | 41 → 28 s |
+| V-JEPA 2 ViT-L (`generate_vjepa2_project.py`) | 6.15 → **0.63 GiB** | 6.18 → 6.08 GiB | 501 → 346 s |
+| SmolVLA (`generate_vla_project.py`) | 8.35 → **0.61 GiB** | 8.37 → 5.80 GiB | 209 → 138 s |
+| BERT-SQuAD (`inference_scheduler.py`) | 2.51 → **0.80 GiB** | 2.53 → 1.55 GiB | 22 → 21 s |
+
+Sampled every 50 ms on the dev PC, one generator at a time.  Every generated project is
+byte-identical to the old generator's (all files, weights and expected outputs included);
+the only differences are the "Generated at" line, the assets path and, where a local
+`bitstream_config_kv260.json` was present on one side only, the predicted call times.
+Under a hard 2 GiB memory limit with swap off (`systemd-run --user --scope -p MemoryMax=2G
+-p MemorySwapMax=0`) SmolLM2-360M still generates, byte-identical, in 438 s instead of 167 s
+(the mapped weights are read from disk again as the limit evicts them); the old generator was
+killed by the OOM killer after one second, while it loaded the checkpoint.
+
+What changed, largest first:
+
+1. **The weight store.**  `TensorInfo`'s `data`, `packed_data`, `wexp`, `wexp8` and
+   `init_data`, host tables and the frontends' initializers (≥ 64 KiB) go into the store on
+   assignment; equal contents under the same tensor name share one file (the entries of a
+   multi-entry project read one copy of each weight).  An entry's ModelProto holds references
+   (`axi-weight-store:<file>` external data), not values.
+2. **The 8-bit weights in blocks.**  The int8 encoding, the weight images and the W8A16
+   simulation each made several whole copies of a weight in float64 / int64 (the Gemma LM head,
+   168 M elements: 1.3 GB a copy, 12.9 GiB at the worst moment): now a block of about a
+   million elements at a time, by output column (`matmul8.encode_columns`,
+   `b_image_array`, `bytes_as_data`, `matmul_conv8.simulate`).
+3. **The other whole-tensor conversions** in blocks: the `.dat` images (`dtype.dat_bytes`)
+   and the simulator's quantised weights (`_weight_value`).
+4. **ONNX files** (the scheduler CLI): `weight_store.load` parses the mapped file and moves
+   each large initializer into the store as it reads it, so neither the file's bytes nor the
+   parsed weights stay in memory; external-data models are mapped, not loaded.  A
+   single-entry project's test expectations and report use the simulator's lean mode, as
+   the multi-entry ones already did (§25 item 1), instead of all weights in float64.
+
+What remains scales with the largest single tensor (a conversion block or the simulator's
+float64 copy of the head being multiplied) and the activations of one entry.  The store needs
+disk space beside the output directory while it runs — about 14 bytes per parameter
+(SmolLM2-360M 4.9 GB, Gemma 3.4 GB), deleted at the end; `AXI_WEIGHT_STORE=DIR` puts it
+elsewhere, `AXI_WEIGHT_STORE=off` restores the in-memory behaviour.  Checks: the scheduler
+suite, and again with a store forced on for every test (`MIN_BYTES` 1 KiB); the new
+`test_weight_store.py` (the store, byte-identical projects from frontends and from ONNX
+files with embedded or external data, the blockwise conversions equal to the whole-tensor
+ones); the nine projects above compared file by file with the old generator's.

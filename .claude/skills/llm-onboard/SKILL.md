@@ -163,9 +163,10 @@ $PY demo/chat/scripts/generate_llm_project.py --assets demo/chat/assets/$N --mod
   KV_DECODE_PLAN; `--decode-attn host --vsmx off --rowops off` builds the previous `pow2+sink+p12+mix`).  `--plan` is optional and bit-identical (needs
   `inference-scheduler/perf_models/kv260/<bitstream-id>.json` of the board's
   bitstream; gains ≤ ~1 %, TACTICS_PLAN §9).
-- **Host RAM peak** (dev PC 46 GB): 135M 3.3 GB / ~60 s, 360M 8.2 GB /
-  ~2.5 min, SmolVLM 3.6 GB / 90 s (CHAT_PLAN §25; about 23 bytes per
-  parameter); `llama_fit.py` interpolates.  `llm_sched_check.py`,
+- **Host RAM peak** (dev PC 46 GB): 135M 0.6 GiB / ~55 s, 360M 0.8 GiB /
+  ~2.8 min (CHAT_PLAN §32: the weights in a store on disk beside the output,
+  about 14 bytes per parameter — 360M 4.9 GB — deleted at the end;
+  `AXI_WEIGHT_STORE=DIR` moves it); `llama_fit.py` interpolates.  `llm_sched_check.py`,
   `llm_host_emu.py` and the host side of `llm_board.py` rebuild the
   simulation and hold the study model too (`llm_sched_check.py` on 135M:
   5.1 GB); run one such job at a time and check `free -g` first.

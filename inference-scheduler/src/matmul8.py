@@ -24,6 +24,7 @@ from . import int8_spec as _s8
 from .nodes import SchedulerError
 
 TILE = 64                       # MatmulKernel8's packed tiles (columns; b_index's packed layout)
+BLOCK_ELEMS = 1 << 20           # the weight conversions' block (elements): no whole-weight temporaries
 REC_BYTES = 8                   # {int32 bias, u8 shift, 0, 0, 0}
 
 
@@ -36,11 +37,19 @@ def enabled() -> bool:
     return platform_config.is_i8()
 
 
-def bytes_as_data(img: bytes) -> np.ndarray:
-    """A byte image as the float32 values whose Q8.8 encoding is its
-    little-endian int16 words (padded with a zero byte to an even length)."""
-    b = bytes(img) + (b"\0" if len(img) % 2 else b"")
-    return (np.frombuffer(b, "<i2").astype(np.float64) / 256.0).astype(np.float32)
+def bytes_as_data(img) -> np.ndarray:
+    """A byte image (bytes or an int8 / uint8 array) as the float32 values whose Q8.8
+    encoding is its little-endian int16 words (padded with a zero byte to an even length).
+    Converted in blocks of BLOCK_ELEMS words."""
+    raw = np.frombuffer(img, np.uint8) if isinstance(img, (bytes, bytearray, memoryview)) \
+        else np.ascontiguousarray(img).reshape(-1).view(np.uint8)
+    if raw.size % 2:
+        raw = np.concatenate([raw, np.zeros(1, np.uint8)])
+    words = raw.view("<i2")
+    out = np.empty(words.size, np.float32)
+    for i in range(0, words.size, BLOCK_ELEMS):
+        out[i:i + BLOCK_ELEMS] = (words[i:i + BLOCK_ELEMS].astype(np.float64) / 256.0).astype(np.float32)
+    return out
 
 
 def b_index(kk: np.ndarray, j: np.ndarray, k: int, m: int, packed: bool, kw: int,
@@ -63,14 +72,52 @@ def b_index(kk: np.ndarray, j: np.ndarray, k: int, m: int, packed: bool, kw: int
     return kk * m + j
 
 
-def b_image(wq: np.ndarray, packed: bool, kw: int, mc: int = 0) -> bytes:
-    """The int8 weights [k][m] as the image's bytes (``mc``: b_index's column chunks)."""
+def b_image_array(wq: np.ndarray, packed: bool, kw: int, mc: int = 0) -> np.ndarray:
+    """The int8 weights [k][m] as the image (int8; ``mc``: b_index's column chunks),
+    scattered a block of rows at a time."""
     k, m = wq.shape
     size = k * (-(-m // TILE) * TILE) if (kw == 0 and packed) else k * m
     out = np.zeros(size, np.int8)
-    kk, j = np.meshgrid(np.arange(k, dtype=np.int64), np.arange(m, dtype=np.int64), indexing="ij")
-    out[b_index(kk, j, k, m, packed, kw, mc)] = wq.astype(np.int8)
-    return out.tobytes()
+    j = np.arange(m, dtype=np.int64)[None, :]
+    rows = max(1, BLOCK_ELEMS // max(m, 1))
+    for r0 in range(0, k, rows):
+        kk = np.arange(r0, min(k, r0 + rows), dtype=np.int64)[:, None]
+        out[b_index(kk, j, k, m, packed, kw, mc)] = wq[r0:r0 + rows].astype(np.int8)
+    return out
+
+
+def b_image(wq: np.ndarray, packed: bool, kw: int, mc: int = 0) -> bytes:
+    """The int8 weights [k][m] as the image's bytes (``mc``: b_index's column chunks)."""
+    return b_image_array(wq, packed, kw, mc).tobytes()
+
+
+def encode_columns(data, k: int, m: int, f_max=None) -> "tuple[np.ndarray, np.ndarray]":
+    """int8_spec.encode_weights of the constant B [k][m] per output column (axis 1),
+    a block of columns at a time (each column's encoding is its own: the same values as
+    one call on the whole weight): (q int8 [k][m], f_w int64 [m])."""
+    w = np.asarray(data).reshape(k, m)
+    fm = None if f_max is None else np.broadcast_to(np.asarray(f_max, np.int64), (m,))
+    q = np.empty((k, m), np.int8)
+    f = np.empty(m, np.int64)
+    cols = max(1, BLOCK_ELEMS // max(k, 1))
+    for j0 in range(0, m, cols):
+        j1 = min(m, j0 + cols)
+        qb, fb = _s8.encode_weights(w[:, j0:j1].astype(np.float64), axis=1,
+                                    f_max=None if fm is None else fm[j0:j1])
+        q[:, j0:j1] = qb
+        f[j0:j1] = fb
+    return q, f
+
+
+def column_nonzero(data, k: int, m: int) -> np.ndarray:
+    """Per column of [k][m]: any weight != 0 (``np.abs(w).max(axis=0) > 0``, a block of
+    rows at a time)."""
+    w = np.asarray(data).reshape(k, m)
+    nz = np.zeros(m, bool)
+    rows = max(1, BLOCK_ELEMS // max(m, 1))
+    for r0 in range(0, k, rows):
+        nz |= np.abs(w[r0:r0 + rows]).max(axis=0) > 0
+    return nz
 
 
 def records(bias: np.ndarray, shift: np.ndarray) -> bytes:
@@ -99,14 +146,23 @@ def encode_b(b, k: int, m: int, layout: tuple, name: str, f_max=None):
                                    np.broadcast_to(f_max if f_max is not None else fw, fw.shape))):
                 raise Matmul8Error(f"weight '{b.onnx_name}' read by MatMuls whose unsigned outputs cap "
                                    f"its exponents otherwise (MatMul '{name}')")
-        wq = np.rint(np.asarray(b.data, np.float64).reshape(k, m) * np.power(2.0, fw)[None, :]).astype(np.int64)
+        data = np.asarray(b.data).reshape(k, m)
+        wq = np.empty((k, m), np.int8)
+        rows = max(1, BLOCK_ELEMS // max(m, 1))
+        scale = np.power(2.0, fw)[None, :]
+        for r0 in range(0, k, rows):
+            wq[r0:r0 + rows] = np.rint(data[r0:r0 + rows].astype(np.float64) * scale)
         return wq, fw
-    wq, fw = _s8.encode_weights(np.asarray(b.data, np.float64).reshape(k, m), axis=1, f_max=f_max)
-    wq = np.asarray(wq, np.int64)
-    fw = np.asarray(fw, np.int64)
+    wq, fw = encode_columns(b.data, k, m, f_max)
     b.mm8_fmax = None if f_max is None else np.broadcast_to(np.asarray(f_max, np.int64), fw.shape).copy()
-    b.data = (wq * np.power(2.0, -fw)[None, :]).astype(np.float32).reshape(b.shape)
-    b.packed_data = bytes_as_data(b_image(wq, *layout))
+    exact = np.empty((k, m), np.float32)
+    rows = max(1, BLOCK_ELEMS // max(m, 1))
+    scale = np.power(2.0, -fw)[None, :]
+    for r0 in range(0, k, rows):
+        exact[r0:r0 + rows] = (wq[r0:r0 + rows].astype(np.int64) * scale).astype(np.float32)
+    b.data = exact.reshape(b.shape)
+    del exact
+    b.packed_data = bytes_as_data(b_image_array(wq, *layout))
     b.packed_note = (f"int8 weights [{k}][{m}], "
                      + (f"image kw={layout[1]}" + (f", chunks of {layout[2]} columns" if len(layout) > 2 else "")
                         if layout[1] else

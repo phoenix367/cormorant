@@ -292,7 +292,7 @@ python3 -m venv .venv
 .venv/bin/python inference_scheduler.py --entry decode=test/models/llama_tiny_decode.onnx \
     --entry head=test/models/llama_tiny_head.onnx --out-dir /tmp/multi
 
-# Run the full test suite (2030 tests; test_bert_base.py downloads bertsquad-12 on its first run)
+# Run the full test suite (2046 tests; test_bert_base.py downloads bertsquad-12 on its first run)
 .venv/bin/python -m pytest test/ -v
 ```
 
@@ -386,8 +386,11 @@ inference_scheduler.py          CLI, argument parsing
 
 ### OnnxGraph loading sequence
 
-1. `onnx.load()` (or an in-memory `onnx.ModelProto`, e.g. from
-   `src/llama.py`) + `onnx.checker.check_model()` — structural validation.
+1. `weight_store.load()` (`onnx.load` parsed from the mapped file; or an
+   in-memory `onnx.ModelProto`, e.g. from `src/llama.py`) +
+   `onnx.checker.check_model()` — structural validation.  With a weight
+   store active the large initializers move into it as the file is read
+   ([§Generator memory](#generator-memory-the-weight-store)).
 2. `shape_inference.infer_shapes()` — fills intermediate tensor shapes.
    Steps 1–2 (`_checked_inferred`) run on a weightless copy: every
    initializer over 4096 elements is a graph input of the same type and
@@ -454,6 +457,51 @@ like the Gemm rewrite: it inserts the `SpaceToDepth`
 node, appends the `<W>_s2d` initializer and replaces the Conv, so the
 tensor registry, `ConvNode` validation / weight packing and the report see
 an ordinary graph.
+
+### Generator memory: the weight store
+
+`src/weight_store.py` keeps a model's weights on disk while a project is
+generated, not in RAM.  The scheduler CLI and every model generator
+(`generate_llm_project.py`, `generate_asr_project.py`,
+`generate_tts_project.py`, `generate_vla_project.py`,
+`generate_vjepa2_project.py`) open one store for the run in a temporary
+directory beside the output directory, deleted at the end:
+
+* **Spilled arrays.**  Every array of at least 64 KiB
+  (`AXI_WEIGHT_STORE_MIN_BYTES`) assigned to a tensor's `data`,
+  `packed_data`, `wexp`, `wexp8` or `init_data` (`TensorInfo.__setattr__`),
+  a host table's `data` or a frontend's initializer
+  (`GraphBuilder._init`) is written to a file of its own and replaced by a
+  read-only memory-mapped view of it.  An array put again under the same
+  tensor name and attribute with the same contents gets the earlier view
+  (the entries of a multi-entry project share their weights this way).
+  The views' pages belong to the page cache: they count in the RSS while
+  they are read, but the kernel can drop them at any time, so the
+  generator's own memory is its anonymous memory.
+* **References instead of values.**  A frontend's initializers are
+  external-data references into the store (`weight_store.initializer`,
+  location `axi-weight-store:<file>`), so an entry's ModelProto holds no
+  weights; `weight_store.to_array` reads one (the store's view, no copy).
+  `weight_store.load` does the same for an ONNX file: each large float32
+  initializer, embedded or in an external-data file, moves into the store
+  as it is read.  A model with such references can be saved with
+  `onnx.save` and reloaded by `OnnxGraph` while its store is open.
+* **Blocks, not whole tensors.**  The conversions that used to make whole
+  copies of a weight work in blocks of about a million elements: the
+  `.dat` images (`dtype.dat_bytes`), the simulator's quantised weights
+  (`_weight_value`), and on the 8-bit platform the int8 encoding, the
+  weight images and the W8A16 simulation (`matmul8.encode_columns`,
+  `b_image_array`, `bytes_as_data`, `matmul_conv8.simulate`, by output
+  column).  A single-entry project's test expectations, expected files and
+  report errors use the simulator's lean mode as the multi-entry ones do
+  (`_simulate_outputs`).  Same values bit for bit; what is left in memory
+  scales with the largest tensor and the activations, not with the model.
+
+`AXI_WEIGHT_STORE=DIR` puts the store under `DIR` instead; `off` keeps
+everything in memory (the previous behaviour).  The store takes about
+14 bytes of disk per parameter while it exists (float32 values, images and
+exponents).  The generated projects are byte-identical with and without it
+(CHAT_PLAN §32; `test/test_weight_store.py`).
 
 ### Fully-connected Convs
 
@@ -1755,7 +1803,9 @@ weight buffers, CMA pool 488.2 → 285.8 MiB, weight files 538 → 326 MB.
 equal weight arrays of the entries at one copy (and `OnnxGraph` keeps
 detached NodeProto copies, which do not pin their ModelProto): generating
 SmolLM2-360M no longer runs out of 46 GB of host memory; with the other
-savings of CHAT_PLAN §25 it peaks at 7.7 GiB.
+savings of CHAT_PLAN §25 it peaked at 7.7 GiB, and with the weight store
+([§Generator memory](#generator-memory-the-weight-store), CHAT_PLAN §32) at
+0.84 GiB of anonymous memory.
 `test/test_matmul_gemv.py` covers the pass; `test/test_llama.py` builds
 the four-entry tiny project this way and runs it on the host emulation,
 whose software MatmulKernel reads the GEMV image and checks `a_to_b`.

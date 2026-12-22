@@ -62,7 +62,7 @@ import numpy as np
 
 from . import int8_spec as _s8
 from . import platform_config
-from .matmul8 import encode_b, records
+from .matmul8 import BLOCK_ELEMS, column_nonzero, encode_b, encode_columns, records
 
 KWS = (4, 2, 1)                 # the kernel widths, preferred first (Verilator: 1 x 4 ~2x 1 x 1)
 MIN_ROWS = 1                    # every row count: no MatmulKernel8 on the 8-bit platform (INT8_PLAN §11.9)
@@ -213,16 +213,15 @@ def plan(sn, kw_hint: Optional[Dict[str, int]] = None, blk: bool = False):
         kw = kw_for_blk(sn.k) if blk else kw_for(sn.k)
     if kw is None:
         return None
-    from . import int8_spec as s8
     fw = getattr(b, "wexp8", None)
-    wd = np.asarray(b.data, np.float64).reshape(sn.k, sn.m)
     if fw is None:
-        _wq, fw = s8.encode_weights(wd, axis=1)
+        _wq, fw = encode_columns(b.data, sn.k, sn.m)
+        del _wq
     fo = c.exp_channels(8).astype(np.int64)
     if fo.size != sn.m:
         return None
     sh = e + np.asarray(fw, np.int64) - fo
-    S = shift_window(sh, np.abs(wd).max(axis=0) > 0)
+    S = shift_window(sh, column_nonzero(b.data, sn.k, sn.m))
     if S is None or (blk and S < 1):
         return None
     return kw, sh
@@ -291,7 +290,7 @@ def finalize(nodes: list, tensors: dict) -> int:
         _wq, fw = encode_b(b, sn.k, sn.m, (False, sn.kw) if nc == 1 else (False, sn.kw, mc), name)
         e = _one_exp(a)
         sh = e + fw - c.exp_channels(8).astype(np.int64)
-        S = shift_window(sh, np.abs(_wq).max(axis=0) > 0)
+        S = shift_window(sh, column_nonzero(_wq, sn.k, sn.m))
         if S is None or (blk and S < 1):
             raise SchedulerError(f"MatMul '{name}': the shifts {int(sh.min())} .. {int(sh.max())} after encoding: "
                                  f"a spread > 7 or outside [{int(blk)}, {SHIFT_MAX}]")
@@ -356,18 +355,29 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     to int16 per column at C's exponents — what the swapped-role conv computes exactly."""
     b = sn.inputs[1]
     fw = np.asarray(b.wexp8, np.int64)
-    wq = np.rint(np.asarray(b.data, np.float64).reshape(sn.k, sn.m) * np.power(2.0, fw)[None, :])
     e = int(sn.mm8_aexp)
     x = np.asarray(a, np.float64) * 2.0 ** e
     if not np.array_equal(x, np.rint(x)):
         raise ValueError(f"MatMul '{sn.onnx_node.name}': A is not on its 2^-{e} grid")
+    xi = x.astype(np.int64).reshape(-1, sn.k)
     if sn.p4_blk:                          # A rounded into int8 blocks on load (fmt b5 + b6)
-        acc, g = _s8.matmul_w16blk(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw)
-    else:
-        acc, g = _s8.matmul_w8a16(x.astype(np.int64).reshape(-1, sn.k), e, wq.astype(np.int64), fw, clamp=True)
+        aq, ad = _s8.w16blk_round(xi)      # (matmul_w16blk, A's blocks rounded once)
     fo = sn.output.exp_channels(8).astype(np.int64)
-    r = _s8.requant(acc, g[None, :], fo[None, :], -32768, 32767)
-    return (r / np.power(2.0, fo)[None, :]).reshape(x.shape[:-1] + (sn.m,))
+    data = np.asarray(b.data).reshape(sn.k, sn.m)
+    out = np.empty((xi.shape[0], sn.m), np.float64)
+    # a block of columns at a time: each column's sums are its own (and exact), so no copy of
+    # the whole weight in float64 / int64
+    cols = max(1, BLOCK_ELEMS // max(sn.k, 1))
+    for j0 in range(0, sn.m, cols):
+        j1 = min(sn.m, j0 + cols)
+        wq = np.rint(data[:, j0:j1].astype(np.float64) * np.power(2.0, fw[j0:j1])[None, :]).astype(np.int64)
+        if sn.p4_blk:
+            acc, g = _s8.matmul_ablk(aq, e - _s8.W16BLK_SHIFT, ad, wq, fw[j0:j1])
+        else:
+            acc, g = _s8.matmul_w8a16(xi, e, wq, fw[j0:j1], clamp=True)
+        r = _s8.requant(acc, g[None, :], fo[None, j0:j1], -32768, 32767)
+        out[:, j0:j1] = r / np.power(2.0, fo[j0:j1])[None, :]
+    return out.reshape(x.shape[:-1] + (sn.m,))
 
 
 __all__ = ("enabled", "blk_enabled", "kw_for", "kw_for_blk", "col_chunks", "col_calls", "p4_cycles", "row_pieces",

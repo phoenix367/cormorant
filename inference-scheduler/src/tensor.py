@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 import numpy as np
 
+from . import weight_store
+
 if TYPE_CHECKING:
     from .dtype import DataType
 
@@ -44,6 +46,10 @@ INT_DTYPE_NAMES = frozenset({
     "int8", "int16", "int32", "int64",
     "uint8", "uint16", "uint32", "uint64", "bool",
 })
+
+
+# the array attributes a weight store holds (src/weight_store.py)
+_SPILLED = frozenset({"data", "packed_data", "wexp", "wexp8", "init_data"})
 
 
 @dataclass
@@ -120,6 +126,14 @@ class TensorInfo:
     # wexp8: the 8-bit platform's int8 weight exponent per output column
     #      (src/matmul8.py: data = wq * 2^-wexp8, the image the int8 bytes)
     wexp8: Optional[np.ndarray] = field(default=None, repr=False)
+
+    def __setattr__(self, name, value):
+        # while a weight store is active (src/weight_store.py) a large constant
+        # array goes to its file as soon as it is assigned: the tensor keeps a
+        # read-only memory-mapped view of it
+        if name in _SPILLED and value is not None:
+            value = weight_store.spill(value, (self.onnx_name, name))
+        object.__setattr__(self, name, value)
 
     # ------------------------------------------------------------------ #
     # Derived properties                                                   #

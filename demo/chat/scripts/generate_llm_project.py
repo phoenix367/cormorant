@@ -71,6 +71,7 @@ import llm_model                                                    # noqa: E402
 import llm_project as lp                                           # noqa: E402
 import vlm_project as vp                                           # noqa: E402
 from src.checkpoint import check_consumed                          # noqa: E402
+from src import weight_store                                        # noqa: E402
 from src.codegen.multi import MultiEntryGenerator                  # noqa: E402
 from src.llm_entries import entry_graphs                         # noqa: E402
 from src.host_nodes import HostNode                                # noqa: E402
@@ -409,6 +410,14 @@ def main(argv=None) -> int:
     if args.out_dir is None:
         args.out_dir = llm_model.project_dir(args.model_name, os.path.join(CHAT, "build"))
     check_out_dir(os.path.abspath(args.out_dir), args.model_name, args.force)
+    # the weights in a disk-backed store beside the output while they are encoded, not in RAM
+    # (inference-scheduler/src/weight_store.py; AXI_WEIGHT_STORE=off keeps them in memory)
+    with weight_store.active(os.path.dirname(os.path.abspath(args.out_dir))):
+        return generate(args)
+
+
+def generate(args) -> int:
+    """The project of ``main``'s parsed arguments."""
     if args.context is None:
         args.context = lp.context(args.assets)
     t0 = time.time()
@@ -507,6 +516,10 @@ def main(argv=None) -> int:
           f" host arena {summary['host_arena_bytes'] / 2**20:.2f} MiB")
     print(f"  weight files {summary['weight_file_bytes'] / 1e6:.0f} MB; renamed (second layout) "
           f"{len(summary['renamed_weights'])} weights; {time.time() - t0:.0f} s")
+    store = weight_store.current()
+    if store is not None:
+        print(f"  weight store: {store.files} files, {store.bytes / 2**20:.0f} MiB on disk "
+              f"({store.reused} reused)")
     if missing:
         print(f"  warning: missing driver files: {missing}")
     return 0

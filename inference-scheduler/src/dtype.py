@@ -39,6 +39,21 @@ import numpy as np
 ALIGN_BYTES: int = 16
 
 
+# Elements converted at once when a weight is serialised (dat_bytes): its
+# float64 temporaries stay a few MiB whatever the tensor's size.
+DAT_BLOCK_ELEMS = 1 << 20
+
+
+def _flat_blocks(data: np.ndarray):
+    """``data`` flattened, in consecutive blocks of DAT_BLOCK_ELEMS elements."""
+    flat = np.asarray(data).reshape(-1)
+    if flat.size == 0:
+        yield flat
+        return
+    for i in range(0, flat.size, DAT_BLOCK_ELEMS):
+        yield flat[i:i + DAT_BLOCK_ELEMS]
+
+
 class DataType(ABC):
     """Abstract base for element data types used in inference buffers."""
 
@@ -395,9 +410,10 @@ class ApFixed(DataType):
         return int_vals.view(self._np_uint)
 
     def dat_bytes(self, data: np.ndarray) -> bytes:
-        storage = self.float_to_storage(data.flatten().astype(np.float64))
-        # Force little-endian for cross-platform .dat files
-        return storage.astype(storage.dtype.newbyteorder('<')).tobytes()
+        # in blocks: the float64 temporaries of a whole LM head would take GBs
+        le = np.dtype(self._np_uint).newbyteorder('<')  # little-endian for cross-platform .dat files
+        return b"".join(self.float_to_storage(b.astype(np.float64)).astype(le).tobytes()
+                        for b in _flat_blocks(data))
 
     # Code generation
     def c_display(self, ptr: str, idx: str) -> str:
@@ -578,8 +594,8 @@ class Float32(DataType):
         return x.astype(np.float32)
 
     def dat_bytes(self, data: np.ndarray) -> bytes:
-        storage = self.float_to_storage(data.flatten().astype(np.float64))
-        return storage.astype('<f4').tobytes()
+        return b"".join(self.float_to_storage(b.astype(np.float64)).astype('<f4').tobytes()
+                        for b in _flat_blocks(data))
 
     def c_display(self, ptr: str, idx: str) -> str:
         return f"(double){ptr}[{idx}]"

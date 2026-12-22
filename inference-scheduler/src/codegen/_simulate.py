@@ -47,6 +47,7 @@ from ..nodes  import (
     MatmulNode, MatmulConvNode, ConvNode, PoolNode, ReshapeNode, SpaceToDepthNode, ScheduledNode,
     POOL_MAX, POOL_AVG,
 )
+from ..dtype import DAT_BLOCK_ELEMS
 from ..tensor import TensorInfo
 from ..host_nodes import GatherNode, HostNode, OneHotNode
 from .. import vectorop_act
@@ -398,9 +399,9 @@ class _SimulateMixin:
         -------
         {onnx_name: ndarray}  for each graph output (float64, logical shape).
         """
-        arrays = self._forward_pass(inputs)
-        return {t.onnx_name: arrays[t.onnx_name]
-                for t in self._graph.output_tensors}
+        outs = [t.onnx_name for t in self._graph.output_tensors]
+        arrays = self._forward_pass(inputs, keep=outs)
+        return {name: arrays[name] for name in outs}
 
     # ------------------------------------------------------------------ #
     # Internal: ramp-input simulation (used by generate_test)             #
@@ -418,7 +419,8 @@ class _SimulateMixin:
         """
         ramp_inputs = self._build_ramp_inputs()
         errors: Dict[str, Tuple[float, float]] = {}
-        self._forward_pass(ramp_inputs, errors_out=errors)
+        self._forward_pass(ramp_inputs, errors_out=errors,
+                           keep=[t.onnx_name for t in self._graph.output_tensors])
         return errors
 
     def _build_ramp_inputs(self) -> Dict[str, np.ndarray]:
@@ -536,6 +538,16 @@ class _SimulateMixin:
         """
         return self._forward_pass(self._build_ramp_inputs())
 
+    def _simulate_outputs(self) -> Dict[str, np.ndarray]:
+        """``_simulate()``'s graph outputs (and states), computed once in the lean mode
+        — a weight quantized when a node reads it, a value dropped after its last
+        reader — for the test expectations and the expected/*.dat files."""
+        cached = getattr(self, "_sim_outputs", None)
+        if cached is None:
+            cached = self._sim_outputs = self._forward_pass(
+                self._build_ramp_inputs(), keep=[t.onnx_name for t in self._graph.output_tensors])
+        return cached
+
     # ------------------------------------------------------------------ #
     # Core: topological forward pass                                      #
     # ------------------------------------------------------------------ #
@@ -545,10 +557,24 @@ class _SimulateMixin:
         to C); a weight encoded at a rank-1 exponent holds raw / 2^F in
         ``data``."""
         dtype = self._dtype
-        v = dtype.quantize(t.data.reshape(t.shape).astype(np.float64))
-        if t.wexp is not None:
-            v = v * np.power(2.0, dtype.frac_bits - t.wexp.astype(np.float64))
-        return v
+        w = t.data.reshape(t.shape)
+        shape = w.shape if t.wexp is None else np.broadcast_shapes(w.shape, t.wexp.shape)
+        if w.ndim == 0 or w.size <= DAT_BLOCK_ELEMS or shape != w.shape:
+            v = dtype.quantize(w.astype(np.float64))
+            if t.wexp is not None:
+                v = v * np.power(2.0, dtype.frac_bits - t.wexp.astype(np.float64))
+            return v
+        # a large weight in blocks of leading-axis rows, into one float64 array:
+        # element-wise the same arithmetic, without the whole-tensor temporaries
+        out = np.empty(w.shape, np.float64)
+        e = None if t.wexp is None else np.broadcast_to(t.wexp, w.shape)
+        step = max(1, DAT_BLOCK_ELEMS // max(1, w.size // w.shape[0]))
+        for r0 in range(0, w.shape[0], step):
+            v = dtype.quantize(w[r0:r0 + step].astype(np.float64))
+            if e is not None:
+                v = v * np.power(2.0, dtype.frac_bits - e[r0:r0 + step].astype(np.float64))
+            out[r0:r0 + step] = v
+        return out
 
     def _forward_pass(
         self,
@@ -1015,7 +1041,7 @@ class _SimulateMixin:
         using the same byte order as the weight .dat files, so the C
         ``_load_expected()`` helper can fread() it directly into a Data_t array.
         """
-        sim_arrays  = self._simulate()
+        sim_arrays  = self._simulate_outputs()
         storage_buf = self._expected_storage(
             tensor.onnx_name, sim_arrays[tensor.onnx_name]
         )

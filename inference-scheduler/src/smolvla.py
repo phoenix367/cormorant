@@ -230,9 +230,9 @@ def vision_weights(W: Dict[str, np.ndarray], cfg: SmolVLAConfig) -> Dict[str, np
     vision tensors; sqrt(D) folded into the connector, rounded to float32 (the
     specification's connector_weight)."""
     out = {}
-    for k, v in W.items():
+    for k in W:
         if k.startswith(VLM_PFX + "vision_model."):
-            out["model." + k[len(VLM_PFX):]] = v
+            out["model." + k[len(VLM_PFX):]] = W[k]
     from .vit import CONN
     Wc = np.asarray(W[VLM_PFX + "connector.modality_projection.proj.weight"], np.float64)
     out[CONN] = (Wc * cfg.emb_scale).astype(np.float32)

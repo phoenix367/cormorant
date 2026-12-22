@@ -284,7 +284,8 @@ def encode_matmul_weights(nodes, dtype) -> Dict[str, int]:
         sat[b.onnx_name] = n_sat
         b.data = out.reshape(b.data.shape)
         b.wexp = wexp
-        done[b.onnx_name] = wexp
+        del out, wexp
+        done[b.onnx_name] = b.wexp          # (the weight store's copy, when one is active)
     return sat
 
 

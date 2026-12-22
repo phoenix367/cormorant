@@ -51,6 +51,7 @@ from src.nodes            import SchedulerError
 from src.planning         import add_plan_args, plan_options_from_args
 from src.report           import ReportGenerator
 from src.tensor           import LARGE_WEIGHT_THRESHOLD
+from src                  import weight_store
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +413,14 @@ def main_multi(args) -> int:
 
 def main(argv=None):
     args = parse_args(argv)
+    # the weights in a disk-backed store beside the output while they are encoded, not in RAM
+    # (src/weight_store.py; AXI_WEIGHT_STORE=off keeps them in memory)
+    root = os.path.dirname(os.path.abspath(args.out_dir)) if args.out_dir else os.getcwd()
+    with weight_store.active(root):
+        return _run(args)
+
+
+def _run(args):
     if args.timeline_profile and not (args.plan or args.plan_report):
         print("warning: --timeline-profile is used only with --plan / --plan-report "
               "(timeline.html)", file=sys.stderr)

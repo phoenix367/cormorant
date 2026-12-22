@@ -62,6 +62,7 @@ import onnx.numpy_helper as nph
 
 from .nodes import SchedulerError, _broadcast_info
 from .tensor import TensorInfo
+from . import weight_store
 
 # Ops that exist only inside a fusable pattern — the dispatch error for an
 # unmatched instance points here.
@@ -125,7 +126,7 @@ class _Index:
         t = self.inits.get(name)
         if t is None or int(np.prod(t.dims, dtype=np.int64)) > max_numel:
             return None
-        arr = nph.to_array(t)
+        arr = weight_store.to_array(t)
         self._cache[name] = arr
         return arr
 

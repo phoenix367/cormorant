@@ -41,6 +41,7 @@ from onnx import numpy_helper as nph
 from ._matmul_hw_config import MATMUL_GEMV_MAX_M, MATMUL_MAX_K
 from .cost_model import conv_board_cycles, gemv_cycles, matmul_cycles
 from .nodes import SchedulerError
+from . import weight_store
 
 MODES = ("auto", "always", "off")
 MIN_GAIN = 0.2              # "auto": the MatMul estimate at most 80 % of the Conv's
@@ -161,7 +162,7 @@ def lower_fc_convs(model: onnx.ModelProto, mode="auto") -> Tuple[onnx.ModelProto
         wt = w_of.get(geo["w"])
         if wt is None:
             wt = w_of[geo["w"]] = fresh(f"{geo['w']}_fc")
-            arr = nph.to_array(inits[geo["w"]]).astype(np.float32).reshape(m, k)
+            arr = weight_store.to_array(inits[geo["w"]]).astype(np.float32).reshape(m, k)
             new_inits.append(nph.from_array(np.ascontiguousarray(arr.T), name=wt))
         mm = fresh(f"{geo['y']}_fc_mm")
         new_nodes.append(onnx_helper.make_node("MatMul", [flat, wt], [mm], name=f"{tag}_fc_matmul"))
@@ -177,7 +178,7 @@ def lower_fc_convs(model: onnx.ModelProto, mode="auto") -> Tuple[onnx.ModelProto
         new_vi.append(onnx_helper.make_tensor_value_info(r4, TensorProto.FLOAT, [n, m, 1, 1]))
         b4 = fresh(f"{geo['b']}_fc")
         new_inits.append(nph.from_array(
-            nph.to_array(inits[geo["b"]]).astype(np.float32).reshape(1, m, 1, 1), name=b4))
+            weight_store.to_array(inits[geo["b"]]).astype(np.float32).reshape(1, m, 1, 1), name=b4))
         new_nodes.append(onnx_helper.make_node("Add", [r4, b4], [geo["y"]], name=f"{tag}_fc_bias"))
     if not stats["lowered"]:
         return model, stats
