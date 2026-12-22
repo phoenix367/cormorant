@@ -543,6 +543,25 @@ class TestDisconnect(unittest.TestCase):
         finally:
             s.close()
 
+    def test_gone_client_is_no_error_report(self):
+        """A client that left before its answer (deploy.py's /health polls queued while
+        the models load) gets no traceback; another exception keeps socketserver's."""
+        import contextlib
+        import io
+        srv = server_mod.ChatServer(("127.0.0.1", 0), {"echo": server_mod.EchoBackend()})
+        try:
+            for exc, report in ((BrokenPipeError(32, "Broken pipe"), False),
+                                (ConnectionResetError(104, "reset"), False), (ValueError("bug"), True)):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    try:
+                        raise exc
+                    except Exception:
+                        srv.handle_error(None, ("127.0.0.1", 1))
+                self.assertEqual("Traceback" in err.getvalue(), report, type(exc).__name__)
+        finally:
+            srv.server_close()
+
     def test_client_leaves_while_queued(self):
         fb = FakeBackend(first_delay=1.0)
         s = RunningServer({"fake": fb})
