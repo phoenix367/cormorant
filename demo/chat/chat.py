@@ -8,7 +8,7 @@ only) for the KV260 chat server; runs on a laptop or on the board.
 
   chat.py [--url http://kv260:8000/v1] [--api-key KEY] [--model M]
           [--doc FILE | --system TEXT] [--image FILE] [-q QUESTION] [--no-stream]
-          [--max-tokens N] [--temperature T] [--timeout S]
+          [--max-tokens N] [--temperature T] [--timeout S] [--thinking | --no-thinking]
           [--audio] [--say TEXT] [--audio-out FILE.wav] [--player CMD|none]
           [--tts-model tts-1] [--voice V] [--speed S] [--no-banner]
           [--transcribe FILE] [--asr-model whisper-1]
@@ -33,6 +33,8 @@ Interactive commands:
   /listen FILE   transcribe a recording and print the text (speech to text on
                  the server, POST /v1/audio/transcriptions: WAV, or mp3 / flac
                  / ... where the server has ffmpeg); nothing goes to the chat
+  /thinking [on|off]   a reasoning model's thinking mode (qwen3-0.6b): it
+                 reasons first, shown dimmed (/thinking alone toggles)
   /reset         forget the conversation (keeps the system message)
   /help, /quit
 
@@ -229,6 +231,43 @@ def model_list(types, current):
         f"; chatting with {current or '(no chat model)'}"
 
 
+THINK, THOUGHT = "<think>", "</think>"
+
+
+def without_reasoning(text):
+    """An answer without a reasoning model's thinking: what goes back into the
+    history (Qwen3's template drops it from earlier turns anyway, but not from
+    an answer cut off while thinking, which would fill the context)."""
+    return re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).lstrip()
+
+
+class Answer:
+    """Prints an answer as it arrives, a reasoning model's thinking
+    (<think> ... </think>: Qwen3) dimmed.  The end of a piece that may begin
+    a tag waits for the next piece."""
+
+    def __init__(self):
+        self.inside, self.held = False, ""
+
+    def write(self, piece):
+        s, out, self.held = self.held + piece, [], ""
+        while s:
+            tag = THOUGHT if self.inside else THINK
+            i = s.find(tag)
+            if i < 0:
+                k = next((k for k in range(min(len(tag) - 1, len(s)), 0, -1) if tag.startswith(s[-k:])), 0)
+                out.append(s[:len(s) - k])
+                self.held = s[len(s) - k:]
+                break
+            out.append(s[:i] + (tag + RST if self.inside else DIM + tag))
+            self.inside, s = not self.inside, s[i + len(tag):]
+        print("".join(out), end="", flush=True)
+
+    def close(self):
+        print(self.held + (RST if self.inside else ""), end="", flush=True)
+        self.inside, self.held = False, ""
+
+
 def ask(args, messages):
     """One completion; prints the answer as it arrives, returns its text."""
     body = {"model": args.model, "messages": messages, "stream": not args.no_stream}
@@ -236,36 +275,42 @@ def ask(args, messages):
         body["max_tokens"] = args.max_tokens
     if args.temperature is not None:
         body["temperature"] = args.temperature
+    if args.thinking is not None:               # the chat template's variable (Qwen3; others ignore it)
+        body["chat_template_kwargs"] = {"enable_thinking": args.thinking}
     if body["stream"]:
         body["stream_options"] = {"include_usage": True}
     t0 = time.monotonic()
     text, extra, usage, finish = "", {}, {}, None
-    with call(args, "/chat/completions", body) as r:
-        if not body["stream"]:
-            obj = json.load(r)
-            ch = obj["choices"][0]
-            text, finish = ch["message"]["content"] or "", ch["finish_reason"]
-            extra, usage = obj.get("kv260") or {}, obj.get("usage") or {}
-            print(text, end="", flush=True)
-        else:
-            for line in r:
-                line = line.decode("utf-8").strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                chunk = json.loads(data)
-                if "error" in chunk:
-                    raise ApiError(chunk["error"]["message"])
-                for ch in chunk.get("choices") or []:
-                    piece = (ch.get("delta") or {}).get("content")
-                    if piece:
-                        text += piece
-                        print(piece, end="", flush=True)
-                    finish = ch.get("finish_reason") or finish
-                extra = chunk.get("kv260") or extra
-                usage = chunk.get("usage") or usage
+    out = Answer()
+    try:
+        with call(args, "/chat/completions", body) as r:
+            if not body["stream"]:
+                obj = json.load(r)
+                ch = obj["choices"][0]
+                text, finish = ch["message"]["content"] or "", ch["finish_reason"]
+                extra, usage = obj.get("kv260") or {}, obj.get("usage") or {}
+                out.write(text)
+            else:
+                for line in r:
+                    line = line.decode("utf-8").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    if "error" in chunk:
+                        raise ApiError(chunk["error"]["message"])
+                    for ch in chunk.get("choices") or []:
+                        piece = (ch.get("delta") or {}).get("content")
+                        if piece:
+                            text += piece
+                            out.write(piece)
+                        finish = ch.get("finish_reason") or finish
+                    extra = chunk.get("kv260") or extra
+                    usage = chunk.get("usage") or usage
+    finally:
+        out.close()                             # never leave the terminal dimmed
     print()
     if args.verbose or sys.stdout.isatty():
         info = [f"{time.monotonic() - t0:.1f} s"]
@@ -325,10 +370,11 @@ def player_name(args):
 
 
 def speech_text(text):
-    """An answer as plain text to speak: code blocks and markdown marks out,
-    a period after a line without one (a heading, a list item: a pause),
-    whitespace collapsed, at most MAX_SPEECH characters (cut at a sentence)."""
-    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
+    """An answer as plain text to speak: a reasoning model's thinking, code
+    blocks and markdown marks out, a period after a line without one (a
+    heading, a list item: a pause), whitespace collapsed, at most MAX_SPEECH
+    characters (cut at a sentence)."""
+    text = re.sub(r"```.*?(```|$)", " ", without_reasoning(text), flags=re.S)
     text = re.sub(r"^[ \t]{0,3}(#{1,6}|>|[-*+]|\d+[.)])[ \t]+", "", text, flags=re.M)
     text = re.sub(r"(\*\*|__|\*|`|~~)", "", text)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -499,6 +545,9 @@ def main(argv=None):
     ap.add_argument("--max-tokens", type=int)
     ap.add_argument("--temperature", type=float)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None,
+                    help="a reasoning model's thinking mode (qwen3-0.6b): it reasons first, shown dimmed; "
+                         "--no-thinking: off (default: the server's, off)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print timing / token info")
     g = ap.add_argument_group("audio (text to speech on the server)")
     g.add_argument("--audio", action="store_true", help="read the answers aloud (/audio)")
@@ -578,11 +627,13 @@ def main(argv=None):
     plain = (f"{args.url} · model {args.model or '(no chat model)'}"
              f"{' · document ' + str(len(system.split())) + ' words' if system else ''}"
              f"{' · answers read aloud' if args.audio else ''}"
+             f"{'' if args.thinking is None else ' · thinking ' + ('on' if args.thinking else 'off')}"
              f" · /help for commands")
     if tty and sys.stdout.isatty() and not args.no_banner:
         print_banner([f"server  {args.url}", f"model   {args.model or '(no chat model)'}"]
                      + ([f"doc     {len(system.split())} words"] if system else [])
                      + (["audio   answers read aloud"] if args.audio else [])
+                     + ([] if args.thinking is None else [f"think   {'on' if args.thinking else 'off'}"])
                      + ["", "/help for commands · /quit to exit"], plain)
     else:
         print(f"{DIM}{plain}{RST}")
@@ -646,6 +697,13 @@ def main(argv=None):
                     continue
                 args.audio = (not args.audio) if not sub else sub == "on"
                 print(f"{DIM}(answers {'read aloud: ' + args.tts_model + ' via ' + player_name(args) if args.audio else 'not read aloud'}){RST}")
+            elif cmd == "/thinking":
+                if arg not in ("", "on", "off"):
+                    print(f"{DIM}usage: /thinking [on|off]{RST}")
+                    continue
+                args.thinking = (not args.thinking) if not arg else arg == "on"
+                state = "on: a reasoning model (qwen3-0.6b) reasons first, shown dimmed" if args.thinking else "off"
+                print(f"{DIM}(thinking {state}){RST}")
             elif cmd == "/say":
                 text = arg or next((m["content"] for m in reversed(history)
                                     if m["role"] == "assistant"), "")
@@ -681,7 +739,7 @@ def main(argv=None):
                     continue
                 history.append(user_message(text, pending_image))
                 pending_image = None
-                history.append({"role": "assistant", "content": ask(args, convo())})
+                history.append({"role": "assistant", "content": without_reasoning(ask(args, convo()))})
                 if args.audio:
                     try:
                         speak(args, history[-1]["content"], audio)

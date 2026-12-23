@@ -3259,7 +3259,12 @@ defaults (bit-exactness does not depend on the prompt); the server takes a model
 variables from its deploy entry (`llm_models.<name>.template_kwargs`, `{"enable_thinking":
 false}` for this one) and a request's `chat_template_kwargs` (vLLM's name) over them
 (`smollm2_backend.py`, validated: at most 16 identifier names, scalar values, not the
-template's own inputs).
+template's own inputs).  `chat.py --thinking` (or `/thinking` in its REPL) sends
+`{"enable_thinking": true}`, prints the reasoning dimmed and keeps only the final answer in
+the history; the template drops earlier turns' reasoning anyway, but not that of an answer cut
+off while thinking.  The context is the limit: on the board (2026-12-23, sampling on) "What
+is 17 + 25?" reasoned for 450–990 tokens, and a follow-up's reasoning ran out of the 1024
+positions before its answer.
 
 **The library** (`generate_llm_project.py`, `AXI_PLATFORM=kv260_i8`, the formats of
 `llm_study.py formats --base pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16+i8k16`,

@@ -110,6 +110,7 @@ output is piped or redirected.
 | `--image FILE` | an image for the first question (image models) |
 | `-q QUESTION` | ask one question and exit (exit code 1 on errors) |
 | `--no-stream`, `--max-tokens N`, `--temperature T`, `--timeout S` | request settings |
+| `--thinking`, `--no-thinking` | a reasoning model's thinking mode (`qwen3-0.6b`): it reasons first, the reasoning shown dimmed; default: the server's (off) |
 | `-v` | print the statistics line even when not on a terminal |
 | `--audio`, `--say TEXT`, `--audio-out FILE.wav`, `--tts-model`, `--voice`, `--speed`, `--player CMD` | speech; see [Reading answers aloud](#reading-answers-aloud) |
 | `--transcribe FILE`, `--asr-model` | speech to text; see [Speech to text](#speech-to-text) |
@@ -123,6 +124,7 @@ output is piped or redirected.
 | `/image FILE` | attach an image to the next message (or end a message with it) |
 | `/model [M]` | list the models (with their kinds), or switch to M (the history is kept); a text-to-speech M becomes the voice of `/say`, a speech-to-text M the one `/listen` uses |
 | `/audio [on\|off]`, `/audio save FILE.wav`, `/say [TEXT]` | speech |
+| `/thinking [on\|off]` | the thinking mode (`/thinking` alone toggles) |
 | `/listen FILE` | transcribe a recording and print the text (nothing is sent to the chat model) |
 | `/reset` | clear the conversation |
 | `/help`, `/quit` | |
@@ -138,6 +140,14 @@ The capital of France is Paris.
 ```
 
 For images, see [Chat about images](SMOLVLM.md#sending-images).
+
+**Thinking.**  `qwen3-0.6b` can reason before it answers: `--thinking` at
+start or `/thinking on` in the REPL (the request's
+`chat_template_kwargs`, [API](API.md)).  The reasoning, between `<think>`
+and `</think>`, is printed dimmed; only the answer after it goes back into
+the conversation and is read aloud.  The reasoning often runs to several
+hundred tokens of the model's 1024-token context, so it suits single
+questions; a reply that ends with `finish length` ran out of context.
 
 ### Reading answers aloud
 
