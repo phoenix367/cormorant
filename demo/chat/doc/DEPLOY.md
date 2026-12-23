@@ -223,9 +223,11 @@ from it (`chat` with a chat template, `text` for a base model — also on
 `<dir>/lib/lib<tag>.so` (`<tag>`: the name without `-instruct`, `-` and `.`
 as `_`); `cma_mb` from `build/llm_project_<tag>/project.json` (the pool × 1.05
 + 16 MB).  Overrides: `assets`, `project`, `kind`, `lib`, `weights_dir`,
-`model_id`, `cma_mb`, `reserve` and `sampling` (`{temperature, top_p, top_k,
+`model_id`, `cma_mb`, `reserve`, `sampling` (`{temperature, top_p, top_k,
 repetition_penalty, ...}`; else the `smollm2` block's defaults, a text
-model's own 0.8 / 0.9).  The tokenizer and what the server reads beside it —
+model's own 0.8 / 0.9) and `template_kwargs` (the chat template's variables,
+e.g. Qwen3's `{"enable_thinking": false}`; a request's `chat_template_kwargs`
+overrides them, as in vLLM).  The tokenizer and what the server reads beside it —
 the chat template, the special tokens, the end-of-generation ids
 (`llm_profile.py`) — go to `<dir>/<tag>/`.
 
@@ -246,11 +248,15 @@ the chat template, the special tokens, the end-of-generation ids
   and its descriptor to `<dir>/models/<name>.json`.
 - **What the server receives.**  `--llm-model <name>=<dir>/models/<name>.json`
   per model (`kind`, `lib`, `weights`, `tokenizer`, `model_id`, `cma_mb`,
-  `reserve`, `sampling`) and `server.resident`.  The `smollm2` block's
+  `reserve`, `sampling`, `template_kwargs` when set) and `server.resident`.  The `smollm2` block's
   sampling and context options are the chat models' defaults; a text model
   (stories15m) has its own (`temperature`, `top_p`, `reserve`).  The chat
   template is the checkpoint's own, rendered with the board's
-  `python3-jinja2` as Hugging Face's `apply_chat_template` does; a library
+  `python3-jinja2` as Hugging Face's `apply_chat_template` does — with the
+  model's `template_kwargs` and the request's `chat_template_kwargs` (an object
+  of at most 16 identifier keys with boolean, number, string or null values;
+  the template's own arguments such as `messages` or `add_generation_prompt`
+  are refused); a library
   whose sink token (`llm_sink_token()`) is not the first token of the
   template's prompts is refused.
 - **A model that fails to start.**  A backend whose host side (its
@@ -394,9 +400,9 @@ spans through the server (`tests/board_gate.py --results
 ../bert_squad/build_kv260_i8/results.json`); SmolVLM's too (step 6): one image in 1.18 s,
 38.5 tokens/s, `cma_mb` 320 in the `smolvlm` block ([SmolVLM](SMOLVLM.md#the-8-bit-configuration)).
 
-The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`) from the server
-process's XRT buffer mappings (`/dev/dri/renderD128` in `/proc/<pid>/maps`) with each model
-loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpga)):
+The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B's on
+2026-12-23) from the server process's XRT buffer mappings (`/dev/dri/renderD128` in
+`/proc/<pid>/maps`) with each model loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpga)):
 
 | Backend | Pool | `cma_mb` |
 |---|---:|---:|
@@ -408,6 +414,7 @@ loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpg
 | `bert-squad` | 135.6 MiB | 158 |
 | `piper-lessac-medium` | 40.7 MiB | 55 |
 | `moonshine-base` | 111.0 MiB | 140 |
+| `qwen3-0.6b` | 764.2 MiB | 818 |
 
 - **Beside each pool** a library maps the R5 command ring (1 MiB) and a 4 KiB buffer;
   SmolVLM also maps its image-patch input (1.5 MiB).  The pools equal the generated
@@ -418,12 +425,19 @@ loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpg
   `llm_models` entries — pool × 1.05 + 16 MB: 8-bit 158, int16 243.  `server.bert_cma_mb`
   in `chat_config.json` overrides it; without a generated project the server declares its
   default, `--bert-cma-mb 224`.
-- **What fits.**  The eight pools add up to 1522 MiB, more than the about 1350 MB of CmaFree
-  after the deploy's clean-up.  With `resident` `auto` and BERT at 224, SmolLM2-360M,
-  Moonshine base, SmolLM2-135M, BERT, Piper and stories15M loaded at startup; SmolVLM's first
-  request evicted SmolLM2-360M, and Gemma then loaded beside the other six (2026-12-21).
-  With BERT's 158 SmolVLM loads at startup too: seven models, 74 MB of CmaFree left
-  (2026-12-22); Gemma loads on its first request.
+- **What fits.**  The eight pools of 2026-12-21 add up to 1522 MiB, more than the about
+  1350 MB of CmaFree after the deploy's clean-up.  With `resident` `auto` and BERT at 224,
+  SmolLM2-360M, Moonshine base, SmolLM2-135M, BERT, Piper and stories15M loaded at
+  startup; SmolVLM's first request evicted SmolLM2-360M, and Gemma then loaded beside the
+  other six (2026-12-21).  With BERT's 158 SmolVLM loads at startup too: seven models, 74 MB
+  of CmaFree left (2026-12-22); Gemma loads on its first request.
+- **Qwen3-0.6B runs alone**
+  ([CHAT_PLAN §33](../../../doc/plans/CHAT_PLAN.md#33-qwen3-06b-on-the-8-bit-configuration-2026-12-23)).
+  Its pool is one contiguous buffer of more than half the CMA, which the other models' buffers
+  leave in pieces: its first request evicted SmolLM2-360M, Moonshine and SmolLM2-135M
+  (CmaFree about 860 MB), its `inference_init` still failed, and the retry unloaded the
+  other four and loaded it alone in 66 s (a cold read of its 953 MB of weights).  A request
+  for another model evicts it again.
 - **Measuring a pool.**  A difference of CmaFree readings does not measure one: the
   processes' own memory can sit in free CMA pages until a buffer needs them.
 

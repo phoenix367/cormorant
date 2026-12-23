@@ -3187,3 +3187,124 @@ Checks: the scheduler suite (2060 tests) and again with a store forced on for ev
 the encoded one raises, the storage words and the hard link, the 8-bit int8 form in
 `encode_b` and the W8A16 simulation) and `test_graph_builder.py` (encoded, deferred, raw on the
 8-bit platform); the nine projects of §32 compared file by file with §32.1's.
+
+## 33. Qwen3-0.6B on the 8-bit configuration (2026-12-23)
+
+**Verdict: GO with an int16 K cache** — the 8-bit policy of the other chat models loses
+Qwen3-0.6B's keys (KL 0.62, perplexity +73 %); with the K cache in int16 (`i8k16`) it is
+within the served Gemma 3's error (KL 0.019 against 0.028) on the original checkpoint, and
+the library is bit-exact on the board at 90 ms per token.
+
+**Model.**  `Qwen/Qwen3-0.6B` @ `c1899de2`, Apache-2.0 (no 1B Qwen3 exists; 1.7B's pool,
+about 1.7 GB, does not fit the 1400 MB CMA):
+
+| | |
+|---|---|
+| parameters | 596 M (156 M of them the 151 936 × 1024 tied embedding) |
+| layers, hidden, FFN | 28, 1024, 3072 (SwiGLU) |
+| heads / KV heads, head_dim | 16 / 8, 128 |
+| norms | RMSNorm, and per-head RMSNorm of q and k before RoPE (QK-norm, as Gemma 3 — §31) |
+| positions | RoPE θ 10⁶, 40 960 positions, no sliding window, no biases |
+| chat | the checkpoint's template with a thinking mode (`<think>` … `</think>`); no BOS — the sink is `<\|im_start\|>` (151644) |
+
+The block needed no new code (`src/llm_arch.py` reads `qwen3` since §31).  The float model
+equals torch's float32 (`llm_calibrate.py validate`, 8 min): logits within 2.7e-4 at
+|logit| ≤ 36.7, the 1024-token held-out window included, greedy 128 tokens identical on
+12 / 12 prompts.
+
+**Numerics** (`llm_study.py study`, 12 chat prompts × 128 tokens rendered with the template's
+defaults — thinking on —, 3 × 1024 WikiText-2 tokens; float perplexity 18.585; 2 h 12 min,
+26 GB):
+
+| policy | top-1 prompts / responses / held-out | KL held-out | ppl | identical |
+|---|---|---:|---:|---:|
+| bf16 (yardstick) | 0.978 / 0.985 / 0.977 | 0.0007 | 18.572 | 3 / 12 |
+| int16 (`pow2+sink+p12+vsmx+rowops+drope`) | 0.971 / 0.979 / 0.969 | 0.0043 | 18.518 | 2 / 12 |
+| 8-bit, as SmolLM2 (`…+i8a16+i8r1+i8p16+i8o16`) | 0.752 / 0.785 / 0.647 | 0.617 | 32.193 | 0 / 12 |
+| **8-bit + `i8k16`** (the library's) | **0.945 / 0.958 / 0.926** | **0.0185** | **18.892** | **0 / 12** |
+
+With `i8k16` the answers keep their facts (Paris, Jane Austen, 6 apples, the √n prime test,
+"Comment ça va ?") and change wording sooner than int16's; the weakest two: the sky answer
+explains the wavelength scattering without naming Rayleigh within 128 tokens, and the
+multi-turn packing list drifts and repeats "camera".
+
+**What breaks: the int8 K cache.**  The quick study (4 prompts × 32 tokens, one 256-token
+window) separates it: the int8 linears alone with the attention in int16 (`i8a16+i8lin`) keep
+top-1 0.953 and KL 0.0077 on the held-out window, the full 8-bit policy falls to 0.600 / 0.70.
+Making the keys exact in that policy restores 0.906 / 0.023, keys and values 0.949 / 0.014.
+QK-norm's per-channel gains make the keys uneven — |k| reaches 518 in layer 0 — and int8
+with one exponent per KV group leaves the channels a hundred times smaller a level or
+two at most.  Equalizing the q / k gains (`llm_equalize.py`, as Gemma's) is no substitute
+(alone: top-1 0.753, KL 0.157 on the quick window) and adds little on top (with `i8k16`:
+0.922 / 0.021 against the original's 0.894 / 0.022, perplexity 25.84 against 25.44), so
+the library uses the original checkpoint, without fine-tuning.
+
+**`i8k16`** (a policy modifier: `llm_study.py`, `src/llama.py`'s `Formats.k16`,
+`llm_project.policy`):
+- the K cache is an int16 DMA state at the int16 policy's `k` exponents (`k@<layer>`),
+  the V cache stays int8;
+- RowOpsKernel8's ROPE writes k as int16 (`OP_ROPE, K_I16, K_I32, K_I16`), the ks staging
+  state is int16 and its copy into the cache an int16 COPY (`AttnPrepRoNode` `k16`);
+- q·Kᵀ runs on ConvKernel8 with the cache rows as int16 conv weights (format b5, the
+  round-on-load path of INT8_PLAN §11.11 step 3: `int8_spec.w16_operand` saturates them to
+  ±32 639) times the int8 blocked q image, shift `f_q8 + 7 + f_k − f_s`
+  (`LlmAttnScores8Node`, attribute `k_exp` in place of `k8_exp`);
+- no bitstream change.  The host prep (`hprep`) has int8 caches only, so `i8k16` needs the
+  row-ops unit's prep (head_dim ≤ 128); the frontend refuses the combination;
+- cost: the K cache doubles (56 MiB at 1024 positions) and q·Kᵀ reads 2 bytes per key.
+
+**The thinking mode.**  Qwen3's template renders `<think>\n\n</think>\n\n` after the
+generation prompt when `enable_thinking` is false.  The study and the gates render the
+defaults (bit-exactness does not depend on the prompt); the server takes a model's template
+variables from its deploy entry (`llm_models.<name>.template_kwargs`, `{"enable_thinking":
+false}` for this one) and a request's `chat_template_kwargs` (vLLM's name) over them
+(`smollm2_backend.py`, validated: at most 16 identifier names, scalar values, not the
+template's own inputs).
+
+**The library** (`generate_llm_project.py`, `AXI_PLATFORM=kv260_i8`, the formats of
+`llm_study.py formats --base pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16+i8k16`,
+2 min 40 s): entries `decode`, `prefill_16 / 64 / 256`, `head`, context 1024; 8 min 21 s,
+7.0 GB peak; pool 764 MiB (`cma_mb` 818), weights 953 MB.
+
+**Gates, all bit-exact:**
+- `llm_sched_check.py`: factual with a second turn, summarise, multi-turn, 32 decode steps
+  each (27 min, 26 GB);
+- `llm_host_emu.py`: 4 × 33 logits vectors, re-open identical (59 min — the bench alone
+  41 min on the kernels' software models);
+- the board (`llm_board.py --reopen`, `88c703d97c53`): 4 × 33 with the R5 driving and again
+  with the A53, the greedy tokens equal the study's; `llm_lib_check.py` ok (797 MB of CMA
+  in use, chunked prefill and threads identical).
+
+| board (`88c703d97c53`) | R5 driving | A53 driving |
+|---|---:|---:|
+| decode (positions 15–176) | 87.5–90.1 ms / token | 88.8–91.3 ms / token |
+| prefill 16 / 64 / 256 | 99 / 275 / 1024 ms | 102 / 278 / 1033 ms |
+| `llm_open`, cold / re-open | 66 s / 2.1 s | 66 s |
+| A53 CPU of the bench | 7.8 s | — |
+
+The cold open reads the 953 MB of weights from the SD card.
+
+**Commands** (from the repo root; runtimes on the dev PC):
+
+```bash
+python3 demo/chat/scripts/llm_calibrate.py add qwen3-0.6b --repo Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca
+python3 demo/chat/scripts/llm_calibrate.py fetch qwen3-0.6b
+python3 demo/chat/scripts/llm_calibrate.py validate qwen3-0.6b                       # 8 min
+python3 demo/chat/scripts/llm_calibrate.py calibrate qwen3-0.6b --record            # the int16 formats, 1 min
+P=pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16
+.venv-export/bin/python demo/chat/scripts/llm_study.py --assets demo/chat/assets/qwen3-0.6b study \
+    --policies bf16,pow2+sink+p12+vsmx+rowops+drope,$P,$P+i8k16                      # 2 h 12 min
+.venv-export/bin/python demo/chat/scripts/llm_study.py --assets demo/chat/assets/qwen3-0.6b formats \
+    --base $P+i8k16 --out fmt_qwen3_i8.json                                           # 3 min
+cd inference-scheduler                       # DD: the four 8-bit drivers (demo/chat/doc/DEPLOY.md)
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/generate_llm_project.py \
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --model-name qwen3-0.6b \
+    --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_qwen3_0_6b_i8         # 8 min
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_sched_check.py \
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_host_emu.py \
+    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
+    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8 --remote-dir /root/kv260_chat_i8 \
+    --weights-dir /root/kv260_chat_i8/qwen3_0_6b_weights --reopen --study-json sched.json --rpu r5
+```

@@ -98,6 +98,9 @@ class Formats(ExponentTable):
         self.cfg = cfg
         self.sink_k = d.get("sink_k_raw")
         self.sink_v = d.get("sink_v_raw")
+        # the 8-bit policy's int16 K cache (llm_study.py i8k16: the K cache at the k class's
+        # int16 exponents, q.K^T with it as ConvKernel8's int16 conv weights; src/attn8.py)
+        self.k16 = "i8k16" in str(d.get("policy") or "").split("+")
 
     @property
     def res_bits(self) -> int:
@@ -207,6 +210,11 @@ class LlamaFrontend(GraphBuilder):
                             and decode_attn == "fpga" and prefill_attn == "fpga"):
             raise ValueError("i8 needs the attention on the FPGA and the row ops on the unit, its prep "
                              "on the unit in decode too (drope) or on the host throughout (hprep)")
+        # the K cache int16 (the formats' i8k16), q and the V cache int8: the prep on the unit only
+        self.k16 = self.i8 and bool(getattr(formats, "k16", False))
+        if self.k16 and not self.uprep:
+            raise ValueError("an int16 K cache (i8k16) needs the attention prep on the row-ops unit "
+                             "(head_dim <= 128); the host prep (hprep) has int8 caches only")
         if self.i8:
             pv_kw = 1                                  # ConvKernel8's P.V reads the V cache rows as x as they are
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
@@ -271,7 +279,7 @@ class LlamaFrontend(GraphBuilder):
                          np.float64).reshape(-1)                      # [KV*HD]
         f = self.fmt.k_cache(li) if which == "k" else self.fmt.v_cache(li)
         init = np.zeros((self.C, c.KV * c.HD), np.float32)
-        if self.i8:
+        if self.i8 and not (self.k16 and which == "k"):
             # the int8 caches: the sink row's int16 rounded once to the int8 exponents, as the
             # study's attention reads the cache (llm_study.Model.attn8_head)
             f8 = np.repeat(self.fmt.k8(li) if which == "k" else self.fmt.vc8(li), c.HD).astype(np.float64)
@@ -356,8 +364,9 @@ class LlamaFrontend(GraphBuilder):
         c, fm = self.cfg, self.fmt
         host = "i16" if self.prefill_attn == "host" else None
         if self.i8:                                    # int8 caches at the int8 exponents per KV head
-            kc = self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=np.repeat(fm.k8(li), c.HD), dma="i8",
-                         state=True)
+            kc = (self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=fm.k_cache(li), state=True) if self.k16
+                  else self._t(f"kv.k.l{li}", [self.C, c.KV * c.HD], exp=np.repeat(fm.k8(li), c.HD), dma="i8",
+                               state=True))
             vc = self._t(f"kv.v.l{li}", [self.C, c.KV * c.HD], exp=np.repeat(fm.vc8(li), c.HD), dma="i8",
                          state=True)
         else:
@@ -394,7 +403,7 @@ class LlamaFrontend(GraphBuilder):
             # (rowops_nodes.AttnPrepRoNode); v is re-rounded only where the V
             # cache's exponents differ from the projection's
             qs = self._t(f"{e}.ro.qs", [T, H * HD], exp=0, state=True, **i8)
-            ks = self._t(f"{e}.ro.ks", [T, KV * HD], exp=0, state=True, **i8)
+            ks = self._t(f"{e}.ro.ks", [T, KV * HD], exp=0, state=True, **({} if self.k16 else i8))
             self._init(qs, np.zeros((T, H * HD), np.float32))
             self._init(ks, np.zeros((T, KV * HD), np.float32))
             vs = ""
@@ -425,8 +434,10 @@ class LlamaFrontend(GraphBuilder):
 
         def qk(g):
             hs = slice(g * G, (g + 1) * G)
-            a8 = dict(i8=1, q8_exp=[int(x) for x in fm.q8(li)[hs]], k8_exp=int(fm.k8(li)[g]),
-                      s_exp=[int(x) for x in fs[hs]]) if self.i8 else {}
+            a8 = {}
+            if self.i8:                 # the K cache's exponent: int16 (i8k16) or int8
+                kx = dict(k_exp=int(fk[g])) if self.k16 else dict(k8_exp=int(fm.k8(li)[g]))
+                a8 = dict(i8=1, q8_exp=[int(x) for x in fm.q8(li)[hs]], **kx, s_exp=[int(x) for x in fs[hs]])
             self._node("LlmAttnScores", [kc, qx, pos, n], [s[g]], f"{e}.l{li}.qk{g}",
                        domain=LLM_DOMAIN, group=g, qk_kw=kw, **common, **a8)
         if self.vsmx and n and T % 16:

@@ -23,6 +23,12 @@ the q image int8 raw at q8 per head (RowOpsKernel8's ROPE, AttnPrepRoNode ``i8``
            the y channel pattern straight into the merged tensor in prefill:
            sat16(rne(sum P v 2^7 / 2^(p_exp + f_v8 + 7 - f_o))).
 
+An int16 K cache (the study's i8k16: Qwen3, whose keys lose too much at one int8 exponent
+per head; LlmAttnScores ``k_exp`` in place of ``k8_exp``): the cache rows are the int16 conv
+weights (fmt b5, int8_spec.w16_operand: saturated to +-32639, a low byte 0x80 read one
+higher) at the K cache's exponent f_k, the shifts f_q8 + 7 + f_k - f_s, the rest as above;
+an int8 q image only (int16 weights take an int8 x).
+
 Both key counts are runtime values (keys = llm_keys(pos, n, T, C, Q)), as
 LlmAttnConvNode's — or static (no pos / n inputs: keys = C; the text encoder of Piper's
 8-bit library, src/piper.py ``i8``).  There the q image is int16 (W8A16: fmt x int16, one
@@ -70,7 +76,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
     delta: np.ndarray = field(default=None, repr=False)              # [G*T] δ per pixel
     fk8:   int = 0                                                   # the K cache's exponent (group)
     fmt8:  int = FMT_X_BLOCKED | FMT_Y16
-    k8:    bool = True
+    k8:    bool = True                                               # False: the K cache int16 (fmt b5)
     x16:   bool = False                                              # the q image int16 (W8A16)
     kexp:  int = 0                    # the cache's exponent: k8_exp, or 0 (raw integers: a static encoder's)
 
@@ -93,9 +99,15 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         Q = int(a.get("key_quantum", KEY_QUANTUM))
         _require(int(a.get("qk_kw", 1)) == 1, node, "i8: the q image at qk_kw = 1")
         _require(C % Q == 0 and Q % KEY_QUANTUM == 0, node, f"cache rows {C} % key_quantum {Q}")
-        _require(kc.is_state and kc.dma == "i8" and kc.group_layout == (KV, HD) and kc.group_kw == 1, node,
-                 "cache_k: an int8 DMA state stored group-major, rows not interleaved")
+        k16 = kc.dma is None and not kc.is_host
+        _require(kc.is_state and kc.dma in ("i8", None) and not kc.is_host and kc.group_layout == (KV, HD)
+                 and kc.group_kw == 1, node,
+                 "cache_k: an int8 (or int16) DMA state stored group-major, rows not interleaved")
         x16 = qx.dma is None
+        _require(not (k16 and (x16 or static)), node,
+                 "an int16 K cache: an int8 q image (int16 conv weights take an int8 x), runtime keys")
+        _require(("k_exp" in a) == k16 and ("k8_exp" in a) != k16, node,
+                 "k_exp with an int16 K cache, k8_exp with an int8 one")
         _require(qx.dma in ("i8", None) and not qx.is_host and list(qx.shape) == [KV, HD, G * T], node,
                  f"qx: an int8 or int16 DMA tensor [{KV}][{HD}][{G * T}]")
         _require(y.dma is None and not y.is_host and list(y.shape) == [C, G * T], node,
@@ -104,10 +116,11 @@ class LlmAttnScores8Node(LlmAttnConvNode):
             _require(t is None or t.host == "i32", node, f"{w} must be an i32 host tensor")
         fq8 = np.asarray(_attr_ints(a, "q_exp" if x16 else "q8_exp", node, G), np.int64)
         fs = np.asarray(_attr_ints(a, "s_exp", node, G), np.int64)
-        fk8 = int(a["k8_exp"])
+        fk8 = int(a["k_exp" if k16 else "k8_exp"])
         kexp = _one_exp(kc, g * HD, (g + 1) * HD, node, "cache_k")
         _require(kexp in (fk8, 0) and (kexp == fk8 or static), node,
-                 f"cache_k's exponent for group {g} is not k8_exp {fk8} (0: raw integers, static keys only)")
+                 f"cache_k's exponent for group {g} is not {'k_exp' if k16 else 'k8_exp'} {fk8} "
+                 f"(0: raw integers, static keys only)")
         sh = fq8 + (0 if x16 else 7) + fk8 - fs                        # an int8 x enters the sums times 2^7
         _require(not x16 or int(sh.max()) == int(sh.min()), node,
                  f"an int16 qx: one shift q_exp + k8_exp - s_exp in a group ({sorted(set(sh.tolist()))})")
@@ -131,14 +144,15 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                    + [rec] + dpl, output=y, index=index, align_elems=align_elems, kind="qk", group=g, T=T, H=H,
                    KV=KV, HD=HD, C=C, kw=1, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est,
                    static=static, has_n=n is not None, S=S, delta=delta, fk8=fk8, x16=x16, kexp=kexp,
-                   fmt8=(FMT_X16 if x16 else FMT_X_BLOCKED) | FMT_Y16)
+                   k8=not k16, fmt8=(FMT_X16 if x16 else FMT_X_BLOCKED) | FMT_Y16 | (FMT_W16 if k16 else 0))
 
     def emit_comment(self) -> str:
         x = (f"qx int16 (shift {self.S})" if self.x16 else
              f"qx int8 blocked (δ per head {sorted(set(int(d) for d in self.delta))}, shift {self.S})")
         return (f"    /* [{self.index}] {self.onnx_node.op_type}({self.inputs[0].onnx_name}, "
                 f"{self.inputs[1].onnx_name}) -> {self.output.onnx_name}  q.K^T group {self.group} on "
-                f"ConvKernel8: weight = the K cache rows (int8), x = {x}, out_ch = keys, "
+                f"ConvKernel8: weight = the K cache rows ({'int8' if self.k8 else 'int16, fmt b5'}), x = {x}, "
+                f"out_ch = keys, "
                 f"out {self.out_h}x{self.out_w}; {_keys_note(self)} */")
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
@@ -146,7 +160,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         rec = self.inputs[-1] if self.x16 else self.inputs[-2]
         dpl = "NULL" if self.x16 else self.inputs[-1].c_name
         xo = self.group * self.HD * self.G * self.T * (2 if self.x16 else 1)   # bytes
-        wo = self.group * self.C * self.HD
+        wo = self.group * self.C * self.HD * (1 if self.k8 else 2)                # bytes
         return "\n".join([
             "    {",
             _keys_line(self),
@@ -162,6 +176,8 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         keys = _ref_keys(self, ins)
         g, HD = self.group, self.HD
         K = np.rint(np.asarray(ins[0], np.float64)[:keys, g * HD:(g + 1) * HD] * 2.0 ** self.kexp)
+        if not self.k8:                                     # int16 conv weights as the kernel reads them
+            K = _s8.w16_operand(K)
         q = np.rint(np.asarray(ins[1], np.float64)[g]).astype(np.int64)            # [HD][G*T] raw
         xq = q if self.x16 else q << (7 - self.delta.astype(np.int64))[None, :]
         acc = _s8.wrap(K.astype(np.int64) @ xq, _s8.ACC_BITS)

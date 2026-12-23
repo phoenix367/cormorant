@@ -87,6 +87,9 @@ FORMATS_POLICY = "pow2+sink+p12"        # their exponents (both use the p12 form
 # the 8-bit platform's (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §11.4): every
 # linear W8A16, the attention as the 8-bit kernels compute it, its own formats (I8Cal)
 I8_FLAGS = "+i8a16+i8r1+i8p16+i8o16"           # §11.9: o int16, every MatMul on ConvKernel8
+# ... and, where the formats were calibrated with it, the K cache int16 (Qwen3: its keys lose too
+# much at one int8 exponent per head; the K cache as ConvKernel8's int16 conv weights)
+I8_K16 = "+i8k16"
 
 
 def i8_default() -> bool:
@@ -119,8 +122,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
         raise ValueError(f"no policy for prefill attention {prefill_attn!r} with decode "
                          f"attention {decode_attn!r} (decode on the FPGA needs FPGA prefill)")
     i8 = i8_default()
+    k16 = False
     if i8:          # an 8-bit formats JSON records the whole policy (I8Cal calibrates under it)
-        flags = ("+vsmx", "+rowops", "+drope", "+hprep") + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        flags = ("+vsmx", "+rowops", "+drope", "+hprep", I8_K16) + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        k16 = I8_K16[1:] in formats.split("+")     # the int16 K cache (Qwen3): the formats decide
         while any(formats.endswith(f) for f in flags):
             formats = formats[:formats.rindex("+")]
     base = ATTN_POLICIES[(prefill_attn, decode_attn)]
@@ -142,8 +147,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     if i8 and not (vsmx and rowops and (drope or hprep)):
         raise ValueError("the 8-bit platform's policy is studied with vsmx, rowops and drope (or hprep: "
                          "heads beyond the unit's ROPE, the prep on the host)")
+    if k16 and hprep:
+        raise ValueError("an int16 K cache (i8k16) needs the attention prep on the row-ops unit, not hprep")
     return (base + ("+vsmx" if vsmx else "") + ("+rowops" if rowops else "") + ("+drope" if drope else "")
-            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else ""))
+            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else "") + (I8_K16 if k16 else ""))
 
 
 POLICY = policy()

@@ -301,6 +301,25 @@ class TestGenerate(unittest.TestCase):
                                                               {"role": "user", "content": "hi"}])))
 
 
+    def test_template_kwargs(self):
+        """The model's template variables by default (the descriptor's template_kwargs),
+        a request's chat_template_kwargs over them; invalid ones are a 400."""
+        eng = ScriptedEngine(tok().encode("x"))
+        b = backend(eng, template_kwargs={"enable_thinking": False})
+        seen, fit = [], b.builder.fit
+        b.builder.fit = lambda msgs, budget, **kw: seen.append(kw) or fit(msgs, budget, **kw)
+        b.prepare(req([("user", "x")]))
+        b.prepare(req([("user", "x")], raw={"chat_template_kwargs": {"enable_thinking": True, "x": 1}}))
+        self.assertEqual(seen, [{"enable_thinking": False}, {"enable_thinking": True, "x": 1}])
+        for bad in ([1], {"messages": []}, {"bos_token": "x"}, {"a": [1]}, {"a": "x" * 257}, {"1a": 1},
+                    {f"k{i}": 1 for i in range(17)}):
+            with self.subTest(bad=bad), self.assertRaises(BackendError) as cm:
+                b.prepare(req([("user", "x")], raw={"chat_template_kwargs": bad}))
+            self.assertEqual(cm.exception.param, "chat_template_kwargs")
+        with self.assertRaises(BackendError):
+            backend(eng, template_kwargs={"add_generation_prompt": False})
+
+
 class Unsized(ScriptedEngine):
     """An engine that reports its sizes only once open."""
 

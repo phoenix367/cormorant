@@ -889,7 +889,7 @@ facts:
   kind: recorded
   title: DMA pool of each chat model's 8-bit library (platform kv260_i8), MiB
   value: {bert: 135.6, smollm2_135m: 177.2, smollm2_360m: 440.1, smolvlm_256m: 289.6, gemma: 307.1, stories15m: 20.8,
-          piper: 40.7, moonshine_base: 111.0}
+          piper: 40.7, moonshine_base: 111.0, qwen3: 764.2}
   tolerance: 0.5                             # MiB: SMOLVLM.md rounds to whole MiB
   provenance:
     commit: 21550f5
@@ -900,6 +900,7 @@ facts:
           (1.5 MiB); equal to the generated projects' INFERENCE_BUF_POOL_SIZE_BYTES (BERT: its report.md's pool;
           its header's figure is an upper bound without slot reuse).  Moonshine base's library is the
           round-on-load (i8eb) project, generated outside demo/asr/build, so it is not verified here.
+          Qwen3-0.6B's measured the same way on 2026-12-23 (it loads alone: CHAT_PLAN §33).
           CmaFree differences do not measure a pool: process memory sits in free CMA pages"
   depends_on:                                # what changes a pool's size
     - platforms/kv260_i8.json
@@ -920,6 +921,7 @@ facts:
     smolvlm_256m: {file: demo/chat/build/llm_project_smolvlm_256m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
     gemma: {file: demo/chat/build/llm_project_gemma_3_270m_it_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
     stories15m: {file: demo/chat/build/llm_project_stories15m_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
+    qwen3: {file: demo/chat/build/llm_project_qwen3_0_6b_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
     piper: {file: demo/tts/build/piper_project_i8/include/inference.h, regex: 'INFERENCE_BUF_POOL_SIZE_BYTES\s+(\d+)u', transform: 'round(int(v) / 2**20, 1)'}
   mentions:
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `bert-squad` \| (?P<bert>[\d.]+) MiB'}
@@ -930,6 +932,7 @@ facts:
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `stories15m` \| (?P<stories15m>[\d.]+) MiB'}
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `piper-lessac-medium` \| (?P<piper>[\d.]+) MiB'}
     - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `moonshine-base` \| (?P<moonshine_base>[\d.]+) MiB'}
+    - {file: demo/chat/doc/DEPLOY.md, regex: '^\| `qwen3-0.6b` \| (?P<qwen3>[\d.]+) MiB'}
     - {file: demo/chat/doc/STORIES.md, regex: '^\| DMA pool \(`cma_mb`\) \| [\d.]+ MiB \(\d+\) \| (?P<stories15m>[\d.]+) MiB'}
     - {file: demo/chat/doc/SMOLVLM.md, regex: '^\| DMA pool \(`cma_mb`\) \| \d+ MiB \(\d+\) \| (?P<smolvlm_256m>\d+) MiB'}
 

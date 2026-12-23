@@ -236,7 +236,8 @@ src/
                          its info record; ExponentTable: the formats JSONs, a missing class an error;
                          the FPGA attention's exponents, q-image kernel width and per-group call order)
   llama.py               Llama frontend: config.json + safetensors + formats → entry graphs
-                         (image_rows: a VLM text model's prefill reads image-feature rows)
+                         (image_rows: a VLM text model's prefill reads image-feature rows;
+                         i8k16: the 8-bit policy with an int16 K cache — Qwen3, ../doc/plans/CHAT_PLAN.md §33)
   llm_arch.py            the Llama config parser and its guard (problems(): every config.json key
                          the block does not implement, an unknown one); the study loads it by path
   checkpoint.py          safetensors checkpoints (one file or shards; bf16 / f16 / f32 → float32),

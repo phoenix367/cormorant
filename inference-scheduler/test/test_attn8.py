@@ -14,7 +14,9 @@ Gates on the tiny Llama of gen_llama_models.py: a session of the entries (prefil
 and two chunks, the head, decode steps; test_llama.Session) equals the study's
 ...+i8a16+i8r1+i8p16+i8o16 bit for bit; the generated C of the decode and prefill entries on
 the software kernels (test/host_emu.py) equals the simulation.  The same with the prep on the host (heads beyond RowOpsKernel8's ROPE, Gemma
-3's 256: the study's ...+hprep+i8a16+i8r1+i8p16+i8o16, LlmAttnPrep's int8 mode).
+3's 256: the study's ...+hprep+i8a16+i8r1+i8p16+i8o16, LlmAttnPrep's int8 mode).  And with an
+int16 K cache on a tiny Qwen3 (its q / k head norms; the study's ...+i8o16+i8k16: k's ROPE writes
+int16, q.K^T with the cache as ConvKernel8's int16 conv weights, fmt b5).
 
 As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
@@ -228,6 +230,90 @@ class TestLlama8HostPrep(_Tiny, unittest.TestCase):
                 self.assertIn("test_inference PASSED", out)
 
 
+class TestQwen3K16(unittest.TestCase):
+    """The int16 K cache (Qwen3-0.6B's 8-bit policy, CHAT_PLAN §33): the K cache an int16 DMA
+    state at the k class's exponents, its staging row int16, the score calls with fmt b5; q,
+    the V cache and the rest as TestLlama8."""
+    POLICY = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16+i8k16"
+
+    @classmethod
+    def setUpClass(cls):
+        import gen_llama_models as G
+        cls.G = G
+        cls.CFG = dict(G.TINY, model_type="qwen3")
+        W = G.tiny_gemma_weights(cls.CFG, 9)          # the q / k norms (Qwen3 stores w, no + 1)
+        cls.W = {k: v for k, v in W.items() if "feedforward" not in k}
+        cls.formats = G.calibrate(cls.CFG, cls.W, policy=cls.POLICY)
+
+    def _fe(self, **kw):
+        return self.G.frontend(self.CFG, self.W, self.formats, decode_attn="fpga", vsmx=True, rowops=True,
+                               drope=True, i8=True, **kw)
+
+    def test_graphs(self):
+        from src.attn8 import FMT_W16, LlmAttnScores8Node
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.rowops_nodes import AttnPrepRoNode
+        c = self.CFG
+        L, KV = c["num_hidden_layers"], c["num_key_value_heads"]
+        self.assertTrue(self._fe().k16)
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with self.subTest(kind=kind):
+                g = OnnxGraph(self._fe().entry(kind, T), fuse_act=True, s2d_stem=True)
+                preps = [sn for sn in g.nodes if isinstance(sn, AttnPrepRoNode)]
+                self.assertEqual(len(preps), L)
+                self.assertTrue(all(sn.i8 and sn.k16 for sn in preps))
+                self.assertTrue(all(sn.ck.dma is None and sn.cv.dma == "i8" and sn.ks.dma is None
+                                    and sn.qs.dma == "i8" for sn in preps))
+                sc = [sn for sn in g.nodes if isinstance(sn, LlmAttnScores8Node)]
+                self.assertEqual(len(sc), L * KV)
+                self.assertTrue(all(not sn.k8 and sn.fmt8 & FMT_W16 and not sn.x16 for sn in sc))
+                src = CodeGenerator(g, model_path=kind).generate_source()
+                self.assertIn("(int16: the int16 K cache)", src)
+                self.assertIn("weight = the K cache rows (int16, fmt b5)", src)
+        # the host prep has int8 caches only
+        with self.assertRaisesRegex(ValueError, "i8k16"):
+            self.G.frontend(self.CFG, self.W, self.formats, decode_attn="fpga", vsmx=True, rowops=True,
+                            drope=False, uprep=False, i8=True)
+
+    def test_session_matches_study(self):
+        import test_llama as TL
+        from src.codegen import CodeGenerator
+        G = self.G
+        kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
+        kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
+        cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(self._fe(), kinds).items()}
+        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY)
+        self.assertTrue(sm.i8_k16)
+        rng = np.random.default_rng(103)
+        for plen in (13, 20):
+            prompt = np.random.default_rng(plen).integers(2, 256, plen)
+            toks = [int(t) for t in rng.integers(2, 256, 6)]
+            ses = TL.Session(cgs, list(BUCKETS))
+            a = [ses.prefill(list(prompt))] + [ses.decode(t) for t in toks]
+            seq = TL.study.Seq(sc, G.TINY_CTX)
+            b = [sm.forward([seq], [np.concatenate([[1], prompt])])[0][-1]]
+            b += [sm.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
+            for i, (x, y) in enumerate(zip(a, b, strict=True)):
+                np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulated_runs_match_simulation(self):
+        import onnx
+
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with tempfile.TemporaryDirectory() as td, self.subTest(kind=kind):
+                path = os.path.join(td, f"{kind}.onnx")
+                onnx.save(self._fe().entry(kind, T), path)
+                cg = CodeGenerator(OnnxGraph(path), model_path=path)
+                rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+                self.assertEqual(rc, 0, out[-3000:])
+                self.assertEqual(host_emu.failures(out), [])
+                self.assertIn("test_inference PASSED", out)
+
+
 class TestLlama8Refused(_Tiny, unittest.TestCase):
     """The frontend's i8 needs the FPGA attention with its prep on the unit; outside the
     8-bit platform its graphs are refused."""
@@ -248,7 +334,7 @@ class TestLlama8Refused(_Tiny, unittest.TestCase):
 if ON_I8:
     del TestLlama8Refused
 else:
-    del TestLlama8, TestLlama8HostPrep
+    del TestLlama8, TestLlama8HostPrep, TestQwen3K16
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -259,7 +345,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("7 passed", r.stdout)
+        self.assertIn("10 passed", r.stdout)
 
 
 if __name__ == "__main__":

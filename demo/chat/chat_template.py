@@ -170,20 +170,22 @@ class PromptBuilder:
             self._cache.move_to_end(text)
         return ids
 
-    def ids(self, messages: Sequence[Dict], add_generation_prompt: bool = True) -> List[int]:
-        return list(self._ids(self.template.render(messages, add_generation_prompt)))
+    def ids(self, messages: Sequence[Dict], add_generation_prompt: bool = True, **kw) -> List[int]:
+        """kw: the template's own variables (apply_chat_template's extra kwargs, e.g.
+        Qwen3's enable_thinking)."""
+        return list(self._ids(self.template.render(messages, add_generation_prompt, **kw)))
 
-    def fit(self, messages: Sequence[Dict], budget: int
+    def fit(self, messages: Sequence[Dict], budget: int, **kw
             ) -> Tuple[List[int], List[Dict], int]:
         """(prompt ids, kept messages, number of dropped messages) with
-        len(prompt ids) <= budget; see the module docstring."""
+        len(prompt ids) <= budget; see the module docstring.  kw: as ids()."""
         msgs = list(messages)
         head = msgs[:1] if msgs and msgs[0]["role"] == "system" else []
         rest = msgs[len(head):]
         start = 0
         while True:
             kept = head + rest[start:]
-            ids = self.ids(kept)
+            ids = self.ids(kept, **kw)
             if len(ids) <= budget:
                 return ids, kept, start
             if start >= len(rest) - 1:

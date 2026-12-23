@@ -633,7 +633,7 @@ class Model:
 
     # the 8-bit configuration's switches (set in __init__; the class defaults keep the models of
     # the other studies, which reuse these methods without this __init__, on the int16 path)
-    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = i8_r1 = i8_p16 = False
+    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = i8_r1 = i8_p16 = i8_k16 = False
     i8cal = None
 
     def __init__(self, W, cfg, pol=None, fmt=None, cos_sin=None, sink=None, sink_model=None,
@@ -668,6 +668,10 @@ class Model:
         # INT8_PLAN §11.9: without MatmulKernel8, P.V writes the o input as int16 at the pv
         # class's coarsest exponent and o_proj is a W8A16 linear like the others (i8o16)
         self.i8_o16 = self.i8_attn and bool(self.pol.get("i8_o16"))
+        # the K cache int16 at the int16 policy's k exponents (i8k16; Qwen3, whose keys lose
+        # too much at one int8 exponent per head): ROPE writes k as int16, q.K^T on ConvKernel8
+        # with the cache as int16 conv weights (fmt b5: int8_spec.w16_operand) times the int8 q
+        self.i8_k16 = self.i8_attn and bool(self.pol.get("i8_k16"))
         self.fmt = fmt or {}
         if self.pol.get("res_bits") and ("res", cfg.L) in self.fmt:
             # the calibrated int32 residual's exponent (make_formats: a residual beyond 2^16)
@@ -955,8 +959,14 @@ class Model:
         fq8, fk8 = f8("q8", h, int(fq) - 8), f8("k8", g, int(fk) - 8)
         fv8 = np.full(len(fv), f8("vc8", g, 0)) if ("vc8", l) in self.fmt else np.asarray(fv, np.int64) - 8
         q8 = np.clip(np.rint(qh * p2(fq8)), s8.I8_LO, s8.I8_HI).astype(np.int64)
-        k8 = np.clip(np.rint(Kg * p2(fk8)), s8.W8_LO, s8.W8_HI).astype(np.int64)
-        acc, g = s8.matmul(q8, fq8, 0, k8.T, np.full(Kg.shape[0], fk8), acc_bits=63)
+        if self.i8_k16:
+            # the int16 K cache at the k class's exponent (ROPE's int16 output) as ConvKernel8's
+            # int16 conv weights (fmt b5): w16_operand, products summed exactly, one rounding
+            k16 = s8.w16_operand(np.clip(np.rint(Kg * p2(int(fk))), I16_LO, I16_HI))
+            acc, g = s8.matmul_w8a16(q8, fq8, k16.T, np.full(Kg.shape[0], int(fk)), acc_bits=63)
+        else:
+            k8 = np.clip(np.rint(Kg * p2(fk8)), s8.W8_LO, s8.W8_HI).astype(np.int64)
+            acc, g = s8.matmul(q8, fq8, 0, k8.T, np.full(Kg.shape[0], fk8), acc_bits=63)
         acc = self.acc8(acc, "s", l)
         s = s8.requant(acc, g, int(fs), I16_LO, I16_HI) / p2(fs)
         p = self.softmax(s, mask, fs, self.P8_SRC, l, unit=unit)
@@ -1059,7 +1069,7 @@ class Model:
                 self._rope_raw[kind] = rowops().rope_tables_raw(cos, sin)
             cr, sr = self._rope_raw[kind]
             ev = self.Eh(cls, l, nh)
-            if self.i8_r1 and cls in ("q", "k"):
+            if self.i8_r1 and cls in ("q", "k") and not (self.i8_k16 and cls == "k"):
                 # RowOpsKernel8's K_I8: one rounding at the int8 exponents (I8Cal's q8 / k8,
                 # else the int16 ones - 8), saturated to [-127, 127]
                 c8 = cls + "8"
@@ -1083,7 +1093,8 @@ class Model:
         if (self.hattn or self.xattn) and cls == "q":   # RoPE(q) stays inside the float attention region
             self.stats.add(cls, l, float(np.abs(y).max()), 0, y.size)
             return y.reshape(T, nh, HD)
-        if self.q and self.i8_r1 and cls in ("q", "k") and not self.exact(cls):
+        if (self.q and self.i8_r1 and cls in ("q", "k") and not self.exact(cls)
+                and not (self.i8_k16 and cls == "k")):
             # the host prep of the 8-bit platform (heads beyond the unit's ROPE: hprep; src/llm_nodes.py
             # LlmAttnPrep i8): the double RoPE rounded once at the int8 exponents, saturated to
             # [-127, 127] as RowOpsKernel8's K_I8
@@ -1511,6 +1522,7 @@ _MODS = {"i8": dict(i8=True),
          "i8r1": dict(i8_r1=True),
          "i8p16": dict(i8_p16=True),
          "i8o16": dict(i8_o16=True),               # §11.9: P.V's o int16 at one exponent
+         "i8k16": dict(i8_k16=True),               # the K cache int16 (ConvKernel8's fmt b5 weights)
          "vsmx": dict(vsmx="prefill"),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),

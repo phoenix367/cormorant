@@ -1797,7 +1797,9 @@ MOONSHINE = ("moonshine", "moonshine-base", "moonshine-tiny")
 #             StoriesBackend, /v1/completions), "vlm" (SmolvlmBackend)
 #   lib, weights, tokenizer (its directory holds the template, llm_profile.py's files),
 #   model_id (default: the library's llm_model_name()), cma_mb, reserve,
-#   sampling (overrides of the --llm-* sampling defaults; a text model's own defaults)
+#   sampling (overrides of the --llm-* sampling defaults; a text model's own defaults),
+#   template_kwargs (a chat model's template variables by default, e.g. Qwen3's
+#             {"enable_thinking": false}; a request's chat_template_kwargs override them)
 TEXT_SAMPLING = {"temperature": 0.8, "top_p": 0.9, "top_k": 0, "repetition_penalty": 1.0,
                  "dry_multiplier": 0.0}
 
@@ -1829,7 +1831,7 @@ def llm_backend(args, desc: dict, default_model_id: Optional[str] = None) -> Bac
         return SmolvlmBackend(LibVlmEngine(desc["lib"], desc.get("weights")), desc["tokenizer"], **kw)
     from smollm2_backend import Smollm2Backend
     return Smollm2Backend(llm_engine(args, desc["lib"], desc.get("weights")), desc["tokenizer"],
-                          default_model_id=default_model_id, **kw)
+                          default_model_id=default_model_id, template_kwargs=desc.get("template_kwargs"), **kw)
 
 
 def legacy_llm(args, name: str) -> Optional[Tuple[dict, Optional[str]]]:
