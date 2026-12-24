@@ -122,6 +122,10 @@ class TestManifest(unittest.TestCase):
                 self.assertRegex(spec["formats"]["sha256"], HEX64)
                 if "study" in spec:
                     self.assertEqual(spec["study"]["policy"], lc.shipped_policies(spec)[1])
+                if "context" in spec:               # the library's, beyond 1024 (llm_project.context;
+                    c = spec["context"]             # Qwen3-0.6B's 2048, CHAT_PLAN §33)
+                    self.assertIsInstance(c, int)
+                    self.assertTrue(1024 < c <= 2048 and c % 32 == 0, c)
         self.assertEqual(len(m["texts"]), 2)
         for name, t in m["texts"].items():
             self.assertRegex(t["sha256"], HEX64)

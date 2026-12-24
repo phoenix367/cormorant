@@ -791,12 +791,12 @@ def zero_param_tensor(tensors: dict) -> TensorInfo:
     return t
 
 
-def _vjob(pos: int, k: int, rows: int, blocks: int, HD: int, K: int, stride: int) -> tuple:
-    c = (((k // (16 * K)) * 16 + k % 16) * HD * K + (k // 16) % K) * 2
-    return ((k - pos) * stride, c, rows, blocks, stride, 16 * stride, 0, 2 * K, HD * K * 2, 2, 1)
+def _vjob(pos: int, k: int, rows: int, blocks: int, HD: int, K: int, stride: int, E: int = 2) -> tuple:
+    c = (((k // (16 * K)) * 16 + k % 16) * HD * K + (k // 16) % K) * E
+    return ((k - pos) * stride, c, rows, blocks, stride, 16 * stride, 0, E * K, HD * K * E, E, 1)
 
 
-def vimage_jobs(pos: int, n: int, HD: int, K: int, stride: int) -> list:
+def vimage_jobs(pos: int, n: int, HD: int, K: int, stride: int, E: int = 2) -> list:
     """The TRANSPOSE jobs that write the V rows [pos, pos + n) of one KV group
     into the P.V image interleaved by K (``llm_nodes.v_row_base``) from staging
     rows ``stride`` bytes apart (row t = cache row pos + t): the 16K-row blocks
@@ -806,7 +806,9 @@ def vimage_jobs(pos: int, n: int, HD: int, K: int, stride: int) -> list:
     values — one job per run of complete 16-row groups and per partial group.
     The C twin is ``llm_ro_vimage``; this one prices the calls.  Returns
     [(a_off, c_off, rows, blocks, a_s1, a_s2, b_s1, b_s2, c_s1, c_s2, R)],
-    the byte offsets relative to the group's staging / cache base."""
+    the byte offsets relative to the group's staging / cache base.  ``E``: the
+    element's bytes — 1, an int8 V cache (RowOpsKernel8's byte TRANSPOSE;
+    ``llm_ro_vimage8``)."""
     B = 16 * K
     end = pos + n
     jobs: list = []
@@ -820,20 +822,20 @@ def vimage_jobs(pos: int, n: int, HD: int, K: int, stride: int) -> list:
             r = k
             if r % 16:
                 cnt = min(16 - r % 16, bend - r)
-                jobs.append(_vjob(pos, r, cnt, 1, HD, K, stride))
+                jobs.append(_vjob(pos, r, cnt, 1, HD, K, stride, E))
                 r += cnt
             cg = (bend - r) // 16
             if cg:
-                jobs.append(_vjob(pos, r, 16, cg, HD, K, stride))
+                jobs.append(_vjob(pos, r, 16, cg, HD, K, stride, E))
                 r += 16 * cg
             if r < bend:
-                jobs.append(_vjob(pos, r, bend - r, 1, HD, K, stride))
+                jobs.append(_vjob(pos, r, bend - r, 1, HD, K, stride, E))
             k = bend
     b0 = -(-pos // B) * B
     b1 = end // B * B
     if b1 > b0:
-        jobs.append(((b0 - pos) * stride, b0 * HD * 2, 16, (b1 - b0) // B, stride, B * stride,
-                     16 * stride, 2 * K, HD * K * 2, B * HD * 2, K))
+        jobs.append(((b0 - pos) * stride, b0 * HD * E, 16, (b1 - b0) // B, stride, B * stride,
+                     16 * stride, E * K, HD * K * E, B * HD * E, K))
         edge(pos, b0)
         edge(b1, end)
     else:
@@ -921,6 +923,77 @@ static void llm_ro_vimage(inference_buf_t *src, unsigned stride, inference_buf_t
     }
 }
 """
+
+
+# The same for an int8 V cache (RowOpsKernel8's byte TRANSPOSE, A = C = K_I8: rows of
+# HD bytes, granules of R bytes; the 8-bit library beyond ConvKernel8's in_ch, src/llama.py
+# pv_kw 2), emitted after ATTN_PREP_C where an AttnPrepRoNode has i8 and K > 1.
+ATTN_PREP8_C = r"""
+/* ---- LlmAttnPrep's V image on RowOpsKernel8 (bytes): llm_ro_vimage of an int8 V
+ * cache — the 16K-row blocks wholly inside as R = K byte tiles (contiguous
+ * granules), the boundary rows as R = 1 byte granules (byte-strobed).  The Python
+ * twin, rowops_nodes.vimage_jobs(E = 1), prices the calls. */
+static void llm_ro_vjob8(inference_buf_t *src, unsigned stride, inference_buf_t *cache, unsigned a_g,
+                         unsigned c_g, unsigned pos, unsigned k, unsigned rows, unsigned blocks,
+                         unsigned HD, unsigned K, int *issued)
+{
+    const unsigned c = ((k / (16u * K)) * 16u + k % 16u) * HD * K + (k / 16u) % K;
+    if (*issued) kernel_wait(KERNEL_ROWOPS);
+    *issued = 1;
+    run_rowops(src, a_g + (k - pos) * stride, NULL, 0u, cache, c_g + c, NULL,
+               OPWORD_XPOSE8, HD, rows, blocks, stride, 16u * stride, 0u, K, HD * K, 1u,
+               0ull, 1u, 0u, 0u, 0xFFFFFFFFu);
+}
+
+static void llm_ro_vedge8(inference_buf_t *src, unsigned stride, inference_buf_t *cache, unsigned a_g,
+                          unsigned c_g, unsigned pos, unsigned k0, unsigned k1, unsigned HD,
+                          unsigned K, int *issued)
+{
+    const unsigned B = 16u * K;
+    unsigned k = k0;
+    while (k < k1) {
+        unsigned bend = k / B * B + B, r = k, cg;
+        if (bend > k1) bend = k1;
+        if (r % 16u) {
+            unsigned cnt = 16u - r % 16u;
+            if (cnt > bend - r) cnt = bend - r;
+            llm_ro_vjob8(src, stride, cache, a_g, c_g, pos, r, cnt, 1u, HD, K, issued);
+            r += cnt;
+        }
+        cg = (bend - r) / 16u;
+        if (cg) {
+            llm_ro_vjob8(src, stride, cache, a_g, c_g, pos, r, 16u, cg, HD, K, issued);
+            r += 16u * cg;
+        }
+        if (r < bend)
+            llm_ro_vjob8(src, stride, cache, a_g, c_g, pos, r, bend - r, 1u, HD, K, issued);
+        k = bend;
+    }
+}
+
+static void llm_ro_vimage8(inference_buf_t *src, unsigned stride, inference_buf_t *cache, unsigned pos,
+                           unsigned n, unsigned KV, unsigned C, unsigned HD, unsigned K)
+{
+    const unsigned B = 16u * K, end = pos + n, b0 = (pos + B - 1u) / B * B, b1 = end / B * B;
+    unsigned g;
+    int      issued = 0;
+    if (!n) return;
+    for (g = 0u; g < KV; g++) {
+        const unsigned a_g = g * HD, c_g = g * C * HD;
+        if (b1 > b0) {
+            if (issued) kernel_wait(KERNEL_ROWOPS);
+            issued = 1;
+            run_rowops(src, a_g + (b0 - pos) * stride, NULL, 0u, cache, c_g + b0 * HD, NULL,
+                       OPWORD_XPOSE8, HD, 16u, (b1 - b0) / B, stride, B * stride, 16u * stride, K,
+                       HD * K, B * HD, 0ull, K, 0u, 0u, 0xFFFFFFFFu);
+            llm_ro_vedge8(src, stride, cache, a_g, c_g, pos, pos, b0, HD, K, &issued);
+            llm_ro_vedge8(src, stride, cache, a_g, c_g, pos, b1, end, HD, K, &issued);
+        } else {
+            llm_ro_vedge8(src, stride, cache, a_g, c_g, pos, pos, end, HD, K, &issued);
+        }
+    }
+}
+""".replace("OPWORD_XPOSE8", f"0x{rs.opword(rs.OP_XPOSE, rs.K_I8, rs.K_I16, rs.K_I8):05X}u")
 
 
 @dataclass
@@ -1133,9 +1206,23 @@ class AttnPrepRoNode(RowOpsNode):
             if self.k16 else
             ("ks -> the K cache rows [pos, pos + n), group-major (one-row byte tiles)", self.ks, 0, None, 0,
              self.ck, co, None, x8, HD, n, KV, nk, HD, HD, 1, HD, C * HD, 1, 0, NW, False),
+        ] + (self._vimage8(pos, n) if self.K > 1 else [
             ("vs -> the V cache rows [pos, pos + n), group-major (one-row byte tiles)", self.vs, 0, None, 0,
              self.cv, co, None, x8, HD, n, KV, nk, HD, HD, 1, HD, C * HD, 1, 0, NW, False),
-        ]
+        ])
+
+    def _vimage8(self, pos, n):
+        """The int8 V image's jobs (llm_ro_vimage8 issues them; hidden), priced at an int pos / n."""
+        KV, HD, C, NW = self.KV, self.HD, self.C, NO_WINDOW
+        jobs = []
+        for a_off, c_off, rows, blocks, a_s1, a_s2, b_s1, b_s2, c_s1, c_s2, R in \
+                vimage_jobs(int(pos) if not isinstance(pos, str) else 0,
+                            int(n) if not isinstance(n, str) else self.T, HD, self.K, self.nk, E=1):
+            for g in range(KV):
+                jobs.append(("the V image (llm_ro_vimage8)", self.vs, g * HD + a_off, None, 0, self.cv,
+                             g * C * HD + c_off, None, self.op_xpose, HD, rows, blocks, a_s1, a_s2, b_s1, b_s2,
+                             c_s1, c_s2, R, 0, NW, True))
+        return jobs
 
     def kernel_calls(self, layouts: dict) -> list:
         from .perf_calls import KernelCall, merge
@@ -1187,10 +1274,11 @@ class AttnPrepRoNode(RowOpsNode):
                                    j[11], j[12], j[13], j[14], j[15], j[16], j[17], 0, j[18], 0, j[19], j[20],
                                    indent="        "))
         if self.K > 1:
+            v8 = "8" if self.i8 else ""
             lines.append("        kernel_wait(KERNEL_ROWOPS);")
             lines.append("        /* the V image: the whole 16K-row blocks as R = K tiles, the boundary rows as "
-                         "R = 1 granules (llm_ro_vimage) */")
-            lines.append(f"        llm_ro_vimage({vsrc.c_name}, {svs}u, {self.cv.c_name}, _pos, _n, {self.KV}u, "
+                         f"R = 1 granules (llm_ro_vimage{v8}) */")
+            lines.append(f"        llm_ro_vimage{v8}({vsrc.c_name}, {svs}u, {self.cv.c_name}, _pos, _n, {self.KV}u, "
                          f"{self.C}u, {self.HD}u, {self.K}u);")
         lines.append("    }")
         return "\n".join(lines)
@@ -1274,8 +1362,8 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
         from . import platform_config
         _require(platform_config.kernel_flag("rowops", "i8", False), node,
                  "int8 caches need the 8-bit row-ops unit (kernels.rowops.i8)")
-        _require(ck.dma in ("i8", None) and y.dma == "i8" and K == 1, node,
-                 "int8 caches: the K cache int8 or int16, qx int8, the V rows not interleaved")
+        _require(ck.dma in ("i8", None) and y.dma == "i8" and K in (1, 2), node,
+                 "int8 caches: the K cache int8 or int16, qx int8, the V rows not interleaved or by 2")
     else:
         _require(ck.dma is None, node, "an int8 K cache needs an int8 V cache")
     for t, w in ((q0, "q0"), (k0, "k0"), (v, "v")) + (() if i8 else ((y, "qx"),)):

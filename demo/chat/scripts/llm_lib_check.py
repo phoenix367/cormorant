@@ -15,9 +15,11 @@ of doc/plans/CHAT_PLAN.md §12):
   * greedy decode steps issued from different threads (calls serialised,
     no thread-local state) — identical to the same steps from one thread;
   * llm_truncate + re-prefill of a second turn;
-  * llm_close() (CmaFree back: at most 4 MiB below its value before the
-    open; more free is no leak — the page cache leaves the CMA area while
-    the pool is held), llm_open() again, the first result again.
+  * llm_close() (no FPGA buffer left: none of the process's mappings of
+    /dev/dri/ — the pool, the R5 ring, every XRT buffer the library maps —
+    survives it), llm_open() again, the first result again.  CmaFree is
+    reported, not checked: the page cache and the process's own memory sit
+    in free CMA pages, so its readings move by ±12 MB (CHAT_PLAN §19, §33).
 
 usage (on the board): python3 llm_lib_check.py [/root/kv260_chat/lib/libsmollm2.so [JSON]]
 JSON (llm_board.py passes it): {"prompt": ids after the sink, "turn2": ids, "context": n} of
@@ -48,6 +50,17 @@ def cma_free():
         if line.startswith("CmaFree:"):
             return int(line.split()[1])
     return -1
+
+
+def drm_maps():
+    """(count, KiB) of the process's mappings of /dev/dri/ (XRT buffers)."""
+    n = kib = 0
+    for line in open("/proc/self/maps"):
+        if "/dev/dri/" in line:
+            a, e = (int(x, 16) for x in line.split()[0].split("-"))
+            n += 1
+            kib += (e - a) // 1024
+    return n, kib
 
 
 def main():
@@ -101,6 +114,7 @@ def main():
         return 1
     c1 = cma_free()
     res["cma_used_mb"] = round((c0 - c1) / 1024, 1)
+    m1 = drm_maps()
     res["position_after_open"] = L.llm_position()
     one = prefill(PROMPT)
     L.llm_truncate(1)
@@ -136,6 +150,7 @@ def main():
     res["position_after_turn2"] = L.llm_position()
     L.llm_close()
     c2 = cma_free()
+    m2 = drm_maps()
     res["cma_free_kb"] = {"before_open": c0, "after_open": c1, "after_close": c2}
     rc = L.llm_open(None)
     c3 = cma_free()
@@ -144,8 +159,11 @@ def main():
     res["cma_free_kb"]["after_reopen"] = c3
     L.llm_close()
     res["cma_free_kb"]["after_final_close"] = cma_free()
+    m3 = drm_maps()
+    res["dri_maps"] = {"after_open": m1, "after_close": m2, "after_final_close": m3}
+    res["no_buffer_left"] = m1[0] > 0 and m2[0] == 0 and m3[0] == 0
     ok = (res["only_llm_exports"] and res["chunked_prefill_identical"] and res["threads_identical"]
-          and res["reopen_identical"] and c0 - c2 < 4096 and V > 0 and C == CONTEXT)
+          and res["reopen_identical"] and res["no_buffer_left"] and V > 0 and C == CONTEXT)
     res["ok"] = ok
     print("LLM_LIB_CHECK: " + json.dumps(res))
     return 0 if ok else 1

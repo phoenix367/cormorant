@@ -400,9 +400,10 @@ spans through the server (`tests/board_gate.py --results
 ../bert_squad/build_kv260_i8/results.json`); SmolVLM's too (step 6): one image in 1.18 s,
 38.5 tokens/s, `cma_mb` 320 in the `smolvlm` block ([SmolVLM](SMOLVLM.md#the-8-bit-configuration)).
 
-The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B's on
-2026-12-23) from the server process's XRT buffer mappings (`/dev/dri/renderD128` in
-`/proc/<pid>/maps`) with each model loaded, are 41 % smaller than the int16 ones ([below](#several-models-on-one-fpga)):
+The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B's
+2048-position library's on 2026-12-24) from the server process's XRT buffer mappings
+(`/dev/dri/renderD128` in `/proc/<pid>/maps`) with each model loaded, are 41 % smaller than
+the int16 ones ([below](#several-models-on-one-fpga)):
 
 | Backend | Pool | `cma_mb` |
 |---|---:|---:|
@@ -414,7 +415,7 @@ The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B
 | `bert-squad` | 135.6 MiB | 158 |
 | `piper-lessac-medium` | 40.7 MiB | 55 |
 | `moonshine-base` | 111.0 MiB | 140 |
-| `qwen3-0.6b` | 764.2 MiB | 818 |
+| `qwen3-0.6b` | 854.7 MiB | 912 |
 
 - **Beside each pool** a library maps the R5 command ring (1 MiB) and a 4 KiB buffer;
   SmolVLM also maps its image-patch input (1.5 MiB).  The pools equal the generated
@@ -431,13 +432,15 @@ The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B
   startup; SmolVLM's first request evicted SmolLM2-360M, and Gemma then loaded beside the
   other six (2026-12-21).  With BERT's 158 SmolVLM loads at startup too: seven models, 74 MB
   of CmaFree left (2026-12-22); Gemma loads on its first request.
-- **Qwen3-0.6B runs alone**
+- **Qwen3-0.6B leaves room for the three smallest models**
   ([CHAT_PLAN §33](../../../doc/plans/CHAT_PLAN.md#33-qwen3-06b-on-the-8-bit-configuration-2026-12-23)).
-  Its pool is one contiguous buffer of more than half the CMA, which the other models' buffers
-  leave in pieces: its first request evicted SmolLM2-360M, Moonshine and SmolLM2-135M
-  (CmaFree about 860 MB), its `inference_init` still failed, and the retry unloaded the
-  other four and loaded it alone in 66 s (a cold read of its 953 MB of weights).  A request
-  for another model evicts it again.
+  Its pool is one contiguous buffer of more than half the CMA.  With its 2048-position
+  library (`cma_mb` 912) its first request evicts SmolLM2-360M, Moonshine, SmolLM2-135M and
+  BERT, and it loads beside SmolVLM, Piper and stories15M in 67 s, a cold read of its
+  962 MiB of weights (three loads, 2026-12-23 and 24; 67 MB of CmaFree left).  The
+  1024-position library's first load had evicted three models, failed in `inference_init`
+  all the same (the other buffers left the CMA in pieces) and loaded alone on the retry.  An
+  evicted model loads again on its next request, evicting the least recently used ones.
 - **Measuring a pool.**  A difference of CmaFree readings does not measure one: the
   processes' own memory can sit in free CMA pages until a buffer needs them.
 

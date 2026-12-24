@@ -287,7 +287,13 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
     P_g rows h'*T .. +T at the runtime row stride keys = roundup(pos + n, Q);
     row t valid over keys j < min(keys, pos + 1 + t) — or, ``causal`` = 0, every
     row over j < min(keys, pos + n) (smx_mask valid0 = pos + n, period 0); with
-    ``prefix_lm`` (causal = 2) every row over j < pos + n - 1 (at least 1)."""
+    ``prefix_lm`` (causal = 2) every row over j < pos + n - 1 (at least 1).
+
+    A cache of more rows than the unit's column mode takes (C > smx.MAX_KEYS:
+    Qwen3's 2048 positions, doc/plans/CHAT_PLAN.md §33): at keys <= MAX_KEYS the
+    calls as above, beyond them the same integer specification on the A53
+    (``llm_smx_unit_cols``, SMX_UNIT_C) — the R5's batch flushed first, no Start,
+    so the lane's next kernel_wait() returns at once (kernel_skip)."""
     # a runtime key count (as LlmAttnConvNode's): the timing / calibration price
     # its calls at keys_of(sn) keys, kernel_calls(layouts, keys=...)
     static: ClassVar[bool] = False
@@ -308,8 +314,6 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
         """``host``: the LlmAttnSoftmaxNode the attribute vsmx = 1 replaces."""
         _require(enabled(), node, "vsmx = 1 needs VectorOPKernel's softmax unit "
                                   "(kernels.vectorop.softmax, AXI_VECTOROP_SOFTMAX)")
-        _require(host.C <= smx.MAX_KEYS, node, f"{host.C} cache rows (the unit takes "
-                                              f"{smx.MAX_KEYS} keys)")
         _require(host.T % COL_BLOCK == 0, node, f"{host.T} query rows: the unit takes blocks of "
                                                 f"{COL_BLOCK}")
         _require(host.Q % 8 == 0 and host.C < 1 << 16, node, "key quantum / cache rows")
@@ -337,11 +341,20 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
                                                            self.cm[h], cs, fp)
         return P
 
+    @property
+    def skips_start(self) -> bool:
+        """Beyond the unit's keys the node runs on the A53 without a Start
+        (CodeGenerator: kernel_skip / kernel_wait)."""
+        return self.C > smx.MAX_KEYS
+
     def kernel_calls(self, layouts: dict, keys: int = None) -> list:  # noqa: ARG002
-        """The G calls emit_call() issues at ``keys`` keys (default C, the most
-        a call reads)."""
+        """The G calls emit_call() issues at ``keys`` keys (default the most a
+        call reads: C, at most the unit's MAX_KEYS); none beyond MAX_KEYS (the
+        A53's)."""
         from .perf_calls import KernelCall
-        keys = self.C if keys is None else int(keys)
+        keys = min(self.C, smx.MAX_KEYS) if keys is None else int(keys)
+        if keys > smx.MAX_KEYS:
+            return []
         return [KernelCall.of("VectorOPKernel", op=OP_SOFTMAX_T, size=keys, outer=self.T,
                               a_inc=self.G * self.T, b_inc=keys, act=0)] * self.G
 
@@ -371,12 +384,34 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
                   "        const unsigned _mask = _valid > 1u ? _valid - 1u : 1u;"
                   if self.prefix_lm else
                   "        const unsigned _mask = llm_keys_valid(_pos, " + n + f", {self.T}u, {self.C}u);")]
+        ind = "        "
+        if self.skips_start:
+            lines.append(f"        if (_keys <= {smx.MAX_KEYS}u) {{")
+            ind = "            "
         for h in range(self.G):
             if h:
-                lines.append("        kernel_wait(KERNEL_VECTOROP);")
+                lines.append(f"{ind}kernel_wait(KERNEL_VECTOROP);")
             lines.append(self.call(s, h * self.T, self.output.c_name, f"{h * self.T}u * _keys",
                                    "_keys", OP_SOFTMAX_T, self.T, self.G * self.T, "_keys",
-                                   self.cm[h], self.cfg[h], "_mask", indent="        "))
+                                   self.cm[h], self.cfg[h], "_mask", indent=ind))
+        if self.skips_start:
+            P = self.output.c_name
+            lines += [
+                "        } else {",
+                f"            /* beyond the unit's {smx.MAX_KEYS} keys: its integer specification on the A53 —",
+                "             * the scores after the R5's batch, no Start on the lane (kernel_skip) */",
+                "            const int16_t *_s;",
+                "            int16_t       *_p;",
+                "            INFERENCE_RPU_FLUSH();",
+                f"            inference_buf_sync_from_device({s});",
+                f"            _s = (const int16_t *)inference_buf_ptr({s});",
+                f"            _p = (int16_t *)inference_buf_ptr({P});"]
+            for h in range(self.G):
+                lines.append(f"            llm_smx_unit_cols(_s, {self.G * self.T}u, {h * self.T}u, {self.T}u, "
+                             f"_keys, _mask, {self.cm[h]}u, 0x{self.cfg[h]:04X}u, _p + (size_t){h * self.T}u * _keys);")
+            lines += [f"            inference_buf_sync_to_device({P});",
+                      "            kernel_skip(KERNEL_VECTOROP);",
+                      "        }"]
         lines.append("    }")
         return "\n".join(lines)
 
@@ -455,7 +490,101 @@ def vsmx_attr(node) -> bool:
     return int(_attrs(node).get("vsmx", 0)) != 0
 
 
+# ------------------------------------------------------------------ #
+# The unit's specification on the A53 (LlmAttnSoftmaxVopNode beyond     #
+# MAX_KEYS keys)                                                        #
+# ------------------------------------------------------------------ #
+
+SMX_UNIT_C = r"""
+/* ---- The attention softmax beyond VectorOPKernel's softmax unit, whose column mode
+ * takes 1024 keys (src/smx_nodes.py LlmAttnSoftmaxVopNode): the unit's integer
+ * specification (src/vectorop_smx.py softmax_cols) on the A53, bit for bit.  s
+ * [keys][ld] raw int16 scores (keys-major); the T query columns c0 .. c0 + T - 1 ->
+ * the rows P [T][keys]; query t over the keys j < min(keys, valid0 + (period ? t %
+ * period : 0)) (the smx_mask fields), P_j = 0 beyond.  Work items are blocks of 32
+ * query columns (one 64-byte line of a score row), split over the host threads; each
+ * keeps its block query-major on its stack (X: 32 x (keys + 8) int16, 132 KiB at 2048
+ * keys). */
+#define LLM_SMXU_CB 32u
+SMX_TAB_LITERAL
+typedef struct {
+    const int16_t *s;
+    int16_t       *P;
+    unsigned       ld, c0, T, keys, valid0, period, cm, cs, fp;
+} llm_smxu_arg_t;
+
+static void llm_smxu_range(void *arg, unsigned b, unsigned e)
+{
+    const llm_smxu_arg_t *a = (const llm_smxu_arg_t *)arg;
+    const unsigned sh = 40u - a->fp, cm = a->cm, cs = a->cs, keys = a->keys, ld = a->ld;
+    const unsigned kp = keys + 8u;                 /* X's row pitch: apart in the cache sets */
+    const uint64_t half = 1ull << (sh - 1u);
+    int16_t  X[(size_t)LLM_SMXU_CB * (keys + 8u)]; /* the block's scores, query-major */
+    uint32_t E[keys];                              /* one query's e */
+    unsigned blk;
+    for (blk = b; blk < e; blk++) {
+        const unsigned t0 = blk * LLM_SMXU_CB;
+        const unsigned nt = a->T - t0 < LLM_SMXU_CB ? a->T - t0 : LLM_SMXU_CB;
+        const int16_t *s0 = a->s + a->c0 + t0;
+        unsigned i, j;
+        /* the block's 64-byte piece of every score row, transposed: the passes below then
+         * run along one query's keys (2.3x faster on the A53 than three passes over the
+         * keys-major rows) */
+        for (j = 0u; j < keys; j++) {
+            const int16_t *r = s0 + (size_t)j * ld;
+            __builtin_prefetch(r + 8u * ld);
+            for (i = 0u; i < nt; i++)
+                X[(size_t)i * kp + j] = r[i];
+        }
+        for (i = 0u; i < nt; i++) {
+            const unsigned vi = a->valid0 + (a->period ? (t0 + i) % a->period : 0u);
+            const unsigned v = vi < keys ? vi : keys;
+            const int16_t *x = X + (size_t)i * kp;
+            int16_t *Pi = a->P + (size_t)(t0 + i) * keys;
+            int32_t m = INT32_MIN;
+            uint64_t S = 0u, R;
+            for (j = 0u; j < v; j++)
+                m = x[j] > m ? x[j] : m;
+            /* e = TAB[y & 4095] >> min(y >> 12, 63): 0 from y >> 12 = 32 on (TAB < 2^32) */
+            for (j = 0u; j < v; j++) {
+                const uint64_t y = ((uint64_t)(uint32_t)(m - x[j]) * cm) >> cs;
+                const uint32_t ej = y < (32u << 12) ? llm_smxu_tab[y & 4095u] >> (unsigned)(y >> 12) : 0u;
+                E[j] = ej;
+                S += ej;
+            }
+            R = S ? (1ull << 40) / S : 0u;
+            for (j = 0u; j < v; j++) {
+                const uint64_t p = ((uint64_t)E[j] * R + half) >> sh;
+                Pi[j] = (int16_t)(p > 32767u ? 32767u : p);
+            }
+            if (v < keys)
+                memset(Pi + v, 0, (size_t)(keys - v) * sizeof(int16_t));
+        }
+    }
+}
+
+static void llm_smx_unit_cols(const int16_t *s, unsigned ld, unsigned c0, unsigned T, unsigned keys,
+                              unsigned mask, unsigned cm, unsigned cfg, int16_t *P)
+{
+    llm_smxu_arg_t a;
+    a.s = s; a.P = P; a.ld = ld; a.c0 = c0; a.T = T; a.keys = keys;
+    a.valid0 = mask & 0xFFFFu; a.period = mask >> 16;
+    a.cm = cm; a.cs = cfg & 63u; a.fp = (cfg >> 8) & 31u;
+    host_parallel(llm_smxu_range, &a, (T + LLM_SMXU_CB - 1u) / LLM_SMXU_CB, 1u, 1u);
+}
+"""
+
+
+def smx_unit_c_helpers() -> str:
+    """SMX_UNIT_C with its exponential table (the host-ops section of a project with a
+    node whose skips_start is true)."""
+    t = [int(v) for v in smx.TAB]
+    rows = ",\n".join("    " + ", ".join(f"{v}u" for v in t[i:i + 12]) for i in range(0, len(t), 12))
+    return SMX_UNIT_C.replace("SMX_TAB_LITERAL",
+                              f"static const uint32_t llm_smxu_tab[{len(t)}] = {{\n{rows}\n}};")
+
+
 __all__ = ("OP_SOFTMAX", "OP_SOFTMAX_T", "COL_BLOCK", "enabled", "cfg_reg", "mask_reg", "regs",
            "SmxVopNode", "SoftmaxVopNode", "VitAttnSoftmaxVopNode", "LlmAttnSoftmaxVopNode",
-           "TtsAttnSoftmaxVopNode",
+           "TtsAttnSoftmaxVopNode", "SMX_UNIT_C", "smx_unit_c_helpers",
            "softmax_ineligible", "from_onnx_softmax", "vsmx_attr")

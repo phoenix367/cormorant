@@ -146,8 +146,8 @@ start or `/thinking on` in the REPL (the request's
 `chat_template_kwargs`, [API](API.md)).  The reasoning, between `<think>`
 and `</think>`, is printed dimmed; only the answer after it goes back into
 the conversation and is read aloud.  The reasoning often runs to several
-hundred tokens of the model's 1024-token context, so it suits single
-questions; a reply that ends with `finish length` ran out of context.
+hundred tokens of the model's 2048-token context, a few turns' worth; a
+reply that ends with `finish length` ran out of context.
 
 ### Reading answers aloud
 

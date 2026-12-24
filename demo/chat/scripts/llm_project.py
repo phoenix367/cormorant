@@ -160,8 +160,20 @@ BUCKETS = (16, 64, 256)                 # prefill entries (rows per call)
 
 def context(assets: Optional[str] = None) -> int:
     """The library's context: CONTEXT, or a shorter max_position_embeddings
-    (stories15m: 256; llm_model.Profile)."""
-    return llm_model.Profile(assets or default_assets()).ctx
+    (stories15m: 256; llm_model.Profile), or the manifest's models.<name>.context
+    (Qwen3-0.6B on the 8-bit platform: 2048, doc/plans/CHAT_PLAN.md §33), at most
+    max_position_embeddings."""
+    assets = assets or default_assets()
+    try:
+        with open(MANIFEST) as f:
+            spec = json.load(f)["models"].get(llm_model.model_name(assets), {})
+    except (OSError, KeyError, ValueError):
+        spec = {}
+    if not spec.get("context"):
+        return llm_model.Profile(assets).ctx
+    with open(os.path.join(assets, "config.json")) as f:
+        mp = int(json.load(f).get("max_position_embeddings") or spec["context"])
+    return min(int(spec["context"]), mp)
 
 
 def gate_prompts(assets: Optional[str] = None) -> Tuple[str, str]:
@@ -171,7 +183,8 @@ def gate_prompts(assets: Optional[str] = None) -> Tuple[str, str]:
     assets = assets or default_assets()
     if llm_model.Profile(assets).chat:
         # a model with a sliding window: a prompt beyond it too (study.WINDOW_PROMPTS)
-        return "factual,summarise,multi-turn" + (",long-summary" if windowed(assets) else ""), "factual"
+        return ("factual,summarise,multi-turn" + (",long-summary" if windowed(assets) else "")
+                + (",long-context" if context(assets) > CONTEXT else "")), "factual"
     return "dragon,long,dialogue", "dragon"
 
 

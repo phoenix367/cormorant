@@ -314,6 +314,95 @@ class TestQwen3K16(unittest.TestCase):
                 self.assertIn("test_inference PASSED", out)
 
 
+class TestQwen3LongContext(TestQwen3K16):
+    """A context beyond ConvKernel8's in_ch (1024) and out_ch (1280) and the softmax unit's
+    1024 keys (Qwen3-0.6B's 2048, CHAT_PLAN §33): the V cache interleaved by 2 (P.V a 1 x 2
+    kernel, the row-ops unit's byte TRANSPOSEs), q.K^T in key ranges of 1280, a prefill's
+    softmax beyond 1024 keys on the A53 (the unit's specification, kernel_skip) — a session
+    crossing every bound equals the study, and the C of the entries the simulation."""
+    CTX = 1536
+
+    def _fe(self, **kw):
+        return self.G.frontend(self.CFG, self.W, self.formats, ctx=self.CTX, decode_attn="fpga", vsmx=True,
+                               rowops=True, drope=True, i8=True, **kw)
+
+    def test_graphs(self):
+        from src.attn8 import LlmAttnPV8Node, LlmAttnScores8Node
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.rowops_nodes import AttnPrepRoNode
+        from src.smx_nodes import LlmAttnSoftmaxVopNode
+        fe = self._fe()
+        self.assertEqual(fe.pv_kw, 2)
+        g = OnnxGraph(fe.entry("prefill", 16), fuse_act=True, s2d_stem=True)
+        sc = [sn for sn in g.nodes if isinstance(sn, LlmAttnScores8Node)]
+        pv = [sn for sn in g.nodes if isinstance(sn, LlmAttnPV8Node)]
+        self.assertTrue(sc and all(sn.R == 1280 and sn.C == self.CTX for sn in sc))
+        self.assertTrue(pv and all(sn.kw == 2 and sn.Q == 32 for sn in pv))
+        self.assertTrue(all(sn.K == 2 for sn in g.nodes if isinstance(sn, AttnPrepRoNode)))
+        self.assertTrue(all(sn.skips_start for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode)))
+        # the calls: two key ranges beyond 1280 keys, none on the unit beyond 1024
+        self.assertEqual(len(sc[0].kernel_calls({}, keys=1536)), 2)
+        self.assertEqual(len(sc[0].kernel_calls({}, keys=1280)), 1)
+        sm = next(sn for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode))
+        self.assertEqual(sm.kernel_calls({}, keys=1056), [])
+        self.assertEqual(pv[0].kernel_calls({}, keys=1536)[0].fields["in_ch"], 768)
+        src = CodeGenerator(g, model_path="prefill").generate_source()
+        for s in ("kernel_skip(KERNEL_VECTOROP)", "llm_smx_unit_cols(", "llm_ro_vimage8(",
+                  "_state_scatter8k(", "_k0 += 1280u", "_keys / 2u"):
+            self.assertIn(s, src)
+
+    def test_session_matches_study(self):
+        import test_llama as TL
+        from src.codegen import CodeGenerator
+        G = self.G
+        kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
+        kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
+        cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(self._fe(), kinds).items()}
+        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY)
+        rng = np.random.default_rng(107)
+        prompt = rng.integers(2, 256, 1330)          # prefills at positions up to 1331 (42 keys calls)
+        toks = [int(t) for t in rng.integers(2, 256, 4)]
+        ses = TL.Session(cgs, list(BUCKETS))
+        seq = TL.study.Seq(sc, self.CTX)
+        a = [ses.prefill(list(prompt[:1000]))] + [ses.prefill(list(prompt[1000:]))]
+        a += [ses.decode(t) for t in toks]
+        b = [sm.forward([seq], [np.concatenate([[1], prompt[:1000]])])[0][-1]]
+        b += [sm.forward([seq], [prompt[1000:]])[0][-1]]
+        b += [sm.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
+        for i, (x, y) in enumerate(zip(a, b, strict=True)):
+            np.testing.assert_array_equal(x, y, err_msg=f"call {i}")
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulated_runs_match_simulation(self):
+        """The entries' C at position 1300 (the harness's pos, test_fill): a prefill of 15 rows
+        with its logits over 1344 keys (two q.K^T ranges, the softmax on the A53, P.V a 1 x 2 kernel, the V
+        image's byte TRANSPOSEs at an unaligned position) and a decode step, against the
+        simulation."""
+        import json
+
+        import onnx
+
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.numeric import METADATA_KEY
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with tempfile.TemporaryDirectory() as td, self.subTest(kind=kind):
+                m = self._fe().entry(kind, T, with_head=True)          # the prefill's logits checked too
+                p = next(p for p in m.metadata_props if p.key == METADATA_KEY)
+                meta = json.loads(p.value)
+                pos = next(k for k, v in meta["test_fill"].items() if v == 3)
+                meta["test_fill"][pos] = 1300
+                p.value = json.dumps(meta)
+                path = os.path.join(td, f"{kind}.onnx")
+                onnx.save(m, path)
+                cg = CodeGenerator(OnnxGraph(path), model_path=path)
+                rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+                self.assertEqual(rc, 0, out[-3000:])
+                self.assertEqual(host_emu.failures(out), [])
+                self.assertIn("test_inference PASSED", out)
+
+
 class TestLlama8Refused(_Tiny, unittest.TestCase):
     """The frontend's i8 needs the FPGA attention with its prep on the unit; outside the
     8-bit platform its graphs are refused."""
@@ -334,7 +423,7 @@ class TestLlama8Refused(_Tiny, unittest.TestCase):
 if ON_I8:
     del TestLlama8Refused
 else:
-    del TestLlama8, TestLlama8HostPrep, TestQwen3K16
+    del TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -345,7 +434,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("10 passed", r.stdout)
+        self.assertIn("13 passed", r.stdout)
 
 
 if __name__ == "__main__":

@@ -228,11 +228,12 @@ $PY demo/chat/scripts/llm_board.py --project demo/chat/build/llm_project_$T \
   `[factual] logits bit-exact 33/33, greedy tokens == study emulation` for
   all 4 entries (`factual`, `factual/turn2`, `summarise`, `multi-turn`);
   `re-open: {… identical: true}`; `lib check (ctypes)`: `only_llm_exports`,
-  `chunked_prefill_identical`, `threads_identical`, `reopen_identical` true,
-  `vocab` = V, `context` 1024; last line `BOARD GATE: logits bit-exact`.
-  lib check's `"ok": false` from the `abs(CmaFree after close − before open)
-  < 4 MB` rule alone is page cache (missed by 0.4–10 MB in §19 / §20 / §23),
-  not a leak.
+  `chunked_prefill_identical`, `threads_identical`, `reopen_identical`,
+  `no_buffer_left` true, `vocab` = V, `context` the model's (1024; Qwen3
+  2048); last line `BOARD GATE: logits bit-exact`.  `no_buffer_left`: no
+  `/dev/dri` mapping survives `llm_close` — the leak rule since CHAT_PLAN
+  §33; CmaFree is only reported (page cache and process memory move it by
+  ±12 MB).
 - Numbers for the write-up: `decode … ms/token`, `prefill 16/64/256`,
   `llm_open … ms, CmaFree A -> B kB (C MB)` — cold when the weights are not
   in the page cache (after a reboot or the drop above: 360M 58.8 s, 135M

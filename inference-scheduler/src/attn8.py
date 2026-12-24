@@ -79,6 +79,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
     k8:    bool = True                                               # False: the K cache int16 (fmt b5)
     x16:   bool = False                                              # the q image int16 (W8A16)
     kexp:  int = 0                    # the cache's exponent: k8_exp, or 0 (raw integers: a static encoder's)
+    R:     int = 0                    # keys a call (ConvKernel8's out_ch); 0 or C: one call
 
     @classmethod
     def from_onnx_node(cls, node, tensors, index, align_elems, ctx: HostContext):
@@ -130,11 +131,16 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                  f"{CONV_SHIFT_MAX}], at most 7 apart in a group (the δ plane)")
         M = G * T
         from ._conv_hw_config import CONV_MAX_ACC_PERSIST_ENTRIES, CONV_MAX_IN_CH, CONV_MAX_OUT_CH
-        _require(C <= CONV_MAX_OUT_CH and HD <= CONV_MAX_IN_CH, node, "beyond ConvKernel8's bounds")
-        oh, ow, est = LlmAttnConvNode._plan("qk", T, G, HD, C, 1, M, -(-C // 16) * 16,
+        _require(HD <= CONV_MAX_IN_CH, node, "beyond ConvKernel8's bounds")
+        # out_ch = keys: a cache beyond ConvKernel8's out_ch is read in ranges of R keys (runtime
+        # keys only; Qwen3's 2048 positions, doc/plans/CHAT_PLAN.md §33), each a call
+        R = C if C <= CONV_MAX_OUT_CH else CONV_MAX_OUT_CH // Q * Q
+        _require(R >= Q and (C <= CONV_MAX_OUT_CH or not static), node,
+                 f"beyond ConvKernel8's bounds (out_ch {CONV_MAX_OUT_CH}: static keys {C})")
+        oh, ow, est = LlmAttnConvNode._plan("qk", T, G, HD, C, 1, M, -(-R // 16) * 16,
                                             CONV_MAX_ACC_PERSIST_ENTRIES, Q, static)
         delta = np.repeat(sh - S, T)                                  # pixel p = h' T + t
-        rec = _const(tensors, f"{y.onnx_name}__att8_p", records(np.zeros(C, np.int64), np.full(C, S)))
+        rec = _const(tensors, f"{y.onnx_name}__att8_p", records(np.zeros(R, np.int64), np.full(R, S)))
         dpl = []
         if not x16:
             nb = -(-HD // 32)
@@ -144,7 +150,8 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                    + [rec] + dpl, output=y, index=index, align_elems=align_elems, kind="qk", group=g, T=T, H=H,
                    KV=KV, HD=HD, C=C, kw=1, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est,
                    static=static, has_n=n is not None, S=S, delta=delta, fk8=fk8, x16=x16, kexp=kexp,
-                   k8=not k16, fmt8=(FMT_X16 if x16 else FMT_X_BLOCKED) | FMT_Y16 | (FMT_W16 if k16 else 0))
+                   k8=not k16, fmt8=(FMT_X16 if x16 else FMT_X_BLOCKED) | FMT_Y16 | (FMT_W16 if k16 else 0),
+                   R=R)
 
     def emit_comment(self) -> str:
         x = (f"qx int16 (shift {self.S})" if self.x16 else
@@ -152,8 +159,18 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         return (f"    /* [{self.index}] {self.onnx_node.op_type}({self.inputs[0].onnx_name}, "
                 f"{self.inputs[1].onnx_name}) -> {self.output.onnx_name}  q.K^T group {self.group} on "
                 f"ConvKernel8: weight = the K cache rows ({'int8' if self.k8 else 'int16, fmt b5'}), x = {x}, "
-                f"out_ch = keys, "
-                f"out {self.out_h}x{self.out_w}; {_keys_note(self)} */")
+                f"out_ch = keys"
+                + (f" ({self.R} a call)" if 0 < self.R < self.C else "")
+                + f", out {self.out_h}x{self.out_w}; {_keys_note(self)} */")
+
+    def kernel_calls(self, layouts: dict, keys: int = None) -> list:
+        """One call per range of R keys (the last one partial)."""
+        keys = self.C if (self.static or keys is None) else int(keys)
+        R = self.R or self.C
+        calls = []
+        for k0 in range(0, keys, R):
+            calls += super().kernel_calls(layouts, keys=min(R, keys - k0))
+        return calls
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         kc, qx = self.inputs[:2]
@@ -161,6 +178,23 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         dpl = "NULL" if self.x16 else self.inputs[-1].c_name
         xo = self.group * self.HD * self.G * self.T * (2 if self.x16 else 1)   # bytes
         wo = self.group * self.C * self.HD * (1 if self.k8 else 2)                # bytes
+        if 0 < self.R < self.C:                 # ranges of R keys: weight rows, score rows
+            wb, yb = self.HD * (1 if self.k8 else 2), self.G * self.T * 2
+            return "\n".join([
+                "    {",
+                _keys_line(self),
+                "        unsigned _k0;",
+                f"        for (_k0 = 0u; _k0 < _keys; _k0 += {self.R}u) {{   /* ConvKernel8's out_ch: "
+                f"{self.R} keys a call */",
+                "            if (_k0) kernel_wait(KERNEL_CONV);",
+                f"            run_conv8_at({qx.c_name}, {xo}u, {kc.c_name}, {wo}u + _k0 * {wb}u, {rec.c_name},"
+                f" {self.output.c_name}, _k0 * {yb}u, {dpl},",
+                f"                         1u, {self.HD}u, {self.out_h}u, {self.out_w}u,"
+                f" _keys - _k0 < {self.R}u ? _keys - _k0 : {self.R}u, {self.out_h}u, {self.out_w}u,",
+                f"                         1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, 0u, 0u, 0u);",
+                "        }",
+                "    }",
+            ])
         return "\n".join([
             "    {",
             _keys_line(self),
@@ -217,12 +251,16 @@ class LlmAttnPV8Node(LlmAttnConvNode):
         T = p.numel // (G * C)
         Q = int(a.get("key_quantum", KEY_QUANTUM))
         from ._conv_hw_config import CONV_MAX_ACC_PERSIST_ENTRIES, CONV_MAX_IN_CH, CONV_MAX_OUT_CH
-        _require(C % Q == 0 and Q % 16 == 0 and C <= CONV_MAX_IN_CH, node,
-                 f"cache rows {C} % key_quantum {Q} (a multiple of 16: P's rows are the conv "
-                 f"weights' rows), at most {CONV_MAX_IN_CH} (ConvKernel8's in_ch)")
+        kw = int(vc.group_kw)                   # the V cache's interleave: a 1 x kw kernel of P
+        _require(C % Q == 0 and Q % (16 * kw) == 0 and C // kw <= CONV_MAX_IN_CH, node,
+                 f"cache rows {C} % key_quantum {Q} (a multiple of 16 x the V cache's interleave "
+                 f"{kw}: P's rows are the conv weights' rows), at most {CONV_MAX_IN_CH} x {kw} "
+                 f"(ConvKernel8's in_ch)")
         _require(G * T <= CONV_MAX_OUT_CH, node, f"P rows {G * T} beyond ConvKernel8's out_ch")
-        _require(vc.is_state and vc.dma == "i8" and vc.group_layout == (KV, HD) and vc.group_kw == 1, node,
-                 "cache_v: an int8 DMA state stored group-major, rows not interleaved")
+        _require(vc.is_state and vc.dma == "i8" and vc.group_layout == (KV, HD) and kw in (1, 2)
+                 and (kw == 1 or not static), node,
+                 "cache_v: an int8 DMA state stored group-major, rows not interleaved or (runtime keys) "
+                 "interleaved by 2 (a 1 x 2 kernel: 2 x 16 keys a channel tile)")
         _require(p.dma is None and not p.is_host and list(p.shape) == [G * T, C], node,
                  f"P: an int16 DMA tensor [{G * T}][{C}]")
         _require(y.dma is None and not y.is_host and list(y.shape) == [G * T, HD], node,
@@ -237,32 +275,36 @@ class LlmAttnPV8Node(LlmAttnConvNode):
         _require(0 <= shift <= CONV_SHIFT_MAX, node, f"the output shift p_exp + v8_exp + 7 - o_exp = {shift}: "
                                                      f"outside [0, {CONV_SHIFT_MAX}]")
         M = G * T
-        oh, ow, est = LlmAttnConvNode._plan("pv", T, G, HD, C, 1, HD, -(-M // 16) * 16,
+        oh, ow, est = LlmAttnConvNode._plan("pv", T, G, HD, C, kw, HD, -(-M // 16) * 16,
                                             CONV_MAX_ACC_PERSIST_ENTRIES, Q, static)
         rec = _const(tensors, f"{y.onnx_name}__att8_p", records(np.zeros(M, np.int64), np.full(M, shift)))
         return cls(onnx_node=node, inputs=[p, vc] + ([] if static else [pos] + ([n] if n is not None else []))
                    + [rec], output=y, index=index, align_elems=align_elems, kind="pv", group=g, T=T, H=H, KV=KV,
-                   HD=HD, C=C, kw=1, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est, static=static,
+                   HD=HD, C=C, kw=kw, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est, static=static,
                    has_n=n is not None, fp=fp, fv8=fv8, fo=fo, shift=shift, vexp=vexp)
 
     def emit_comment(self) -> str:
         return (f"    /* [{self.index}] {self.onnx_node.op_type}({self.inputs[0].onnx_name}, "
                 f"{self.inputs[1].onnx_name}) -> {self.output.onnx_name}  P.V group {self.group} on "
-                f"ConvKernel8: weight = P rows (int16), x = the V cache rows (int8), out_ch = "
-                f"{self.G * self.T}, out {self.out_h}x{self.out_w}, shift {self.shift}; {_keys_note(self)} */")
+                f"ConvKernel8: weight = P rows (int16), x = the V cache rows (int8"
+                + (f", interleaved by {self.kw}: in_ch = keys / {self.kw}, 1 x {self.kw}" if self.kw > 1 else "")
+                + f"), out_ch = {self.G * self.T}, out {self.out_h}x{self.out_w}, shift {self.shift}; "
+                f"{_keys_note(self)} */")
 
     def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
         p, vc = self.inputs[:2]
         rec = self.inputs[-1]
         pat = ", ".join(f"{v}u" for v in (self.y_pat or (0, 0, 0)))
+        kw = self.kw
+        in_ch = "_keys" if kw == 1 else f"_keys / {kw}u"
         return "\n".join([
             "    {",
             _keys_line(self),
             f"        run_conv8_at({vc.c_name}, {self.group * self.C * self.HD}u, {p.c_name}, 0u, {rec.c_name},"
             f" {self.output.c_name}, 0u, NULL,",
-            f"                     1u, _keys, {self.out_h}u, {self.out_w}u, {self.G * self.T}u, {self.out_h}u,"
-            f" {self.out_w}u,",
-            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, {pat});",
+            f"                     1u, {in_ch}, {self.out_h}u, {kw * self.out_w}u, {self.G * self.T}u,"
+            f" {self.out_h}u, {self.out_w}u,",
+            f"                     1u, {kw}u, 1u, {kw}u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, {pat});",
             "    }",
         ])
 

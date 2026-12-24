@@ -58,6 +58,25 @@ static void _state_scatter8(int8_t *dst, const int8_t *init, unsigned rows,
 }
 """
 
+# ... its rows interleaved by K (the V cache of an 8-bit library beyond ConvKernel8's
+# in_ch: src/llama.py pv_kw 2, doc/plans/CHAT_PLAN.md §33), emitted only there.
+_STATE_SCATTER8K_C = """/* A group-major int8 state [G][R][D] from its logical initial image [rows][G*D];
+ * K > 1: each group's rows interleaved as a 1 x K conv input image, row r, byte d at
+ * ((r / 16K) * 16 + r % 16) * D*K + d*K + (r / 16) % K. */
+static void _state_scatter8k(int8_t *dst, const int8_t *init, unsigned rows,
+                             unsigned R, unsigned G, unsigned D, unsigned K)
+{
+    unsigned r, g, d;
+    for (r = 0u; r < rows; r++)
+        for (g = 0u; g < G; g++) {
+            int8_t *o = dst + (size_t)g * R * D
+                      + ((size_t)(r / (16u * K)) * 16u + r % 16u) * D * K + (r / 16u) % K;
+            for (d = 0u; d < D; d++)
+                o[(size_t)d * K] = init[((size_t)r * G + g) * D + d];
+        }
+}
+"""
+
 
 
 def _run_conv8_at_helper(cv_var: str) -> str:
@@ -397,6 +416,9 @@ class _SourceMixin:
             parts.append(vla_c_helpers())
         if "vj" in used:
             parts.append(vj_c_helpers())
+        if any(getattr(sn, "skips_start", False) for sn in self._graph.nodes):
+            from ..smx_nodes import smx_unit_c_helpers
+            parts.append(smx_unit_c_helpers())
         consts = []
         for sn in host:
             consts.extend(sn.c_file_consts(self._dtype))
@@ -680,7 +702,9 @@ class _SourceMixin:
             # (the compact init loop references it for every group-major state)
             if any(t.group_layout for t in states):
                 lines.append(_STATE_SCATTER_C)
-            if any(t.group_layout and t.dma == "i8" for t in states):
+            if any(t.group_layout and t.dma == "i8" and t.group_kw > 1 for t in states):
+                lines.append(_STATE_SCATTER8K_C)
+            elif any(t.group_layout and t.dma == "i8" for t in states):
                 lines.append(_STATE_SCATTER8_C)
 
         n = self._host_stage_elems if self._host_nodes else 0
@@ -713,8 +737,6 @@ class _SourceMixin:
             n = -(-n // row) * row
         if t.dma == "f32":
             raise SchedulerError(f"state '{t.onnx_name}': a float32 DMA state starts at zero")
-        if t.dma == "i8" and t.group_kw != 1:
-            raise SchedulerError(f"state '{t.onnx_name}': an int8 state's rows are not interleaved")
         if t.dma == "i8":                         # int8 bytes at the state's exponents
             raw = np.clip(np.rint(v[:n] * 2.0 ** t.exp_full(self._dtype.frac_bits).reshape(-1)[:n]),
                           -128, 127).astype(np.int64)
@@ -775,6 +797,7 @@ class _SourceMixin:
                 "#endif\n")
 
         enum_lines = ["/* kernel_id_t: include/inference.h */"]
+        skips = any(getattr(sn, "skips_start", False) for sn in self._graph.nodes)
 
         case_lines = []
         for kd in active:
@@ -823,6 +846,12 @@ class _SourceMixin:
             " * It is declared __weak so a deployment can still replace it at link time.\n"
             " */\n"
             + "\n".join(enum_lines) + "\n\n"
+            + ("/* A node that did its work without a Start (LlmAttnSoftmaxVopNode beyond the\n"
+               " * softmax unit's keys, src/smx_nodes.py) marks its lane: the lane's next\n"
+               " * kernel_wait() returns at once. */\n"
+               "static unsigned s_kernel_skip = 0u;\n"
+               "static void kernel_skip(kernel_id_t k) { s_kernel_skip |= 1u << (unsigned)k; }\n\n"
+               if skips else "")
             + ("/* The row-ops node collecting a descriptor chain (run_rowops, RPU_PLAN §13.3),\n"
                " * or NULL: the waits between its jobs are the unit's, not the CPU's. */\n"
                "typedef struct ro_chain ro_chain_t;\n"
@@ -830,6 +859,10 @@ class _SourceMixin:
             "__attribute__((weak))\n"
             "void kernel_wait(kernel_id_t k)\n"
             "{\n"
+            + ("    if (s_kernel_skip & (1u << (unsigned)k)) {   /* no Start since the last wait */\n"
+               "        s_kernel_skip &= ~(1u << (unsigned)k);\n"
+               "        return;\n"
+               "    }\n" if skips else "")
             + ("    if (k == KERNEL_ROWOPS && s_ro_chain) return;   /* a chained node: the unit orders its jobs */\n"
                if self._ro_chains else "") +
             "#ifdef __linux__\n"
@@ -1392,9 +1425,11 @@ class _SourceMixin:
                 f"    XRowopskernel_Start(&{ro_var});\n"
                 "}\n"
             )
-            from ..rowops_nodes import ATTN_PREP_C, AttnPrepRoNode
+            from ..rowops_nodes import ATTN_PREP8_C, ATTN_PREP_C, AttnPrepRoNode
             if any(isinstance(sn, AttnPrepRoNode) for sn in nodes):
                 parts.append(ATTN_PREP_C)
+            if any(isinstance(sn, AttnPrepRoNode) and sn.i8 and sn.K > 1 for sn in nodes):
+                parts.append(ATTN_PREP8_C)
 
         # GEMV registers (MatmulKernel.h "GEMV streaming mode"): written on
         # every call — they persist across calls — when the platform's
@@ -2035,6 +2070,8 @@ class _SourceMixin:
                 "            p = inference_buf_ptr(s->view);",
                 "            memset(p, 0, (size_t)s->count * INFERENCE_BYTES_PER_ELEM);",
                 *(["            if (s->init && s->G && s->eb == 1u)",
+                   "                _state_scatter8k((int8_t *)p, (const int8_t *)s->init, s->n_init, s->R, s->G,"
+                   " s->D, s->K);" if any(t.dma == "i8" and t.group_kw > 1 for t in dma_states) else
                    "                _state_scatter8((int8_t *)p, (const int8_t *)s->init, s->n_init, s->R, s->G,"
                    " s->D);",
                    "            else if (s->init && s->G)",

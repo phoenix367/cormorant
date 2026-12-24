@@ -216,7 +216,11 @@ class LlamaFrontend(GraphBuilder):
             raise ValueError("an int16 K cache (i8k16) needs the attention prep on the row-ops unit "
                              "(head_dim <= 128); the host prep (hprep) has int8 caches only")
         if self.i8:
-            pv_kw = 1                                  # ConvKernel8's P.V reads the V cache rows as x as they are
+            # ConvKernel8's P.V reads the V cache rows as x as they are (in_ch = keys) up to its
+            # in_ch bound; a longer context (Qwen3's 2048, doc/plans/CHAT_PLAN.md §33) interleaves
+            # them by 2 (in_ch = keys / 2, a 1 x 2 kernel of the int16 P)
+            from ._conv_hw_config import CONV_MAX_IN_CH
+            pv_kw = next(k for k in (1, 2, 4) if int(ctx) <= k * CONV_MAX_IN_CH or k == 4)
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'
         # LlmEmbed also reads image_state [image_rows][D] (float32 host state the
         # vision entry writes); ids V .. V + image_rows - 1 select its rows

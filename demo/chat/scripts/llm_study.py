@@ -207,6 +207,13 @@ WINDOW_PROMPTS = [
     ("long-summary", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
                        + "\n\n".join([PARAGRAPH] * 5)}]),
 ]
+# ... and one beyond 1280 positions (llm_project.gate_prompts of a library whose context exceeds
+# CONTEXT: Qwen3's 2048 — two q.K^T key ranges, the prefill softmax beyond the unit's 1024 keys;
+# doc/plans/CHAT_PLAN.md §33)
+LONG_PROMPTS = [
+    ("long-context", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
+                       + "\n\n".join([PARAGRAPH] * 12)}]),
+]
 CALIB_PROMPTS = [
     [{"role": "user", "content": "Name three primary colors."}],
     [{"role": "user", "content": "Write a haiku about winter."}],
@@ -264,7 +271,7 @@ class Profile(llm_model.Profile):
     def __init__(self, assets):
         super().__init__(assets)
         self.prompts = PROMPTS if self.chat else STORY_PROMPTS
-        self.gate_extra = WINDOW_PROMPTS if self.chat else []     # gate-only prompts (not studied)
+        self.gate_extra = WINDOW_PROMPTS + LONG_PROMPTS if self.chat else []   # gate-only prompts (not studied)
         self.texts = (("heldout_wikitext2_test.txt", "calib_wikitext2_valid.txt") if self.chat
                       else tuple(n for n, _, _ in STORY_TEXTS))
 

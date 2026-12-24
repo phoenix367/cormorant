@@ -3432,7 +3432,11 @@ modifier `i8k16` (RowOpsKernel8's ROPE writes k as int16, q·Kᵀ on ConvKernel8
 as int16 weights, format b5; no bitstream change).  KL 0.019, perplexity 18.89 against
 float's 18.59 on the original checkpoint; `libqwen3_0_6b.so` bit-exact in the simulation, on
 the host emulation and on the board with the R5 and with the A53 driving: 90 ms per token,
-prefill 16 / 256 in 99 / 1024 ms, pool 764 MiB (`cma_mb` 818).
+prefill 16 / 256 in 99 / 1024 ms, pool 764 MiB (`cma_mb` 818).  Since 2026-12-24 its library
+holds 2048 positions, for the thinking mode, with no bitstream change: the V cache
+interleaved by 2 (P·V's in_ch, keys / 2 ≤ 1024), q·Kᵀ in key ranges of 1280 (out_ch), and a
+prefill's softmax beyond 1024 keys on the A53 (the unit's column mode stops at 1024); bit-exact
+on the board, pool 855 MiB (`cma_mb` 912).
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
