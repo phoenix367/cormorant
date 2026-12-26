@@ -401,7 +401,8 @@ spans through the server (`tests/board_gate.py --results
 38.5 tokens/s, `cma_mb` 320 in the `smolvlm` block ([SmolVLM](SMOLVLM.md#the-8-bit-configuration)).
 
 The 8-bit pools, measured on the board on 2026-12-21 (`88c703d97c53`; Qwen3-0.6B's
-2048-position library's on 2026-12-24) from the server process's XRT buffer mappings
+2048-position library's, 854.7 MiB, on 2026-12-24; its 4096-position library's is its
+generated project's, not yet loaded on the board) from the server process's XRT buffer mappings
 (`/dev/dri/renderD128` in `/proc/<pid>/maps`) with each model loaded, are 41 % smaller than
 the int16 ones ([below](#several-models-on-one-fpga)):
 
@@ -415,7 +416,7 @@ the int16 ones ([below](#several-models-on-one-fpga)):
 | `bert-squad` | 135.6 MiB | 158 |
 | `piper-lessac-medium` | 40.7 MiB | 55 |
 | `moonshine-base` | 111.0 MiB | 140 |
-| `qwen3-0.6b` | 854.7 MiB | 912 |
+| `qwen3-0.6b` | 1034.7 MiB | 1101 |
 
 - **Beside each pool** a library maps the R5 command ring (1 MiB) and a 4 KiB buffer;
   SmolVLM also maps its image-patch input (1.5 MiB).  The pools equal the generated
@@ -439,8 +440,10 @@ the int16 ones ([below](#several-models-on-one-fpga)):
   BERT, and it loads beside SmolVLM, Piper and stories15M in 67 s, a cold read of its
   962 MiB of weights (three loads, 2026-12-23 and 24; 67 MB of CmaFree left).  The
   1024-position library's first load had evicted three models, failed in `inference_init`
-  all the same (the other buffers left the CMA in pieces) and loaded alone on the retry.  An
-  evicted model loads again on its next request, evicting the least recently used ones.
+  all the same (the other buffers left the CMA in pieces) and loaded alone on the retry.  The
+  4096-position library (`cma_mb` 1101, 2026-12-26) is not on the board yet: about 180 MiB
+  more, so it will leave room for fewer models.  An evicted model loads again on its next
+  request, evicting the least recently used ones.
 - **Measuring a pool.**  A difference of CmaFree readings does not measure one: the
   processes' own memory can sit in free CMA pages until a buffer needs them.
 

@@ -15,7 +15,7 @@ llm_models.json (tracked) pins every input and the expected output:
                  optionally the shipped policy's study metrics, its own
                  texts (a base model without a chat template, stories15m: the
                  TinyStories held-out / calibration stories, SHA-256) and the
-                 library's context when it is not 1024 (qwen3-0.6b: 2048;
+                 library's context when it is not 1024 (qwen3-0.6b: 4096;
                  llm_project.context — the study and its formats stay at 1024);
   texts          the WikiText-2 held-out / calibration texts (SHA-256) of the
                  chat models.

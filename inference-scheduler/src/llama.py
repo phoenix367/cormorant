@@ -217,8 +217,8 @@ class LlamaFrontend(GraphBuilder):
                              "(head_dim <= 128); the host prep (hprep) has int8 caches only")
         if self.i8:
             # ConvKernel8's P.V reads the V cache rows as x as they are (in_ch = keys) up to its
-            # in_ch bound; a longer context (Qwen3's 2048, doc/plans/CHAT_PLAN.md §33) interleaves
-            # them by 2 (in_ch = keys / 2, a 1 x 2 kernel of the int16 P)
+            # in_ch bound; a longer context interleaves them by 2 (in_ch = keys / 2, a 1 x 2 kernel
+            # of the int16 P) or, beyond twice the bound, by 4 (Qwen3's 4096, doc/plans/CHAT_PLAN.md §33)
             from ._conv_hw_config import CONV_MAX_IN_CH
             pv_kw = next(k for k in (1, 2, 4) if int(ctx) <= k * CONV_MAX_IN_CH or k == 4)
         # image_rows > 0 (a VLM's text model, src/vit.py): the prefill entries'

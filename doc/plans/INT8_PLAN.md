@@ -3436,7 +3436,10 @@ prefill 16 / 256 in 99 / 1024 ms, pool 764 MiB (`cma_mb` 818).  Since 2026-12-24
 holds 2048 positions, for the thinking mode, with no bitstream change: the V cache
 interleaved by 2 (P·V's in_ch, keys / 2 ≤ 1024), q·Kᵀ in key ranges of 1280 (out_ch), and a
 prefill's softmax beyond 1024 keys on the A53 (the unit's column mode stops at 1024); bit-exact
-on the board, pool 855 MiB (`cma_mb` 912).
+on the board, pool 855 MiB (`cma_mb` 912).  Since 2026-12-26 the library is generated for 4096
+positions (the V cache interleaved by 4, four q·Kᵀ key ranges; pool 1035 MiB, `cma_mb` 1101;
+KL against float flat at 0.023–0.025 from 1024 to 4096 positions); its simulation and board
+gates have not run yet.
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 

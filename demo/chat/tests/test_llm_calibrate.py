@@ -123,9 +123,10 @@ class TestManifest(unittest.TestCase):
                 if "study" in spec:
                     self.assertEqual(spec["study"]["policy"], lc.shipped_policies(spec)[1])
                 if "context" in spec:               # the library's, beyond 1024 (llm_project.context;
-                    c = spec["context"]             # Qwen3-0.6B's 2048, CHAT_PLAN §33)
+                    c = spec["context"]             # Qwen3-0.6B's 4096, CHAT_PLAN §33)
                     self.assertIsInstance(c, int)
-                    self.assertTrue(1024 < c <= 2048 and c % 32 == 0, c)
+                    # P.V's V interleave 2 up to 2048, 4 up to 4096 (16 keys a channel tile each)
+                    self.assertTrue(1024 < c <= 4096 and c % (32 if c <= 2048 else 64) == 0, c)
         self.assertEqual(len(m["texts"]), 2)
         for name, t in m["texts"].items():
             self.assertRegex(t["sha256"], HEX64)

@@ -927,7 +927,7 @@ static void llm_ro_vimage(inference_buf_t *src, unsigned stride, inference_buf_t
 
 # The same for an int8 V cache (RowOpsKernel8's byte TRANSPOSE, A = C = K_I8: rows of
 # HD bytes, granules of R bytes; the 8-bit library beyond ConvKernel8's in_ch, src/llama.py
-# pv_kw 2), emitted after ATTN_PREP_C where an AttnPrepRoNode has i8 and K > 1.
+# pv_kw 2 or 4), emitted after ATTN_PREP_C where an AttnPrepRoNode has i8 and K > 1.
 ATTN_PREP8_C = r"""
 /* ---- LlmAttnPrep's V image on RowOpsKernel8 (bytes): llm_ro_vimage of an int8 V
  * cache — the 16K-row blocks wholly inside as R = K byte tiles (contiguous
@@ -1362,8 +1362,8 @@ def from_llm_attn_prep(node, tensors, index, align_elems, ctx: HostContext):
         from . import platform_config
         _require(platform_config.kernel_flag("rowops", "i8", False), node,
                  "int8 caches need the 8-bit row-ops unit (kernels.rowops.i8)")
-        _require(ck.dma in ("i8", None) and y.dma == "i8" and K in (1, 2), node,
-                 "int8 caches: the K cache int8 or int16, qx int8, the V rows not interleaved or by 2")
+        _require(ck.dma in ("i8", None) and y.dma == "i8" and K in (1, 2, 4), node,
+                 "int8 caches: the K cache int8 or int16, qx int8, the V rows not interleaved or by 2 or 4")
     else:
         _require(ck.dma is None, node, "an int8 K cache needs an int8 V cache")
     for t, w in ((q0, "q0"), (k0, "k0"), (v, "v")) + (() if i8 else ((y, "qx"),)):

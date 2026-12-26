@@ -3366,6 +3366,42 @@ nothing of the last one's cache is reused), the time to the first token:
 | first softmax version, s | 1.04 | 2.10 | 3.31 | 4.57 | 10.75 | 15.50 | 20.88 | 26.95 |
 | second, s | 1.04 | 2.10 | 3.31 | 4.61 | 7.99 | 10.87 | 14.01 | 17.51 |
 
+**The 4096-position context** (2026-12-25/26; **its simulation and board gates have not run
+yet** — the board serves the 2048-position library meanwhile).  Accuracy first: the 8-bit
+model against float over two held-out WikiText-2 windows of 4096 tokens, with the library's
+formats (scored per range of 1024 positions, about 2000 positions each; bf16's KL 0.0007–0.0008
+throughout):
+
+| positions | KL | top-1 | top-5 | ppl (float) |
+|---|---:|---:|---:|---:|
+| 1–1023 | 0.0149 | 0.935 | 0.999 | 20.05 (19.80) |
+| 1024–2047 | 0.0247 | 0.919 | 0.997 | 19.56 (19.33) |
+| 2048–3071 | 0.0239 | 0.919 | 0.999 | 21.49 (21.19) |
+| 3072–4095 | 0.0233 | 0.923 | 1.000 | 18.92 (18.80) |
+
+The softmax's P at 2^-12 holds over 4096 keys: KL rises past 1024 positions and stays flat to
+4096, perplexity within 1.4 % of float in every range (the served Gemma: KL 0.028, top-1
+0.930).  The change from 2048 is small, the same three bounds one step further:
+- **P·V:** beyond 2048 positions the V cache is interleaved by 4 (`pv_kw` 4: a 1 × 4 kernel of
+  the int16 P over `keys / 4` channels, stride (1, 4); key quantum 64), the prep's byte
+  TRANSPOSEs in R = 4 tiles (`AttnPrepRoNode`, `LlmAttnPV8Node` now take an interleave of
+  1, 2 or 4).
+- **q·Kᵀ:** four key ranges (1280, 1280, 1280, 256).
+- **The prefill softmax beyond 1024 keys:** the A53's tile grows to 32 × (keys + 8) int16,
+  257 KiB at 4096 keys, inside the default 8 MiB thread stack.
+
+The study model's RoPE tables reach the library's positions (`llm_study.Model` `positions`,
+passed by `llm_sched_check.py` and the tests), and a 4096-position library's gates take the
+prompt `long-context-4k` (`llm_study.LONG_PROMPTS`, 3955 tokens: the fourth q·Kᵀ range)
+instead of `long-context`.  The tiny Qwen3 at 2816 positions (`TestQwen3LongContext4k`:
+interleave 4, three key ranges): a session of two 1300-token prefills equals the study, and
+the C at position 2600 equals the simulation.  The library: generated in 9 min 22 s, 9.5 GB
+peak; pool 1034.7 MiB (`cma_mb` 1101).  `llm_sched_check.py` stopped after its setup at
+28.3 GB, the dev PC's other programs leaving too little memory; it, `llm_host_emu.py` (about
+6 h for the 3955-token prompt) and the board gates are still to run.  Projected from the
+2048 board numbers: decode about 270 ms / token near position 4096, and about 70 s to the
+first token of a prompt that fills the context.
+
 **Commands** (from the repo root; runtimes on the dev PC):
 
 ```bash
@@ -3381,9 +3417,9 @@ P=pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16
 cd inference-scheduler                       # DD: the four 8-bit drivers (demo/chat/doc/DEPLOY.md)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/generate_llm_project.py \
     --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --model-name qwen3-0.6b \
-    --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_qwen3_0_6b_i8         # 8 min; context 2048 (llm_models.json)
+    --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_qwen3_0_6b_i8         # 9 min; context 4096 (llm_models.json)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_sched_check.py \
-    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min, + long-context
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min at 2048, + long-context(-4k)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_host_emu.py \
     --project ../demo/chat/build/llm_project_qwen3_0_6b_i8                             # 2 h 44 min
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \

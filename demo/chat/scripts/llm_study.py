@@ -207,12 +207,15 @@ WINDOW_PROMPTS = [
     ("long-summary", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
                        + "\n\n".join([PARAGRAPH] * 5)}]),
 ]
-# ... and one beyond 1280 positions (llm_project.gate_prompts of a library whose context exceeds
-# CONTEXT: Qwen3's 2048 — two q.K^T key ranges, the prefill softmax beyond the unit's 1024 keys;
-# doc/plans/CHAT_PLAN.md §33)
+# ... and beyond 1280 positions (llm_project.gate_prompts of a library whose context exceeds
+# CONTEXT — two q.K^T key ranges, the prefill softmax beyond the unit's 1024 keys) or, at a
+# context of 4096 (Qwen3-0.6B's), beyond 3840: Qwen3's 3955 tokens, four key ranges
+# (doc/plans/CHAT_PLAN.md §33)
 LONG_PROMPTS = [
     ("long-context", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
                        + "\n\n".join([PARAGRAPH] * 12)}]),
+    ("long-context-4k", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
+                          + "\n\n".join([PARAGRAPH] * 31)}]),
 ]
 CALIB_PROMPTS = [
     [{"role": "user", "content": "Name three primary colors."}],
@@ -637,6 +640,8 @@ class Model:
     from a float run of that token (sink_model), written into the cache at the
     cache's exponents (a constant of the application: position 0 is always
     <|im_start|>)."""
+    # positions: the RoPE tables' rows when a library holds more than 2 * CTX
+    # (Qwen3-0.6B's 4096, llm_project.context; doc/plans/CHAT_PLAN.md §33)
 
     # the 8-bit configuration's switches (set in __init__; the class defaults keep the models of
     # the other studies, which reuse these methods without this __init__, on the int16 path)
@@ -644,7 +649,7 @@ class Model:
     i8cal = None
 
     def __init__(self, W, cfg, pol=None, fmt=None, cos_sin=None, sink=None, sink_model=None,
-                 record_ch=False, base=None):
+                 record_ch=False, base=None, positions=0):
         self.cfg = cfg
         self.pol = pol or {}
         self.q = pol is not None
@@ -693,7 +698,7 @@ class Model:
         self.grp = np.arange(H) // (H // KV)
         # the RoPE tables per kind (weights().rope_kinds: "global", a sliding layers' "local")
         cs = cos_sin if isinstance(cos_sin, dict) else ({"global": cos_sin} if cos_sin is not None else {})
-        self.cs = {k: cs[k] if k in cs else rope_tables(cfg, 2 * CTX, li)
+        self.cs = {k: cs[k] if k in cs else rope_tables(cfg, max(2 * CTX, int(positions)), li)
                    for k, li in weights().rope_kinds(cfg).items()}
         self.cos, self.sin = self.cs["global"]
         g64 = lambda n: W[n].astype(np.float64)

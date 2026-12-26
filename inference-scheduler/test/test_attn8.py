@@ -321,6 +321,10 @@ class TestQwen3LongContext(TestQwen3K16):
     softmax beyond 1024 keys on the A53 (the unit's specification, kernel_skip) — a session
     crossing every bound equals the study, and the C of the entries the simulation."""
     CTX = 1536
+    KW = 2                  # the V cache's interleave (src/llama.py pv_kw)
+    RANGES = 2              # q.K^T calls at CTX keys (ranges of 1280)
+    PROMPT = (1000, 330)    # the session's two prefills
+    POS = 1300              # the C harness's position (test_fill)
 
     def _fe(self, **kw):
         return self.G.frontend(self.CFG, self.W, self.formats, ctx=self.CTX, decode_attn="fpga", vsmx=True,
@@ -333,23 +337,24 @@ class TestQwen3LongContext(TestQwen3K16):
         from src.rowops_nodes import AttnPrepRoNode
         from src.smx_nodes import LlmAttnSoftmaxVopNode
         fe = self._fe()
-        self.assertEqual(fe.pv_kw, 2)
+        K = self.KW
+        self.assertEqual(fe.pv_kw, K)
         g = OnnxGraph(fe.entry("prefill", 16), fuse_act=True, s2d_stem=True)
         sc = [sn for sn in g.nodes if isinstance(sn, LlmAttnScores8Node)]
         pv = [sn for sn in g.nodes if isinstance(sn, LlmAttnPV8Node)]
         self.assertTrue(sc and all(sn.R == 1280 and sn.C == self.CTX for sn in sc))
-        self.assertTrue(pv and all(sn.kw == 2 and sn.Q == 32 for sn in pv))
-        self.assertTrue(all(sn.K == 2 for sn in g.nodes if isinstance(sn, AttnPrepRoNode)))
+        self.assertTrue(pv and all(sn.kw == K and sn.Q == 16 * K for sn in pv))
+        self.assertTrue(all(sn.K == K for sn in g.nodes if isinstance(sn, AttnPrepRoNode)))
         self.assertTrue(all(sn.skips_start for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode)))
-        # the calls: two key ranges beyond 1280 keys, none on the unit beyond 1024
-        self.assertEqual(len(sc[0].kernel_calls({}, keys=1536)), 2)
+        # the calls: a key range every 1280 keys, none on the unit beyond 1024
+        self.assertEqual(len(sc[0].kernel_calls({}, keys=self.CTX)), self.RANGES)
         self.assertEqual(len(sc[0].kernel_calls({}, keys=1280)), 1)
         sm = next(sn for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode))
         self.assertEqual(sm.kernel_calls({}, keys=1056), [])
-        self.assertEqual(pv[0].kernel_calls({}, keys=1536)[0].fields["in_ch"], 768)
+        self.assertEqual(pv[0].kernel_calls({}, keys=self.CTX)[0].fields["in_ch"], self.CTX // K)
         src = CodeGenerator(g, model_path="prefill").generate_source()
         for s in ("kernel_skip(KERNEL_VECTOROP)", "llm_smx_unit_cols(", "llm_ro_vimage8(",
-                  "_state_scatter8k(", "_k0 += 1280u", "_keys / 2u"):
+                  "_state_scatter8k(", "_k0 += 1280u", f"_keys / {K}u"):
             self.assertIn(s, src)
 
     def test_session_matches_study(self):
@@ -359,25 +364,26 @@ class TestQwen3LongContext(TestQwen3K16):
         kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
         kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
         cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(self._fe(), kinds).items()}
-        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY)
+        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY, positions=self.CTX)
         rng = np.random.default_rng(107)
-        prompt = rng.integers(2, 256, 1330)          # prefills at positions up to 1331 (42 keys calls)
+        n0, n1 = self.PROMPT
+        prompt = rng.integers(2, 256, n0 + n1)       # prefills up to position n0 + n1 + 1, past the last range's start
         toks = [int(t) for t in rng.integers(2, 256, 4)]
         ses = TL.Session(cgs, list(BUCKETS))
         seq = TL.study.Seq(sc, self.CTX)
-        a = [ses.prefill(list(prompt[:1000]))] + [ses.prefill(list(prompt[1000:]))]
+        a = [ses.prefill(list(prompt[:n0]))] + [ses.prefill(list(prompt[n0:]))]
         a += [ses.decode(t) for t in toks]
-        b = [sm.forward([seq], [np.concatenate([[1], prompt[:1000]])])[0][-1]]
-        b += [sm.forward([seq], [prompt[1000:]])[0][-1]]
+        b = [sm.forward([seq], [np.concatenate([[1], prompt[:n0]])])[0][-1]]
+        b += [sm.forward([seq], [prompt[n0:]])[0][-1]]
         b += [sm.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
         for i, (x, y) in enumerate(zip(a, b, strict=True)):
             np.testing.assert_array_equal(x, y, err_msg=f"call {i}")
 
     @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
     def test_host_emulated_runs_match_simulation(self):
-        """The entries' C at position 1300 (the harness's pos, test_fill): a prefill of 15 rows
-        with its logits over 1344 keys (two q.K^T ranges, the softmax on the A53, P.V a 1 x 2 kernel, the V
-        image's byte TRANSPOSEs at an unaligned position) and a decode step, against the
+        """The entries' C at position POS (the harness's pos, test_fill): a prefill of 15 rows
+        with its logits past the last q.K^T range's start (the softmax on the A53, P.V a 1 x KW kernel,
+        the V image's byte TRANSPOSEs at an unaligned position) and a decode step, against the
         simulation."""
         import json
 
@@ -392,7 +398,7 @@ class TestQwen3LongContext(TestQwen3K16):
                 p = next(p for p in m.metadata_props if p.key == METADATA_KEY)
                 meta = json.loads(p.value)
                 pos = next(k for k, v in meta["test_fill"].items() if v == 3)
-                meta["test_fill"][pos] = 1300
+                meta["test_fill"][pos] = self.POS
                 p.value = json.dumps(meta)
                 path = os.path.join(td, f"{kind}.onnx")
                 onnx.save(m, path)
@@ -401,6 +407,16 @@ class TestQwen3LongContext(TestQwen3K16):
                 self.assertEqual(rc, 0, out[-3000:])
                 self.assertEqual(host_emu.failures(out), [])
                 self.assertIn("test_inference PASSED", out)
+
+
+class TestQwen3LongContext4k(TestQwen3LongContext):
+    """... and a context beyond twice ConvKernel8's in_ch (Qwen3-0.6B's 4096, CHAT_PLAN §33):
+    the V cache interleaved by 4 (P.V a 1 x 4 kernel, key quantum 64), q.K^T in three ranges."""
+    CTX = 2816
+    KW = 4
+    RANGES = 3
+    PROMPT = (1300, 1300)
+    POS = 2600
 
 
 class TestLlama8Refused(_Tiny, unittest.TestCase):
@@ -423,7 +439,7 @@ class TestLlama8Refused(_Tiny, unittest.TestCase):
 if ON_I8:
     del TestLlama8Refused
 else:
-    del TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext
+    del TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext, TestQwen3LongContext4k
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -434,7 +450,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("13 passed", r.stdout)
+        self.assertIn("16 passed", r.stdout)
 
 
 if __name__ == "__main__":

@@ -230,7 +230,7 @@ $PY demo/chat/scripts/llm_board.py --project demo/chat/build/llm_project_$T \
   `re-open: {… identical: true}`; `lib check (ctypes)`: `only_llm_exports`,
   `chunked_prefill_identical`, `threads_identical`, `reopen_identical`,
   `no_buffer_left` true, `vocab` = V, `context` the model's (1024; Qwen3
-  2048); last line `BOARD GATE: logits bit-exact`.  `no_buffer_left`: no
+  4096); last line `BOARD GATE: logits bit-exact`.  `no_buffer_left`: no
   `/dev/dri` mapping survives `llm_close` — the leak rule since CHAT_PLAN
   §33; CmaFree is only reported (page cache and process memory move it by
   ±12 MB).

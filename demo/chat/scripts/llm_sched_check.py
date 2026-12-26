@@ -41,15 +41,17 @@ sys.path.insert(0, HERE)
 import llm_project as lp                                   # noqa: E402
 import llm_study as study                                  # noqa: E402
 
-def study_model(W, fd, cfg, policy=None):
-    """llm_study.Model of the shipped policy with the formats JSON."""
+def study_model(W, fd, cfg, policy=None, positions=0):
+    """llm_study.Model of the shipped policy with the formats JSON (RoPE tables
+    of ``positions`` rows: the library's context)."""
     sc = study.Cfg.from_config(cfg)
     fmt = {}
     for k, v in fd["exponents"].items():
         c, l = k.split("@")
         fmt[(c, int(l))] = v if isinstance(v, int) else np.asarray(v, np.int64)
-    fm = study.Model(W, sc, None)
-    return study.Model(W, sc, study.policy_spec(policy or lp.POLICY), fmt, sink_model=fm), sc
+    fm = study.Model(W, sc, None, positions=positions)
+    return study.Model(W, sc, study.policy_spec(policy or lp.POLICY), fmt, sink_model=fm,
+                       positions=positions), sc
 
 
 def main():
@@ -96,7 +98,7 @@ def main():
     fe = lp.frontend(cfg, W, fmt, ctx=ctx, prefill_attn=args.prefill_attn,
                      decode_attn=args.decode_attn, vsmx=vsmx, rowops=rowops, drope=drope)
     cgs = lp.make_codegens(fe, buckets)
-    sm, sc = study_model(W, fd, cfg, policy)
+    sm, sc = study_model(W, fd, cfg, policy, positions=ctx)
     print(f"setup {time.time() - t0:.0f} s: entries {sorted(cgs)}, policy {policy}, "
           f"weights saturated {sum(sum(cg._graph.weights_saturated.values()) for cg in cgs.values())}",
           flush=True)

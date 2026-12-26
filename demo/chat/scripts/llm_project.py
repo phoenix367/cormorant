@@ -161,7 +161,7 @@ BUCKETS = (16, 64, 256)                 # prefill entries (rows per call)
 def context(assets: Optional[str] = None) -> int:
     """The library's context: CONTEXT, or a shorter max_position_embeddings
     (stories15m: 256; llm_model.Profile), or the manifest's models.<name>.context
-    (Qwen3-0.6B on the 8-bit platform: 2048, doc/plans/CHAT_PLAN.md §33), at most
+    (Qwen3-0.6B on the 8-bit platform: 4096, doc/plans/CHAT_PLAN.md §33), at most
     max_position_embeddings."""
     assets = assets or default_assets()
     try:
@@ -183,8 +183,10 @@ def gate_prompts(assets: Optional[str] = None) -> Tuple[str, str]:
     assets = assets or default_assets()
     if llm_model.Profile(assets).chat:
         # a model with a sliding window: a prompt beyond it too (study.WINDOW_PROMPTS)
+        # a library beyond CONTEXT: the longest prompt that fits (study.LONG_PROMPTS)
+        ctx = context(assets)
         return ("factual,summarise,multi-turn" + (",long-summary" if windowed(assets) else "")
-                + (",long-context" if context(assets) > CONTEXT else "")), "factual"
+                + (",long-context-4k" if ctx >= 4096 else ",long-context" if ctx > CONTEXT else "")), "factual"
     return "dragon,long,dialogue", "dragon"
 
 

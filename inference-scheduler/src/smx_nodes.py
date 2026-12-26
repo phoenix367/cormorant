@@ -290,7 +290,7 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
     ``prefix_lm`` (causal = 2) every row over j < pos + n - 1 (at least 1).
 
     A cache of more rows than the unit's column mode takes (C > smx.MAX_KEYS:
-    Qwen3's 2048 positions, doc/plans/CHAT_PLAN.md §33): at keys <= MAX_KEYS the
+    Qwen3's 4096 positions, doc/plans/CHAT_PLAN.md §33): at keys <= MAX_KEYS the
     calls as above, beyond them the same integer specification on the A53
     (``llm_smx_unit_cols``, SMX_UNIT_C) — the R5's batch flushed first, no Start,
     so the lane's next kernel_wait() returns at once (kernel_skip)."""
@@ -503,7 +503,7 @@ SMX_UNIT_C = r"""
  * the rows P [T][keys]; query t over the keys j < min(keys, valid0 + (period ? t %
  * period : 0)) (the smx_mask fields), P_j = 0 beyond.  Work items are blocks of 32
  * query columns (one 64-byte line of a score row), split over the host threads; each
- * keeps its block query-major on its stack (X: 32 x (keys + 8) int16, 132 KiB at 2048
+ * keeps its block query-major on its stack (X: 32 x (keys + 8) int16, 257 KiB at 4096
  * keys). */
 #define LLM_SMXU_CB 32u
 SMX_TAB_LITERAL

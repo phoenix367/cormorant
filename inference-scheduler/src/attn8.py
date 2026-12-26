@@ -133,7 +133,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         from ._conv_hw_config import CONV_MAX_ACC_PERSIST_ENTRIES, CONV_MAX_IN_CH, CONV_MAX_OUT_CH
         _require(HD <= CONV_MAX_IN_CH, node, "beyond ConvKernel8's bounds")
         # out_ch = keys: a cache beyond ConvKernel8's out_ch is read in ranges of R keys (runtime
-        # keys only; Qwen3's 2048 positions, doc/plans/CHAT_PLAN.md §33), each a call
+        # keys only; Qwen3's 4096 positions, doc/plans/CHAT_PLAN.md §33), each a call
         R = C if C <= CONV_MAX_OUT_CH else CONV_MAX_OUT_CH // Q * Q
         _require(R >= Q and (C <= CONV_MAX_OUT_CH or not static), node,
                  f"beyond ConvKernel8's bounds (out_ch {CONV_MAX_OUT_CH}: static keys {C})")
@@ -257,10 +257,10 @@ class LlmAttnPV8Node(LlmAttnConvNode):
                  f"{kw}: P's rows are the conv weights' rows), at most {CONV_MAX_IN_CH} x {kw} "
                  f"(ConvKernel8's in_ch)")
         _require(G * T <= CONV_MAX_OUT_CH, node, f"P rows {G * T} beyond ConvKernel8's out_ch")
-        _require(vc.is_state and vc.dma == "i8" and vc.group_layout == (KV, HD) and kw in (1, 2)
+        _require(vc.is_state and vc.dma == "i8" and vc.group_layout == (KV, HD) and kw in (1, 2, 4)
                  and (kw == 1 or not static), node,
                  "cache_v: an int8 DMA state stored group-major, rows not interleaved or (runtime keys) "
-                 "interleaved by 2 (a 1 x 2 kernel: 2 x 16 keys a channel tile)")
+                 "interleaved by 2 or 4 (a 1 x kw kernel: kw x 16 keys a channel tile)")
         _require(p.dma is None and not p.is_host and list(p.shape) == [G * T, C], node,
                  f"P: an int16 DMA tensor [{G * T}][{C}]")
         _require(y.dma is None and not y.is_host and list(y.shape) == [G * T, HD], node,

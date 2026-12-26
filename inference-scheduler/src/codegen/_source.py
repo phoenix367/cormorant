@@ -59,7 +59,7 @@ static void _state_scatter8(int8_t *dst, const int8_t *init, unsigned rows,
 """
 
 # ... its rows interleaved by K (the V cache of an 8-bit library beyond ConvKernel8's
-# in_ch: src/llama.py pv_kw 2, doc/plans/CHAT_PLAN.md §33), emitted only there.
+# in_ch: src/llama.py pv_kw 2 or 4, doc/plans/CHAT_PLAN.md §33), emitted only there.
 _STATE_SCATTER8K_C = """/* A group-major int8 state [G][R][D] from its logical initial image [rows][G*D];
  * K > 1: each group's rows interleaved as a 1 x K conv input image, row r, byte d at
  * ((r / 16K) * 16 + r % 16) * D*K + d*K + (r / 16) % K. */
