@@ -3234,7 +3234,9 @@ The saved results are byte-identical to the old code's (135M, with and without t
 With causes 1–3 alone (lazy reading included) the full Qwen3 gate — five conversation parts
 × 33 logits vectors, the 3954-token prompt included — passed in 1 h 26 min at 16.4 GiB
 (§33).  The store costs no time: the 135M run is as fast with it as without (the old code's
-6 min 9 s in between).
+6 min 9 s in between).  The host emulation's and the board gate's comparison with the
+simulation (`llm_board.check_logits`) does the same — the lazy checkpoint, the store, one
+session at a time: Qwen3's 4096-position host emulation at 9.1 GiB (§33).
 
 Checks: `TestLlama8.test_entries_share_the_weights` (equal arrays of the decode, prefill and
 head entries are one object), `TestEncodedWeights.test_round_trip` (int8 / int16 grids, a
@@ -3419,8 +3421,8 @@ nothing of the last one's cache is reused), the time to the first token:
 | first softmax version, s | 1.04 | 2.10 | 3.31 | 4.57 | 10.75 | 15.50 | 20.88 | 26.95 |
 | second, s | 1.04 | 2.10 | 3.31 | 4.61 | 7.99 | 10.87 | 14.01 | 17.51 |
 
-**The 4096-position context** (2026-12-25/26; **its simulation and board gates have not run
-yet** — the board serves the 2048-position library meanwhile).  Accuracy first: the 8-bit
+**The 4096-position context** (2026-12-25/27; every gate bit-exact, served since
+2026-12-27).  Accuracy first: the 8-bit
 model against float over two held-out WikiText-2 windows of 4096 tokens, with the library's
 formats (scored per range of 1024 positions, about 2000 positions each; bf16's KL 0.0007–0.0008
 throughout):
@@ -3452,10 +3454,35 @@ the C at position 2600 equals the simulation.  The library: generated in 9 min 2
 peak; pool 1034.7 MiB (`cma_mb` 1101).  `llm_sched_check.py` first stopped after its setup at
 28.3 GB, the dev PC's other programs leaving too little memory; after §32.3 it passed: 5
 prompts × 33 logits vectors bit-exact, the 3954-token prompt included (1 h 26 min, 16.4 GiB;
-the final code holds 11.9 GiB on that prompt).  `llm_host_emu.py` (about 6 h for the
-3955-token prompt) and the board gates are still to run.  Projected from the
-2048 board numbers: decode about 270 ms / token near position 4096, and about 70 s to the
-first token of a prompt that fills the context.
+the final code holds 11.9 GiB on that prompt).  The other gates (2026-12-27), all 5 × 33
+logits vectors bit-exact, the greedy tokens equal the study's:
+- `llm_host_emu.py`: 8 h 6 min, 9.1 GiB — the bench alone 7 h 20 min on the kernels'
+  software models, 6 h 37 min of it the 3954-token prefill; its comparison with the
+  simulation (`llm_board.check_logits`, shared with the board gate) now reads the checkpoint
+  lazily and keeps the weights in the store, as §32.3's gate does: 0.36 GB on stories15M;
+- the board (`llm_board.py --reopen`): with the R5 driving and again with the A53;
+  `llm_lib_check.py` ok (1031.5 MB of CMA in use, chunked prefill and threads identical,
+  no buffer left after the close).
+
+| board (`88c703d97c53`) | R5 driving | A53 driving |
+|---|---:|---:|
+| decode, positions 15–176 | 88.3–94.6 ms / token | 89.7–96.8 ms / token |
+| decode, positions 3955–3986 | 260.0–262.8 ms / token | 258.0–261.9 ms / token |
+| prefill 16 / 64 / 256 | 103 / 286 / 1032 ms | 105 / 287 / 1040 ms |
+| prefill of 3954 tokens | 56.8 s | 57.0 s |
+| `llm_open`, cold / re-open | 66.8 s / 2.3 s | 66.8 s |
+
+The 2048-position projection had said about 270 ms / token near 4096 and about 70 s to fill
+the context.  On the chat server (2026-12-27), the time to the first token of one request
+(`max_tokens` 1; the server reuses the first 5 tokens of the cached prefix):
+
+| prompt tokens | 246 | 983 | 1975 | 2967 | 3544 | 3928 |
+|---|---:|---:|---:|---:|---:|---:|
+| first token, s | 1.23 | 4.62 | 17.8 | 35.4 | 46.0 | 56.9 |
+
+Its first request evicted six models (SmolLM2-360M, Moonshine, SmolLM2-135M, BERT, Piper,
+SmolVLM) and loaded beside stories15M in 68 s, 177 MB of CmaFree left; the server maps its
+pool as 1034.7 MiB ([DEPLOY.md](../../demo/chat/doc/DEPLOY.md)).
 
 **Commands** (from the repo root; runtimes on the dev PC):
 
@@ -3476,7 +3503,7 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/generate_llm_project
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_sched_check.py \
     --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min at 2048; 1 h 26 min at 4096 (§32.3)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_host_emu.py \
-    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8                             # 2 h 44 min
+    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8                             # 2 h 44 min at 2048; 8 h 6 min at 4096
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
     --project ../demo/chat/build/llm_project_qwen3_0_6b_i8 --remote-dir /root/kv260_chat_i8 \
     --weights-dir /root/kv260_chat_i8/qwen3_0_6b_weights --reopen --study-json sched.json --rpu r5

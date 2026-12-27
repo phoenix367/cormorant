@@ -3439,8 +3439,10 @@ prefill's softmax beyond 1024 keys on the A53 (the unit's column mode stops at 1
 on the board, pool 855 MiB (`cma_mb` 912).  Since 2026-12-26 the library is generated for 4096
 positions (the V cache interleaved by 4, four q·Kᵀ key ranges; pool 1035 MiB, `cma_mb` 1101;
 KL against float flat at 0.023–0.025 from 1024 to 4096 positions); bit-exact in the
-simulation (2026-12-27, after the gate's memory pass, CHAT_PLAN §32.3), its host emulation and
-board gates not run yet.
+simulation (after the gate's memory pass, CHAT_PLAN §32.3), on the host emulation and on the
+board with the R5 and with the A53 driving (2026-12-27): 88–97 ms per token at positions 15–176,
+258–263 ms at positions 3955–3986, 57 s to prefill 3954 tokens; served since 2026-12-27,
+beside stories15M alone.
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
