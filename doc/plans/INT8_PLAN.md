@@ -3438,8 +3438,9 @@ interleaved by 2 (P·V's in_ch, keys / 2 ≤ 1024), q·Kᵀ in key ranges of 128
 prefill's softmax beyond 1024 keys on the A53 (the unit's column mode stops at 1024); bit-exact
 on the board, pool 855 MiB (`cma_mb` 912).  Since 2026-12-26 the library is generated for 4096
 positions (the V cache interleaved by 4, four q·Kᵀ key ranges; pool 1035 MiB, `cma_mb` 1101;
-KL against float flat at 0.023–0.025 from 1024 to 4096 positions); its simulation and board
-gates have not run yet.
+KL against float flat at 0.023–0.025 from 1024 to 4096 positions); bit-exact in the
+simulation (2026-12-27, after the gate's memory pass, CHAT_PLAN §32.3), its host emulation and
+board gates not run yet.
 
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 

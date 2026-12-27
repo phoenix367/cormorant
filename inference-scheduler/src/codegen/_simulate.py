@@ -842,10 +842,13 @@ class _SimulateMixin:
     # Power-of-two exponents and states (src/numeric.py)                   #
     # ------------------------------------------------------------------ #
 
-    def initial_states(self) -> Dict[str, np.ndarray]:
-        """Fresh float64 copies of every state tensor's initial value."""
+    def initial_states(self, skip=()) -> Dict[str, np.ndarray]:
+        """Fresh float64 copies of every state tensor's initial value (but
+        those named in ``skip``: a session's states another entry made)."""
         out = {}
         for t in self._graph.state_tensors:
+            if t.onnx_name in skip:
+                continue
             init = t.init_data
             out[t.onnx_name] = (np.zeros(t.shape) if init is None
                                 else np.array(init, np.float64).reshape(t.shape))

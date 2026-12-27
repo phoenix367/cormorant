@@ -169,7 +169,8 @@ $PY demo/chat/scripts/generate_llm_project.py --assets demo/chat/assets/$N --mod
   `AXI_WEIGHT_STORE=DIR` moves it); `llama_fit.py` interpolates.  `llm_sched_check.py`,
   `llm_host_emu.py` and the host side of `llm_board.py` rebuild the
   simulation and hold the study model too (`llm_sched_check.py` on 135M:
-  5.1 GB); run one such job at a time and check `free -g` first.
+  2.2 GiB, on Qwen3-0.6B at 4096 positions 12 GiB — CHAT_PLAN §32.3); run one
+  such job at a time and check `free -g` first.
 - **Gate:** the summary lines — pool MiB (weights / KV caches /
   intermediates) close to `llama_fit.py`'s estimate and < ~920; no
   `missing driver files` warning (drivers come from

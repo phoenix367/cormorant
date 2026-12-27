@@ -626,6 +626,63 @@ def bf16(x):
 HOST_READ = ("q0", "k0", "g", "u", "o", "d")
 
 
+class EncodedWeights(dict):
+    """An emulation's encoded weights (Model.w), held small and given back on every read as
+    the arrays the encoding made — a transient copy with the same bits: an integer grid
+    (the int8 weights, int64) in the narrowest of int8 / int16 that holds it, a float64
+    grid of int16 values (the int16 path) as int16 with its negative zeros noted.
+    Qwen3-0.6B's 8-bit model: 4.5 GB of weights as 0.6 (llm_sched_check.py)."""
+
+    class _Packed:
+        __slots__ = ("a", "dtype", "negz")
+
+        def __init__(self, a, dtype, negz):
+            self.a, self.dtype, self.negz = a, dtype, negz
+
+        def unpack(self):
+            out = self.a.astype(self.dtype)
+            if self.negz is not None:
+                np.put(out, self.negz, -0.0)
+            return out
+
+    @classmethod
+    def pack(cls, v):
+        if isinstance(v, tuple):
+            return tuple(cls.pack(x) for x in v)
+        if not isinstance(v, np.ndarray) or v.size < 4096:
+            return v
+        lo, hi = v.min(), v.max()
+        if v.dtype.kind == "i":
+            for t in (np.int8, np.int16):
+                if np.iinfo(t).min <= lo and hi <= np.iinfo(t).max:
+                    return cls._Packed(v.astype(t), v.dtype, None)
+        elif v.dtype == np.float64 and I16_LO <= lo and hi <= I16_HI and np.array_equal(np.rint(v), v):
+            negz = np.flatnonzero((v == 0) & np.signbit(v))
+            return cls._Packed(v.astype(np.int16), v.dtype, negz if negz.size else None)
+        return v
+
+    @classmethod
+    def unpack(cls, v):
+        if isinstance(v, tuple):
+            return tuple(cls.unpack(x) for x in v)
+        return v.unpack() if isinstance(v, cls._Packed) else v
+
+    def __setitem__(self, k, v):
+        super().__setitem__(k, self.pack(v))
+
+    def __getitem__(self, k):
+        return self.unpack(super().__getitem__(k))
+
+    def get(self, k, default=None):
+        return self[k] if k in self else default
+
+    def values(self):
+        return [self[k] for k in self]
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+
 class Model:
     """numpy Llama forward.
 
@@ -719,7 +776,7 @@ class Model:
         if base is not None and not self.q:
             self.w = base.w
         else:
-            self.w = {}
+            self.w = EncodedWeights() if self.q else {}
             for l in range(L):
                 for key, (name, ci, co) in LINEARS.items():
                     self.w[(l, key)] = self._enc(W[f"model.layers.{l}.{name}.weight"].T, l, key, ci, co)

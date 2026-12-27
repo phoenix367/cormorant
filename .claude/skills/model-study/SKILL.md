@@ -57,7 +57,8 @@ op (`src/host_nodes.py`: numpy reference + C helper), a pattern fusion
 - Dev PC (46 GB): generating a Llama library takes 0.6 GiB (135M) /
   0.8 GiB (360M) of RAM, its weights in a store on disk beside the output
   (about 7 bytes per parameter: 360M 2.5 GB; CHAT_PLAN §32.2);
-  `llm_sched_check.py` more (135M: 5.1 GB) — one at a time.
+  `llm_sched_check.py` more (135M: 2.2 GiB; Qwen3-0.6B at 4096 positions:
+  12 GiB, CHAT_PLAN §32.3) — one at a time.
 
 **2.3 Numerics — the core.**
 1. A float reference, validated first: numpy vs onnxruntime (≤ 1e-5) or vs

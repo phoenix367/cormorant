@@ -350,9 +350,8 @@ class SimSession:
         self.ctx = ctx
         self.buckets = tuple(sorted(buckets))
         self.states: Dict[str, np.ndarray] = {}
-        for cg in cgs.values():
-            for k, v in cg.initial_states().items():
-                self.states.setdefault(k, v)
+        for cg in cgs.values():            # one copy each (Qwen3's 4096-position caches: 1.9 GB)
+            self.states.update(cg.initial_states(skip=self.states))
         self.pos = 1
         self.trace: List[dict] = []            # (entry, arrays) of the last call, optional
 

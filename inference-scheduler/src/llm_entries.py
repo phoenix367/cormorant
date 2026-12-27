@@ -41,7 +41,6 @@ import time
 from collections.abc import MutableMapping
 from typing import Callable, Dict, List, Optional, Tuple
 
-import numpy as np
 import onnx
 
 from ._matmul_hw_config import MATMUL_GEMV_MAX_M
@@ -228,7 +227,7 @@ def entry_graphs(models: Dict[str, onnx.ModelProto], *, prefill_engine: str = "c
     Llama project holds one copy of each array plus one entry's model at a
     time (SmolLM2-360M: 7.7 GiB peak for the whole generation)."""
     log = log or (lambda _msg: None)
-    pool: Dict[Tuple[str, str], np.ndarray] = {}
+    pool: Dict[Tuple[str, str], list] = {}         # weak references (graph.share_constant_arrays)
     mode = matmul_on_conv or ("auto" if prefill_engine == "conv" else "off")
     kws = GEMV_KWS if MATMUL_GEMV_MAX_M > 0 else None
     graphs: Dict[str, OnnxGraph] = {}

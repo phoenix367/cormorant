@@ -90,6 +90,30 @@ class TestLlama8(_Tiny, unittest.TestCase):
                     self.assertNotIn(k, src)
                 self.assertEqual(src.count("llm_attn_merge("), src.count("static void llm_attn_merge("))
 
+    def test_entries_share_the_weights(self):
+        """The entries hold one copy of each weight: ConvKernel8's finalize writes the
+        weights anew after the first sharing pass, and the replacements are shared at the
+        second (graph.share_constant_arrays) — the simulation gates hold one copy, not one per
+        entry."""
+        from src.llm_entries import EntryModels, entry_graphs
+        em = EntryModels()
+        em.add("decode", lambda: self._fe().entry("decode"))
+        for T in BUCKETS:
+            em.add(f"prefill_{T}", lambda T=T: self._fe().entry("prefill", T))
+        em.add("head", lambda: self._fe().entry("head"))
+        gs = dict(entry_graphs(em))
+        n = 0
+        for name, t in gs["decode"]._tensors.items():
+            for e in [f"prefill_{T}" for T in BUCKETS] + ["head"]:
+                u = gs[e]._tensors.get(name)
+                for attr in ("data", "packed_data", "wexp", "init_data"):
+                    a, b = getattr(t, attr, None), getattr(u, attr, None)
+                    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.nbytes >= 4096:
+                        if a.shape == b.shape and np.array_equal(a, b):
+                            self.assertIs(a, b, f"{e}: {name}.{attr}")
+                            n += 1
+        self.assertGreater(n, 0)
+
     def test_session_matches_study(self):
         """Prefills of one and two chunks, then decode steps: the logits after every call
         bit for bit."""
@@ -450,7 +474,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("16 passed", r.stdout)
+        self.assertIn("17 passed", r.stdout)
 
 
 if __name__ == "__main__":

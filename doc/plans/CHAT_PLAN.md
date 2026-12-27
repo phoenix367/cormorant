@@ -3188,6 +3188,59 @@ the encoded one raises, the storage words and the hard link, the 8-bit int8 form
 `encode_b` and the W8A16 simulation) and `test_graph_builder.py` (encoded, deferred, raw on the
 8-bit platform); the nine projects of §32 compared file by file with §32.1's.
 
+### 32.3 The simulation gate's memory (2026-12-27)
+
+`llm_sched_check.py` held far more than the generator: on Qwen3-0.6B at 4096 positions
+(§33) it reached 28.3 GB before its first prompt and was stopped, the dev PC's other
+programs leaving no room.  Five causes, largest first:
+
+1. **The entries did not share their 8-bit weights.**  `graph.share_constant_arrays` kept one
+   array per (name, attribute) and gave it to the next entry that held an equal one.  On the
+   8-bit platform ConvKernel8's finalize writes the weights anew after the first sharing pass,
+   so the pool kept the replaced arrays alive and the finished ones were never shared: a copy
+   of every weight per entry (Qwen3-0.6B: 1.6 GB each, five entries).  The pool now holds weak
+   references to every array of a name a graph still holds and shares with any live, equal
+   one; the second call after finalize shares the finished arrays.  On the tiny 8-bit model the
+   old pool shared 3 of 17 equal arrays, now all of them (`TestLlama8.test_entries_share_the_weights`).
+2. **The emulation's weights were int64 / float64.**  `llm_study.Model.w` of a quantized model is
+   now an `EncodedWeights` dict: the int8 weights' integer grid in the narrowest of int8 / int16,
+   the int16 path's float64 grid as int16 with its negative zeros noted; each read gives back
+   the array the encoding made, bit for bit (a transient copy).  Qwen3-0.6B's 8-bit model:
+   4.5 GB as 0.6.
+3. **The float model lived through the run** — it serves only the attention sink's token at
+   position 0.  The gate builds the quantized model first, computes the sink's K / V once
+   (kept per token, `Model._sink`) and drops the float model (Qwen3-0.6B: 4.5 GB).
+4. **The checkpoint and the entries' weights in memory.**  The checkpoint is read lazily
+   (`load_model(lazy=True)`), and the graphs are built with the generator's weight store
+   active (§32, beside `--save`; `AXI_WEIGHT_STORE` as there), trimmed once the code generators
+   exist: the weights become mapped files, which the kernel can drop and read again.
+5. **The session's states.**  `SimSession` made every entry's initial states and kept the
+   first of each — four throwaway float64 copies of the KV caches (Qwen3 at 4096 positions:
+   1.9 GB each); it now makes each once (`initial_states(skip=...)`).  Each prompt's session
+   and study sequence are freed before the next (3.7 GB at 4096 positions).
+
+Peak memory, before → after (`/usr/bin/time` and a 0.2 s sampler of the process's anonymous
+and file-backed memory; the mapped store's pages count in the resident peak but the kernel
+can drop them, so the anonymous peak is what must fit):
+
+| run | before | after: resident (anonymous) | time |
+|---|---|---|---|
+| SmolLM2-135M, 8-bit: 3 prompts + a second turn, 32 decode steps | 5.5 GiB | **2.2 GiB** (1.5) | 6 min 9 s → 5 min 32 s |
+| the same, `AXI_WEIGHT_STORE=off` | | 3.3 GiB (2.7) | 6 min 31 s |
+| Qwen3-0.6B at 4096 positions, setup | 28.3 GB, stopped | **10.3 GiB** | 7 min 21 s |
+| Qwen3-0.6B, the 3954-token prompt, 4 decode steps | — | **11.9 GiB** (7.8) | 55 min |
+
+The saved results are byte-identical to the old code's (135M, with and without the store).
+With causes 1–3 alone (lazy reading included) the full Qwen3 gate — five conversation parts
+× 33 logits vectors, the 3954-token prompt included — passed in 1 h 26 min at 16.4 GiB
+(§33).  The store costs no time: the 135M run is as fast with it as without (the old code's
+6 min 9 s in between).
+
+Checks: `TestLlama8.test_entries_share_the_weights` (equal arrays of the decode, prefill and
+head entries are one object), `TestEncodedWeights.test_round_trip` (int8 / int16 grids, a
+float64 grid with negative zeros, F order, kept arrays: same dtype, shape, layout and bits);
+the scheduler suite, the chat suite, lint and the facts check.
+
 ## 33. Qwen3-0.6B on the 8-bit configuration (2026-12-23)
 
 **Verdict: GO with an int16 K cache** — the 8-bit policy of the other chat models loses
@@ -3336,7 +3389,7 @@ Piper and stories15M in 67 s (three loads; the 1024-position library had loaded 
 
 **Gates, all bit-exact** — the gate prompts gain `long-context` (`llm_study.LONG_PROMPTS`,
 1541 tokens: past 1024 keys for P·V and the softmax and past 1280 for q·Kᵀ):
-- `llm_sched_check.py`: 5 prompts × 33 logits vectors (41 min, 28 GB);
+- `llm_sched_check.py`: 5 prompts × 33 logits vectors (41 min, 28 GB before §32.3);
 - `llm_host_emu.py`: 5 × 33 on the first softmax version (2 h 44 min, 21 GB); the second
   differs from it in that one C function, checked by `TestQwen3LongContext` and on the board;
 - the board (`llm_board.py --reopen`): 5 × 33 with the R5 driving and again with the A53, both
@@ -3396,9 +3449,11 @@ prompt `long-context-4k` (`llm_study.LONG_PROMPTS`, 3955 tokens: the fourth q·K
 instead of `long-context`.  The tiny Qwen3 at 2816 positions (`TestQwen3LongContext4k`:
 interleave 4, three key ranges): a session of two 1300-token prefills equals the study, and
 the C at position 2600 equals the simulation.  The library: generated in 9 min 22 s, 9.5 GB
-peak; pool 1034.7 MiB (`cma_mb` 1101).  `llm_sched_check.py` stopped after its setup at
-28.3 GB, the dev PC's other programs leaving too little memory; it, `llm_host_emu.py` (about
-6 h for the 3955-token prompt) and the board gates are still to run.  Projected from the
+peak; pool 1034.7 MiB (`cma_mb` 1101).  `llm_sched_check.py` first stopped after its setup at
+28.3 GB, the dev PC's other programs leaving too little memory; after §32.3 it passed: 5
+prompts × 33 logits vectors bit-exact, the 3954-token prompt included (1 h 26 min, 16.4 GiB;
+the final code holds 11.9 GiB on that prompt).  `llm_host_emu.py` (about 6 h for the
+3955-token prompt) and the board gates are still to run.  Projected from the
 2048 board numbers: decode about 270 ms / token near position 4096, and about 70 s to the
 first token of a prompt that fills the context.
 
@@ -3419,7 +3474,7 @@ AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/generate_llm_project
     --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --model-name qwen3-0.6b \
     --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_qwen3_0_6b_i8         # 9 min; context 4096 (llm_models.json)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_sched_check.py \
-    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min at 2048, + long-context(-4k)
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min at 2048; 1 h 26 min at 4096 (§32.3)
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_host_emu.py \
     --project ../demo/chat/build/llm_project_qwen3_0_6b_i8                             # 2 h 44 min
 AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
