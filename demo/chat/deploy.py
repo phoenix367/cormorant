@@ -289,6 +289,7 @@ def _llm_model_entry(cfg: dict, name: str, spec: dict) -> dict:
             "weights_dir": spec.get("weights_dir"), "model_id": spec.get("model_id"),
             "tokenizer": str(chat_path(spec["tokenizer"]) if spec.get("tokenizer") else assets / "tokenizer.json"),
             "cma_mb": cma, "reserve": spec.get("reserve"), "sampling": spec.get("sampling") or {},
+            "template_kwargs": spec.get("template_kwargs") or {},
             "install": f"llm_board.py --project {os.path.relpath(project, CHAT)} --install-only"}
 
 
@@ -317,9 +318,12 @@ def llm_entries(cfg: dict) -> List[dict]:
 def llm_descriptor(cfg: dict, e: dict) -> dict:
     """The descriptor kv260_chat_server.py --llm-model reads (llm_backend)."""
     d = cfg["remote"]["dir"]
-    return {"kind": e["kind"], "lib": e["lib"], "weights": e["weights_dir"],
-            "tokenizer": f"{d}/{e['sub']}/tokenizer.json", "model_id": e["model_id"],
-            "cma_mb": e["cma_mb"], "reserve": e["reserve"], "sampling": e["sampling"]}
+    out = {"kind": e["kind"], "lib": e["lib"], "weights": e["weights_dir"],
+           "tokenizer": f"{d}/{e['sub']}/tokenizer.json", "model_id": e["model_id"],
+           "cma_mb": e["cma_mb"], "reserve": e["reserve"], "sampling": e["sampling"]}
+    if e.get("template_kwargs"):          # the chat template's variables (Qwen3: enable_thinking)
+        out["template_kwargs"] = e["template_kwargs"]
+    return out
 
 
 def uses_vlm(cfg: dict) -> bool:

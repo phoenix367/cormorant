@@ -146,6 +146,59 @@ class TestBlocksVsTransformers(unittest.TestCase):
         self.assertIn("blocks equal transformers", r.stdout)
 
 
+class TestEncodedWeights(unittest.TestCase):
+    """llm_study.EncodedWeights (the emulation's weights, held as int8 / int16 for
+    llm_sched_check.py): every read gives back the array the encoding made, bit for bit —
+    dtype, shape, layout, the int16 path's negative zeros — and what is not on a grid
+    stays as it was."""
+
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy")
+        import llm_study
+        self.EW = llm_study.EncodedWeights
+
+    def same(self, a, b):
+        import numpy as np
+        self.assertEqual((a.dtype, a.shape, a.flags.f_contiguous), (b.dtype, b.shape, b.flags.f_contiguous))
+        np.testing.assert_array_equal(np.ascontiguousarray(a).view(np.uint8), np.ascontiguousarray(b).view(np.uint8))
+
+    def test_round_trip(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        i8 = rng.integers(-127, 128, (96, 64)).astype(np.int64)                 # the int8 weights
+        i16 = rng.integers(-32768, 32768, (64, 96)).astype(np.int64)
+        g16 = np.round(rng.normal(0, 3000, (128, 64)))                          # the int16 path's grid
+        g16[g16 == 0] = -0.0
+        g16[3, 5] = -0.0
+        g16_f = np.asfortranarray(g16)
+        cases = {"i8": (i8, np.ones(64)), "i16": i16, "g16": g16, "g16_f": g16_f,
+                 "float": rng.normal(size=(64, 96)), "big": np.full((64, 96), 40000.0),
+                 "small": np.arange(10, dtype=np.int64)}
+        w = self.EW()
+        for k, v in cases.items():
+            w[k] = v
+        packed = dict.__getitem__(w, "i8")[0]
+        self.assertEqual(packed.a.dtype, np.int8)
+        self.assertEqual(dict.__getitem__(w, "i16").a.dtype, np.int16)
+        self.assertEqual(dict.__getitem__(w, "g16").a.dtype, np.int16)
+        self.assertIs(dict.__getitem__(w, "float"), cases["float"])           # off the grid: as is
+        self.assertIs(dict.__getitem__(w, "big"), cases["big"])               # beyond int16: as is
+        for k, v in cases.items():
+            got = w[k]
+            if isinstance(v, tuple):
+                self.assertIsInstance(got, tuple)
+                for a, b in zip(got, v):
+                    self.same(a, b)
+            else:
+                self.same(got, v)
+        self.assertEqual(sorted(dict(w.items())), sorted(cases))
+        self.same(w.get("g16"), g16)
+        self.assertIsNone(w.get("none"))
+
+
 class TestNames(unittest.TestCase):
 
     def test_tag_and_paths(self):

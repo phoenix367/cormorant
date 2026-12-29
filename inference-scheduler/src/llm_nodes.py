@@ -1079,6 +1079,8 @@ class LlmAttnPrepNode(LlmNode):
         _require(list(y.shape) == [KV, HD, G * T], node, f"qx must be [{KV}][{HD}][{G * T}]")
         fq = np.asarray(_attr_ints(a, "q_exp", node, H), np.int64)
         i8 = ck.dma == "i8"
+        _require(cv.dma == ck.dma, node, "the host prep's caches: both int8 or both int16 (an int16 K "
+                                         "cache beside an int8 V cache: the row-ops unit's prep only)")
         if i8:
             _require(kw == 1 and cv.group_kw == 1 and HD % 2 == 0 and int(a.get("rowops_cache", 0)) == 0,
                      node, "int8 caches: the q image at qk_kw = 1, the V rows not interleaved, an even "

@@ -8,6 +8,7 @@ without a player, and the text sent for speech."""
 
 import contextlib
 import io
+import json
 import os
 import shlex
 import sys
@@ -238,6 +239,73 @@ class ChatClientNoChatModel(unittest.TestCase):
         self.assertIn("w163", text)
         self.assertIn("the server serves no chat model; /listen FILE transcribes", text)
         self.assertNotIn("error", text)
+
+
+class ChatClientThinking(unittest.TestCase):
+    """--thinking / --no-thinking and /thinking send a reasoning model's
+    chat_template_kwargs (Qwen3's enable_thinking; nothing by default); its
+    reasoning between <think> and </think> prints dimmed, a tag split across
+    stream pieces too, the terminal never left dimmed; it is neither spoken
+    nor sent back in the history (an answer cut off while thinking: empty)."""
+
+    REPLY = "<think>\nhm\n</think>\n\nSix."
+
+    def run_chat(self, argv, stdin=""):
+        bodies = []
+
+        def fake_call(args, path, body=None):
+            if path == "/models":
+                return io.BytesIO(json.dumps({"data": [{"id": "qwen3-fake"}]}).encode())
+            bodies.append(body)
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": self.REPLY},
+                                                       "finish_reason": "stop"}]}).encode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+                mock.patch.object(chat, "call", fake_call):
+            rc = chat.main(["--no-stream", "--no-banner", "--player", "none"] + argv)
+        self.bodies = bodies
+        return rc, out.getvalue(), [b.get("chat_template_kwargs") for b in bodies]
+
+    def test_options(self):
+        for flag, want in (([], None), (["--thinking"], {"enable_thinking": True}),
+                           (["--no-thinking"], {"enable_thinking": False})):
+            rc, text, sent = self.run_chat(flag + ["-q", "3 + 5 - 2 apples?"])
+            self.assertEqual((rc, sent), (0, [want]), (flag, text))
+            self.assertIn(self.REPLY, text)
+
+    def test_repl_command(self):
+        rc, text, sent = self.run_chat([], "a\n/thinking\nb\n/thinking off\nc\n/thinking on\nd\n"
+                                           "/thinking maybe\n/quit\n")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(sent, [None, {"enable_thinking": True}, {"enable_thinking": False},
+                                {"enable_thinking": True}])
+        self.assertIn("usage: /thinking [on|off]", text)
+
+    def test_history_without_reasoning(self):
+        for reply, kept in ((self.REPLY, "Six."), ("<think>\ncut off by the context", "")):
+            self.REPLY = reply
+            rc, text, _ = self.run_chat(["--thinking"], "a\nb\n/quit\n")
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(self.bodies[1]["messages"][1], {"role": "assistant", "content": kept})
+
+    def test_reasoning_dimmed(self):
+        def printed(pieces):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(chat, "DIM", "<D>"), \
+                    mock.patch.object(chat, "RST", "<R>"):
+                a = chat.Answer()
+                for p in pieces:
+                    a.write(p)
+                a.close()
+            return out.getvalue()
+        self.assertEqual(printed(["Hi <th", "ink>\nhm\n</thi", "nk>\n\nSix <", " 7"]),
+                         "Hi <D><think>\nhm\n</think><R>\n\nSix < 7")
+        self.assertEqual(printed(["<think>still going"]), "<D><think>still going<R>")   # cut off: reset
+        self.assertEqual(printed(["no reasoning <"]), "no reasoning <")
+
+    def test_reasoning_not_spoken(self):
+        self.assertEqual(chat.speech_text(self.REPLY), "Six.")
+        self.assertEqual(chat.speech_text("<think>\nstill going"), "")
 
 
 class SpeechText(unittest.TestCase):

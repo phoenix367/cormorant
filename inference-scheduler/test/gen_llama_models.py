@@ -135,16 +135,17 @@ def calibrate(cfg: dict, W: dict, policy: str = POLICY, seed: int = 1, n_seq: in
     return out
 
 
-def study_model(cfg: dict, W: dict, formats: dict, policy: str = POLICY):
+def study_model(cfg: dict, W: dict, formats: dict, policy: str = POLICY, positions: int = 0):
     """The study's emulation of `policy` with the given formats (keys
-    "cls@layer" -> (cls, layer))."""
+    "cls@layer" -> (cls, layer); RoPE tables of ``positions`` rows beyond the
+    study's 2 x CTX)."""
     sc = study_cfg(cfg)
     fmt = {}
     for k, v in formats["exponents"].items():
         cls_, l = k.split("@")
         fmt[(cls_, int(l))] = v if isinstance(v, int) else np.asarray(v, np.int64)
-    fm = study.Model(W, sc, None)
-    return study.Model(W, sc, study.policy_spec(policy), fmt, sink_model=fm), sc
+    fm = study.Model(W, sc, None, positions=positions)
+    return study.Model(W, sc, study.policy_spec(policy), fmt, sink_model=fm, positions=positions), sc
 
 
 def frontend(cfg: dict, W: dict, formats: dict, ctx: int = TINY_CTX, name: str = "llama_tiny",

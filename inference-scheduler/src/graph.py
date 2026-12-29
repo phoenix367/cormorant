@@ -21,6 +21,7 @@ OnnxGraph
 from __future__ import annotations
 import functools
 import os
+import weakref
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -204,22 +205,34 @@ def _checked_inferred(model: onnx.ModelProto):
     return work, held
 
 
-def share_constant_arrays(g: "OnnxGraph", pool: Dict[Tuple[str, str], np.ndarray]) -> None:
+def share_constant_arrays(g: "OnnxGraph", pool: "Dict[Tuple[str, str], List[weakref.ref]]") -> None:
     """Point g's constant arrays — tensor data, packed images, weight
-    exponents, state initial values and the nodes' host tables — at the
-    arrays ``pool`` holds for the same name when their contents are equal
+    exponents, state initial values and the nodes' host tables — at an
+    array ``pool`` holds for the same name when their contents are equal
     (the entries of one model share every weight): one copy per array in
     memory instead of one per graph.  New arrays join the pool.  The arrays
-    are read-only once encoded."""
+    are read-only once encoded.
+
+    The pool holds weak references, every array of a name a graph still
+    holds: an array a later pass replaced (the 8-bit platform's finalize
+    writes the weights anew after the first call) leaves it with its graph,
+    and the replacement is shared at the next call — the old way, one
+    array per name, kept the replaced one alive and the replacements
+    unshared, a copy of every weight per entry (Qwen3-0.6B: 1.6 GB each)."""
     def share(obj, attr: str, key: Tuple[str, str]) -> None:
         a = getattr(obj, attr, None)
         if not isinstance(a, np.ndarray) or a.nbytes < 4096:
             return
-        b = pool.get(key)
-        if b is None:
-            pool[key] = a
-        elif b is not a and b.dtype == a.dtype and b.shape == a.shape and np.array_equal(a, b):
-            setattr(obj, attr, b)
+        live = [r for r in pool.get(key, ()) if r() is not None]
+        pool[key] = live
+        for r in live:
+            b = r()
+            if b is a:
+                return
+            if b is not None and b.dtype == a.dtype and b.shape == a.shape and np.array_equal(a, b):
+                setattr(obj, attr, b)
+                return
+        live.append(weakref.ref(a))
 
     for t in g._tensors.values():
         for attr in ("data", "packed_data", "wexp", "init_data"):
@@ -588,7 +601,7 @@ class OnnxGraph:
                  fc_conv="auto",
                  dw_slice="auto",
                  plan: "PlanOptions" = None,
-                 array_pool: "Dict[Tuple[str, str], np.ndarray]" = None) -> None:
+                 array_pool: "Dict[Tuple[str, str], list]" = None) -> None:
         """
         fuse_act: fold a Relu / Clip(0,6) node into the VectorOP node that
         produces its input (the kernel's `act` register) when the producer's
@@ -666,8 +679,9 @@ class OnnxGraph:
         array_pool: a dict shared by the graphs of one model (the entries
         of a Llama project, src/llm_entries.py): constant arrays equal to a
         pooled one of the same name are replaced by it
-        (``share_constant_arrays``) — once the weights are encoded and again
-        at the end — so the model's graphs hold one copy of each.
+        (``share_constant_arrays``, weak references) — once the weights are
+        encoded and again at the end — so the model's graphs hold one copy
+        of each.
 
         Always applied (these ops were unsupported before): ``Constant``
         nodes become initializers and ``Split`` is lowered to one ``Slice``

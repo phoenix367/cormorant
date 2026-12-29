@@ -299,8 +299,12 @@ class Smollm2Backend(Backend):
                  reserve: int = 256, repeat_last_n: int = 64, prefill_chunk: int = 0,
                  cma_mb: Optional[float] = None, dry_penalty_last_n: int = -1,
                  dry_sequence_breakers: Sequence[str] = DRY_BREAKERS, loop_guard: bool = True,
-                 model_id: Optional[str] = None, default_model_id: Optional[str] = None):
+                 model_id: Optional[str] = None, default_model_id: Optional[str] = None,
+                 template_kwargs: Optional[Dict[str, Any]] = None):
         self.engine = engine
+        # the chat template's own variables by default (the descriptor's template_kwargs:
+        # Qwen3's {"enable_thinking": false}); a request's chat_template_kwargs override them
+        self.template_kwargs = self._template_kwargs(template_kwargs or {}, "template_kwargs")
         # The served model id: explicit, else the library's own name
         # (libsmollm2_360m.so reports smollm2-360m-instruct), else
         # default_model_id (a library without llm_model_name(), a fake),
@@ -355,7 +359,7 @@ class Smollm2Backend(Backend):
                                f"template (tokenizer_config.json, chat_template.jinja / .json beside "
                                f"tokenizer.json) — a base model is served as a text model")
         self.builder = chat_template.PromptBuilder(self.profile.chat_template, _plain_encoder(tok))
-        if self.builder.ids([{"role": "user", "content": "Hi"}])[0] != self.bos:
+        if self.builder.ids([{"role": "user", "content": "Hi"}], **self.template_kwargs)[0] != self.bos:
             raise RuntimeError(f"the chat template's prompts do not start with the sink token {self.bos}")
         self.host_load_s = time.monotonic() - t0
 
@@ -518,6 +522,21 @@ class Smollm2Backend(Backend):
                                code="invalid_value")
         return tuple(v)
 
+    @staticmethod
+    def _template_kwargs(v: Any, field: str) -> Dict[str, Any]:
+        """chat_template_kwargs (vLLM's name): the template's own variables, a JSON object
+        of at most 16 names to booleans, numbers, strings (<= 256 characters) or null;
+        the template's fixed inputs (messages, tools, the special tokens) are not among them."""
+        fixed = {"messages", "tools", "documents", "add_generation_prompt"} | set(chat_template.SPECIAL_TOKEN_KEYS)
+        if (not isinstance(v, dict) or len(v) > 16
+                or any(not isinstance(k, str) or not k.isidentifier() or k in fixed for k in v)
+                or any(not (x is None or isinstance(x, (bool, int, float))
+                            or (isinstance(x, str) and len(x) <= 256)) for x in v.values())):
+            raise BackendError(f"Invalid '{field}': expected an object of at most 16 template variables "
+                               f"(not messages, tools, add_generation_prompt or a special token) with "
+                               f"boolean, number, short string or null values.", field, code="invalid_value")
+        return dict(v)
+
     def prepare(self, req: ChatRequest) -> Job:
         t0 = time.monotonic()
         if self.tok is None:
@@ -535,11 +554,14 @@ class Smollm2Backend(Backend):
         loop_guard = self.loop_guard if lg is None else lg
         msgs = [dict(m, role="system" if m["role"] == "developer" else m["role"])
                 for m in req.messages]
+        tkw = (req.raw or {}).get("chat_template_kwargs")
+        tkw = {**self.template_kwargs, **(self._template_kwargs(tkw, "chat_template_kwargs") if tkw is not None
+                                          else {})}
         reserve = min(req.max_tokens, self.reserve) if req.max_tokens else self.reserve
         budget = self.ctx - reserve
         with self._prep_lock:
             try:
-                ids, _, dropped = self.builder.fit(msgs, budget)
+                ids, _, dropped = self.builder.fit(msgs, budget, **tkw)
             except chat_template.ContextTooLong as e:
                 raise BackendError(f"{e} This model's context is {self.ctx} tokens.", "messages",
                                    code="context_length_exceeded") from None

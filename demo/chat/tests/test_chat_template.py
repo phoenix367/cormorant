@@ -93,6 +93,21 @@ class TestPromptBuilder(unittest.TestCase):
         with self.assertRaises(ct.ContextTooLong):
             pb.fit(long, 10)
 
+    def test_template_variables(self):
+        """The template's own variables (apply_chat_template's extra kwargs, Qwen3's
+        enable_thinking) reach the rendering of ids() and of every fit() attempt."""
+        think = CHATML.replace("{{ '<|im_start|>assistant\\n' }}",
+                               "{{ '<|im_start|>assistant\\n' }}{% if enable_thinking is defined and "
+                               "enable_thinking is false %}{{ '<think>\\n\\n</think>\\n\\n' }}{% endif %}")
+        self.assertNotEqual(think, CHATML)
+        pb = ct.PromptBuilder(ct.ChatTemplate(think), encode)
+        self.assertEqual(pb.ids(CONV), encode(chatml.render(CONV)))
+        off = encode(chatml.render(CONV) + "<think>\n\n</think>\n\n")
+        self.assertEqual(pb.ids(CONV, enable_thinking=False), off)
+        self.assertEqual(pb.fit(CONV, len(off), enable_thinking=False)[0], off)
+        with self.assertRaises(ct.ContextTooLong):           # the empty think block counts
+            pb.fit(CONV[2:], len(encode(chatml.render(CONV[2:]))), enable_thinking=False)
+
     @unittest.skipUnless(os.path.exists(os.path.join(SMOLLM2, "tokenizer.json")), "SmolLM2 assets")
     def test_smollm2_checkpoint_ids_as_chatml(self):
         """SmolLM2's own template + tokenizer give chatml.py's block-wise ids."""

@@ -481,7 +481,9 @@ After dispatch, `OnnxGraph.__init__` runs these passes in this order:
 2. `numeric.check`, then `numeric.encode_matmul_weights` /
    `encode_conv_weights` when the model has numeric metadata (§4.3).
 3. `share_constant_arrays` — with `array_pool`, constant arrays equal to an
-   earlier entry's are replaced by that array.
+   earlier entry's are replaced by that array.  The pool holds weak
+   references to every array of a name a graph still holds, so an array a
+   later pass replaces is not kept alive.
 4. `_fuse_activations` (`fuse_act`) — a `Relu`, `Clip(0,6)` or
    activation-unit node is folded into the VectorOP node that produces its
    input, as that node's `act` register (and `alpha` for LeakyReLU).  The
@@ -505,7 +507,9 @@ After dispatch, `OnnxGraph.__init__` runs these passes in this order:
 10. `_choose_slice_views` — a contiguous, 64-byte-aligned `Slice` piece of
     an internal pool buffer becomes a zero-cost view (`SliceNode.is_view`).
 11. `--plan` only: `order_search.plan_order` — a faster issue order (§13).
-12. `share_constant_arrays` again.
+12. `share_constant_arrays` again: the arrays the passes replaced (the
+    8-bit platform's ConvKernel8 finalize writes the weights anew) are
+    shared now.
 
 Each pass records what it did for `report.md`: `gemm_decomposed_count`,
 `split_lowered_count`, `fc_conv_stats`, `s2d_stem_count`, `fusion_counts`,

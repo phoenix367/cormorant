@@ -207,6 +207,16 @@ WINDOW_PROMPTS = [
     ("long-summary", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
                        + "\n\n".join([PARAGRAPH] * 5)}]),
 ]
+# ... and beyond 1280 positions (llm_project.gate_prompts of a library whose context exceeds
+# CONTEXT — two q.K^T key ranges, the prefill softmax beyond the unit's 1024 keys) or, at a
+# context of 4096 (Qwen3-0.6B's), beyond 3840: Qwen3's 3955 tokens, four key ranges
+# (doc/plans/CHAT_PLAN.md §33)
+LONG_PROMPTS = [
+    ("long-context", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
+                       + "\n\n".join([PARAGRAPH] * 12)}]),
+    ("long-context-4k", [{"role": "user", "content": "Summarize the following text in two sentences.\n\n"
+                          + "\n\n".join([PARAGRAPH] * 31)}]),
+]
 CALIB_PROMPTS = [
     [{"role": "user", "content": "Name three primary colors."}],
     [{"role": "user", "content": "Write a haiku about winter."}],
@@ -264,7 +274,7 @@ class Profile(llm_model.Profile):
     def __init__(self, assets):
         super().__init__(assets)
         self.prompts = PROMPTS if self.chat else STORY_PROMPTS
-        self.gate_extra = WINDOW_PROMPTS if self.chat else []     # gate-only prompts (not studied)
+        self.gate_extra = WINDOW_PROMPTS + LONG_PROMPTS if self.chat else []   # gate-only prompts (not studied)
         self.texts = (("heldout_wikitext2_test.txt", "calib_wikitext2_valid.txt") if self.chat
                       else tuple(n for n, _, _ in STORY_TEXTS))
 
@@ -616,6 +626,63 @@ def bf16(x):
 HOST_READ = ("q0", "k0", "g", "u", "o", "d")
 
 
+class EncodedWeights(dict):
+    """An emulation's encoded weights (Model.w), held small and given back on every read as
+    the arrays the encoding made — a transient copy with the same bits: an integer grid
+    (the int8 weights, int64) in the narrowest of int8 / int16 that holds it, a float64
+    grid of int16 values (the int16 path) as int16 with its negative zeros noted.
+    Qwen3-0.6B's 8-bit model: 4.5 GB of weights as 0.6 (llm_sched_check.py)."""
+
+    class _Packed:
+        __slots__ = ("a", "dtype", "negz")
+
+        def __init__(self, a, dtype, negz):
+            self.a, self.dtype, self.negz = a, dtype, negz
+
+        def unpack(self):
+            out = self.a.astype(self.dtype)
+            if self.negz is not None:
+                np.put(out, self.negz, -0.0)
+            return out
+
+    @classmethod
+    def pack(cls, v):
+        if isinstance(v, tuple):
+            return tuple(cls.pack(x) for x in v)
+        if not isinstance(v, np.ndarray) or v.size < 4096:
+            return v
+        lo, hi = v.min(), v.max()
+        if v.dtype.kind == "i":
+            for t in (np.int8, np.int16):
+                if np.iinfo(t).min <= lo and hi <= np.iinfo(t).max:
+                    return cls._Packed(v.astype(t), v.dtype, None)
+        elif v.dtype == np.float64 and I16_LO <= lo and hi <= I16_HI and np.array_equal(np.rint(v), v):
+            negz = np.flatnonzero((v == 0) & np.signbit(v))
+            return cls._Packed(v.astype(np.int16), v.dtype, negz if negz.size else None)
+        return v
+
+    @classmethod
+    def unpack(cls, v):
+        if isinstance(v, tuple):
+            return tuple(cls.unpack(x) for x in v)
+        return v.unpack() if isinstance(v, cls._Packed) else v
+
+    def __setitem__(self, k, v):
+        super().__setitem__(k, self.pack(v))
+
+    def __getitem__(self, k):
+        return self.unpack(super().__getitem__(k))
+
+    def get(self, k, default=None):
+        return self[k] if k in self else default
+
+    def values(self):
+        return [self[k] for k in self]
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+
 class Model:
     """numpy Llama forward.
 
@@ -630,14 +697,16 @@ class Model:
     from a float run of that token (sink_model), written into the cache at the
     cache's exponents (a constant of the application: position 0 is always
     <|im_start|>)."""
+    # positions: the RoPE tables' rows when a library holds more than 2 * CTX
+    # (Qwen3-0.6B's 4096, llm_project.context; doc/plans/CHAT_PLAN.md §33)
 
     # the 8-bit configuration's switches (set in __init__; the class defaults keep the models of
     # the other studies, which reuse these methods without this __init__, on the int16 path)
-    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = i8_r1 = i8_p16 = False
+    i8 = i8_attn = i8_head = i8_oblk = i8_head_a16 = i8_a16 = i8_pt = i8_r1 = i8_p16 = i8_k16 = False
     i8cal = None
 
     def __init__(self, W, cfg, pol=None, fmt=None, cos_sin=None, sink=None, sink_model=None,
-                 record_ch=False, base=None):
+                 record_ch=False, base=None, positions=0):
         self.cfg = cfg
         self.pol = pol or {}
         self.q = pol is not None
@@ -668,6 +737,10 @@ class Model:
         # INT8_PLAN §11.9: without MatmulKernel8, P.V writes the o input as int16 at the pv
         # class's coarsest exponent and o_proj is a W8A16 linear like the others (i8o16)
         self.i8_o16 = self.i8_attn and bool(self.pol.get("i8_o16"))
+        # the K cache int16 at the int16 policy's k exponents (i8k16; Qwen3, whose keys lose
+        # too much at one int8 exponent per head): ROPE writes k as int16, q.K^T on ConvKernel8
+        # with the cache as int16 conv weights (fmt b5: int8_spec.w16_operand) times the int8 q
+        self.i8_k16 = self.i8_attn and bool(self.pol.get("i8_k16"))
         self.fmt = fmt or {}
         if self.pol.get("res_bits") and ("res", cfg.L) in self.fmt:
             # the calibrated int32 residual's exponent (make_formats: a residual beyond 2^16)
@@ -682,7 +755,7 @@ class Model:
         self.grp = np.arange(H) // (H // KV)
         # the RoPE tables per kind (weights().rope_kinds: "global", a sliding layers' "local")
         cs = cos_sin if isinstance(cos_sin, dict) else ({"global": cos_sin} if cos_sin is not None else {})
-        self.cs = {k: cs[k] if k in cs else rope_tables(cfg, 2 * CTX, li)
+        self.cs = {k: cs[k] if k in cs else rope_tables(cfg, max(2 * CTX, int(positions)), li)
                    for k, li in weights().rope_kinds(cfg).items()}
         self.cos, self.sin = self.cs["global"]
         g64 = lambda n: W[n].astype(np.float64)
@@ -703,7 +776,7 @@ class Model:
         if base is not None and not self.q:
             self.w = base.w
         else:
-            self.w = {}
+            self.w = EncodedWeights() if self.q else {}
             for l in range(L):
                 for key, (name, ci, co) in LINEARS.items():
                     self.w[(l, key)] = self._enc(W[f"model.layers.{l}.{name}.weight"].T, l, key, ci, co)
@@ -955,8 +1028,14 @@ class Model:
         fq8, fk8 = f8("q8", h, int(fq) - 8), f8("k8", g, int(fk) - 8)
         fv8 = np.full(len(fv), f8("vc8", g, 0)) if ("vc8", l) in self.fmt else np.asarray(fv, np.int64) - 8
         q8 = np.clip(np.rint(qh * p2(fq8)), s8.I8_LO, s8.I8_HI).astype(np.int64)
-        k8 = np.clip(np.rint(Kg * p2(fk8)), s8.W8_LO, s8.W8_HI).astype(np.int64)
-        acc, g = s8.matmul(q8, fq8, 0, k8.T, np.full(Kg.shape[0], fk8), acc_bits=63)
+        if self.i8_k16:
+            # the int16 K cache at the k class's exponent (ROPE's int16 output) as ConvKernel8's
+            # int16 conv weights (fmt b5): w16_operand, products summed exactly, one rounding
+            k16 = s8.w16_operand(np.clip(np.rint(Kg * p2(int(fk))), I16_LO, I16_HI))
+            acc, g = s8.matmul_w8a16(q8, fq8, k16.T, np.full(Kg.shape[0], int(fk)), acc_bits=63)
+        else:
+            k8 = np.clip(np.rint(Kg * p2(fk8)), s8.W8_LO, s8.W8_HI).astype(np.int64)
+            acc, g = s8.matmul(q8, fq8, 0, k8.T, np.full(Kg.shape[0], fk8), acc_bits=63)
         acc = self.acc8(acc, "s", l)
         s = s8.requant(acc, g, int(fs), I16_LO, I16_HI) / p2(fs)
         p = self.softmax(s, mask, fs, self.P8_SRC, l, unit=unit)
@@ -1059,7 +1138,7 @@ class Model:
                 self._rope_raw[kind] = rowops().rope_tables_raw(cos, sin)
             cr, sr = self._rope_raw[kind]
             ev = self.Eh(cls, l, nh)
-            if self.i8_r1 and cls in ("q", "k"):
+            if self.i8_r1 and cls in ("q", "k") and not (self.i8_k16 and cls == "k"):
                 # RowOpsKernel8's K_I8: one rounding at the int8 exponents (I8Cal's q8 / k8,
                 # else the int16 ones - 8), saturated to [-127, 127]
                 c8 = cls + "8"
@@ -1083,7 +1162,8 @@ class Model:
         if (self.hattn or self.xattn) and cls == "q":   # RoPE(q) stays inside the float attention region
             self.stats.add(cls, l, float(np.abs(y).max()), 0, y.size)
             return y.reshape(T, nh, HD)
-        if self.q and self.i8_r1 and cls in ("q", "k") and not self.exact(cls):
+        if (self.q and self.i8_r1 and cls in ("q", "k") and not self.exact(cls)
+                and not (self.i8_k16 and cls == "k")):
             # the host prep of the 8-bit platform (heads beyond the unit's ROPE: hprep; src/llm_nodes.py
             # LlmAttnPrep i8): the double RoPE rounded once at the int8 exponents, saturated to
             # [-127, 127] as RowOpsKernel8's K_I8
@@ -1511,6 +1591,7 @@ _MODS = {"i8": dict(i8=True),
          "i8r1": dict(i8_r1=True),
          "i8p16": dict(i8_p16=True),
          "i8o16": dict(i8_o16=True),               # §11.9: P.V's o int16 at one exponent
+         "i8k16": dict(i8_k16=True),               # the K cache int16 (ConvKernel8's fmt b5 weights)
          "vsmx": dict(vsmx="prefill"),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),

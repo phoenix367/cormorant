@@ -3424,6 +3424,26 @@ word problem comes out as 8 apples, as float's does.  The pipeline:
 4. `llm_study.py study --assets OUT --ref-assets ASSETS`;
 5. `llm_study.py formats --assets OUT ...`, and the library from OUT.
 
+**Step 8: Qwen3-0.6B (2026-12-23).**  A ninth chat model, new to the stack, ported straight
+to the 8-bit configuration ([CHAT_PLAN §33](CHAT_PLAN.md#33-qwen3-06b-on-the-8-bit-configuration-2026-12-23)).
+The 8-bit policy above loses its keys — QK-norm leaves channels too uneven for one int8
+exponent per KV group (KL 0.62 against float) — so its K cache stays int16: the policy
+modifier `i8k16` (RowOpsKernel8's ROPE writes k as int16, q·Kᵀ on ConvKernel8 with the cache
+as int16 weights, format b5; no bitstream change).  KL 0.019, perplexity 18.89 against
+float's 18.59 on the original checkpoint; `libqwen3_0_6b.so` bit-exact in the simulation, on
+the host emulation and on the board with the R5 and with the A53 driving: 90 ms per token,
+prefill 16 / 256 in 99 / 1024 ms, pool 764 MiB (`cma_mb` 818).  Since 2026-12-24 its library
+holds 2048 positions, for the thinking mode, with no bitstream change: the V cache
+interleaved by 2 (P·V's in_ch, keys / 2 ≤ 1024), q·Kᵀ in key ranges of 1280 (out_ch), and a
+prefill's softmax beyond 1024 keys on the A53 (the unit's column mode stops at 1024); bit-exact
+on the board, pool 855 MiB (`cma_mb` 912).  Since 2026-12-26 the library is generated for 4096
+positions (the V cache interleaved by 4, four q·Kᵀ key ranges; pool 1035 MiB, `cma_mb` 1101;
+KL against float flat at 0.023–0.025 from 1024 to 4096 positions); bit-exact in the
+simulation (after the gate's memory pass, CHAT_PLAN §32.3), on the host emulation and on the
+board with the R5 and with the A53 driving (2026-12-27): 88–97 ms per token at positions 15–176,
+258–263 ms at positions 3955–3986, 57 s to prefill 3954 tokens; served since 2026-12-27,
+beside stories15M alone.
+
 ### 11.12 Timing: what "A 950 MHz SIMT Soft Processor" suggests (2026-12-02)
 
 Langhammer, Baeckler and Bozman, ACM TRETS 19(3), article 33, August 2026 [37]: an integer

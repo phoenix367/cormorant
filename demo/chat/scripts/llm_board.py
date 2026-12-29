@@ -62,6 +62,7 @@ import llm_project as lp                                           # noqa: E402
 BERT_SCRIPTS = os.path.join(lp.REPO, "demo", "bert_squad", "scripts")
 sys.path.insert(0, BERT_SCRIPTS)
 from deploy_and_run import _stream_exec, board_lock, lock_path, sync_weights  # noqa: E402
+from src import weight_store                                       # noqa: E402
 from src.remote import RemoteSession, _dim, _green, _red           # noqa: E402
 
 DEFAULT_PROJECT = llm_model.project_dir(llm_model.DEFAULT_MODEL)
@@ -305,15 +306,25 @@ def breakdown(profile: dict, layers: list, per: int = 1) -> dict:
 
 def check_logits(project: str, names: list, ids: dict, res: dict, logits_path: str,
                  decode: int, study_json: str = None) -> dict:
-    """Replay the board's tokens on SimSession; compare every logits vector."""
+    """Replay the board's tokens on SimSession; compare every logits vector.
+    The simulation's memory as llm_sched_check.py's (CHAT_PLAN §32.3): the
+    checkpoint read lazily, the entries' weights in a store beside the logits,
+    one session alive at a time."""
+    with weight_store.active(os.path.dirname(os.path.abspath(logits_path))):
+        return _check_logits(project, names, ids, res, logits_path, decode, study_json)
+
+
+def _check_logits(project, names, ids, res, logits_path, decode, study_json) -> dict:
     summary = json.load(open(os.path.join(project, "project.json")))
-    cfg, W, fmt, fd = lp.load_model(summary.get("assets"), summary.get("formats"))
+    cfg, W, fmt, fd = lp.load_model(summary.get("assets"), summary.get("formats"), lazy=True)
     fe = lp.frontend(cfg, W, fmt, ctx=summary["context"],
                      prefill_attn=summary.get("prefill_attn", "host"),
                      decode_attn=summary.get("decode_attn", "host"),
                      vsmx=summary.get("vsmx", False), rowops=summary.get("rowops"),
                      drope=summary.get("drope"))
     cgs = lp.make_codegens(fe, summary["buckets"])
+    del fe, W
+    weight_store.trim()                 # the entries' graphs are built: the raw initializers go
     raw = np.fromfile(logits_path, "<f4").reshape(-1, cfg.V)
     study = json.load(open(study_json)) if study_json and os.path.exists(study_json) else {}
     rep, k = {}, 0
@@ -324,6 +335,7 @@ def check_logits(project: str, names: list, ids: dict, res: dict, logits_path: s
         if name.endswith("/turn2"):          # continuation: on top of the previous prompt
             a = sess.prefill(ids[name])
         else:
+            sess = None                      # the previous prompt's caches go first
             sess = lp.SimSession(cgs, ctx=summary["context"], buckets=summary["buckets"])
             a = sess.prefill(ids[name][1:])
         exact, first_bad = 0, None

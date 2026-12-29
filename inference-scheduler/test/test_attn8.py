@@ -14,7 +14,9 @@ Gates on the tiny Llama of gen_llama_models.py: a session of the entries (prefil
 and two chunks, the head, decode steps; test_llama.Session) equals the study's
 ...+i8a16+i8r1+i8p16+i8o16 bit for bit; the generated C of the decode and prefill entries on
 the software kernels (test/host_emu.py) equals the simulation.  The same with the prep on the host (heads beyond RowOpsKernel8's ROPE, Gemma
-3's 256: the study's ...+hprep+i8a16+i8r1+i8p16+i8o16, LlmAttnPrep's int8 mode).
+3's 256: the study's ...+hprep+i8a16+i8r1+i8p16+i8o16, LlmAttnPrep's int8 mode).  And with an
+int16 K cache on a tiny Qwen3 (its q / k head norms; the study's ...+i8o16+i8k16: k's ROPE writes
+int16, q.K^T with the cache as ConvKernel8's int16 conv weights, fmt b5).
 
 As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
@@ -87,6 +89,30 @@ class TestLlama8(_Tiny, unittest.TestCase):
                 for k in ("XConvkernel_", "XMatmulkernel", "run_matmul8", "XRowopskernel_", "XVectoropkernel_"):
                     self.assertNotIn(k, src)
                 self.assertEqual(src.count("llm_attn_merge("), src.count("static void llm_attn_merge("))
+
+    def test_entries_share_the_weights(self):
+        """The entries hold one copy of each weight: ConvKernel8's finalize writes the
+        weights anew after the first sharing pass, and the replacements are shared at the
+        second (graph.share_constant_arrays) — the simulation gates hold one copy, not one per
+        entry."""
+        from src.llm_entries import EntryModels, entry_graphs
+        em = EntryModels()
+        em.add("decode", lambda: self._fe().entry("decode"))
+        for T in BUCKETS:
+            em.add(f"prefill_{T}", lambda T=T: self._fe().entry("prefill", T))
+        em.add("head", lambda: self._fe().entry("head"))
+        gs = dict(entry_graphs(em))
+        n = 0
+        for name, t in gs["decode"]._tensors.items():
+            for e in [f"prefill_{T}" for T in BUCKETS] + ["head"]:
+                u = gs[e]._tensors.get(name)
+                for attr in ("data", "packed_data", "wexp", "init_data"):
+                    a, b = getattr(t, attr, None), getattr(u, attr, None)
+                    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.nbytes >= 4096:
+                        if a.shape == b.shape and np.array_equal(a, b):
+                            self.assertIs(a, b, f"{e}: {name}.{attr}")
+                            n += 1
+        self.assertGreater(n, 0)
 
     def test_session_matches_study(self):
         """Prefills of one and two chunks, then decode steps: the logits after every call
@@ -228,6 +254,195 @@ class TestLlama8HostPrep(_Tiny, unittest.TestCase):
                 self.assertIn("test_inference PASSED", out)
 
 
+class TestQwen3K16(unittest.TestCase):
+    """The int16 K cache (Qwen3-0.6B's 8-bit policy, CHAT_PLAN §33): the K cache an int16 DMA
+    state at the k class's exponents, its staging row int16, the score calls with fmt b5; q,
+    the V cache and the rest as TestLlama8."""
+    POLICY = "pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16+i8k16"
+
+    @classmethod
+    def setUpClass(cls):
+        import gen_llama_models as G
+        cls.G = G
+        cls.CFG = dict(G.TINY, model_type="qwen3")
+        W = G.tiny_gemma_weights(cls.CFG, 9)          # the q / k norms (Qwen3 stores w, no + 1)
+        cls.W = {k: v for k, v in W.items() if "feedforward" not in k}
+        cls.formats = G.calibrate(cls.CFG, cls.W, policy=cls.POLICY)
+
+    def _fe(self, **kw):
+        return self.G.frontend(self.CFG, self.W, self.formats, decode_attn="fpga", vsmx=True, rowops=True,
+                               drope=True, i8=True, **kw)
+
+    def test_graphs(self):
+        from src.attn8 import FMT_W16, LlmAttnScores8Node
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.rowops_nodes import AttnPrepRoNode
+        c = self.CFG
+        L, KV = c["num_hidden_layers"], c["num_key_value_heads"]
+        self.assertTrue(self._fe().k16)
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with self.subTest(kind=kind):
+                g = OnnxGraph(self._fe().entry(kind, T), fuse_act=True, s2d_stem=True)
+                preps = [sn for sn in g.nodes if isinstance(sn, AttnPrepRoNode)]
+                self.assertEqual(len(preps), L)
+                self.assertTrue(all(sn.i8 and sn.k16 for sn in preps))
+                self.assertTrue(all(sn.ck.dma is None and sn.cv.dma == "i8" and sn.ks.dma is None
+                                    and sn.qs.dma == "i8" for sn in preps))
+                sc = [sn for sn in g.nodes if isinstance(sn, LlmAttnScores8Node)]
+                self.assertEqual(len(sc), L * KV)
+                self.assertTrue(all(not sn.k8 and sn.fmt8 & FMT_W16 and not sn.x16 for sn in sc))
+                src = CodeGenerator(g, model_path=kind).generate_source()
+                self.assertIn("(int16: the int16 K cache)", src)
+                self.assertIn("weight = the K cache rows (int16, fmt b5)", src)
+        # the host prep has int8 caches only
+        with self.assertRaisesRegex(ValueError, "i8k16"):
+            self.G.frontend(self.CFG, self.W, self.formats, decode_attn="fpga", vsmx=True, rowops=True,
+                            drope=False, uprep=False, i8=True)
+
+    def test_session_matches_study(self):
+        import test_llama as TL
+        from src.codegen import CodeGenerator
+        G = self.G
+        kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
+        kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
+        cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(self._fe(), kinds).items()}
+        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY)
+        self.assertTrue(sm.i8_k16)
+        rng = np.random.default_rng(103)
+        for plen in (13, 20):
+            prompt = np.random.default_rng(plen).integers(2, 256, plen)
+            toks = [int(t) for t in rng.integers(2, 256, 6)]
+            ses = TL.Session(cgs, list(BUCKETS))
+            a = [ses.prefill(list(prompt))] + [ses.decode(t) for t in toks]
+            seq = TL.study.Seq(sc, G.TINY_CTX)
+            b = [sm.forward([seq], [np.concatenate([[1], prompt])])[0][-1]]
+            b += [sm.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
+            for i, (x, y) in enumerate(zip(a, b, strict=True)):
+                np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulated_runs_match_simulation(self):
+        import onnx
+
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with tempfile.TemporaryDirectory() as td, self.subTest(kind=kind):
+                path = os.path.join(td, f"{kind}.onnx")
+                onnx.save(self._fe().entry(kind, T), path)
+                cg = CodeGenerator(OnnxGraph(path), model_path=path)
+                rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+                self.assertEqual(rc, 0, out[-3000:])
+                self.assertEqual(host_emu.failures(out), [])
+                self.assertIn("test_inference PASSED", out)
+
+
+class TestQwen3LongContext(TestQwen3K16):
+    """A context beyond ConvKernel8's in_ch (1024) and out_ch (1280) and the softmax unit's
+    1024 keys (Qwen3-0.6B's 2048, CHAT_PLAN §33): the V cache interleaved by 2 (P.V a 1 x 2
+    kernel, the row-ops unit's byte TRANSPOSEs), q.K^T in key ranges of 1280, a prefill's
+    softmax beyond 1024 keys on the A53 (the unit's specification, kernel_skip) — a session
+    crossing every bound equals the study, and the C of the entries the simulation."""
+    CTX = 1536
+    KW = 2                  # the V cache's interleave (src/llama.py pv_kw)
+    RANGES = 2              # q.K^T calls at CTX keys (ranges of 1280)
+    PROMPT = (1000, 330)    # the session's two prefills
+    POS = 1300              # the C harness's position (test_fill)
+
+    def _fe(self, **kw):
+        return self.G.frontend(self.CFG, self.W, self.formats, ctx=self.CTX, decode_attn="fpga", vsmx=True,
+                               rowops=True, drope=True, i8=True, **kw)
+
+    def test_graphs(self):
+        from src.attn8 import LlmAttnPV8Node, LlmAttnScores8Node
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.rowops_nodes import AttnPrepRoNode
+        from src.smx_nodes import LlmAttnSoftmaxVopNode
+        fe = self._fe()
+        K = self.KW
+        self.assertEqual(fe.pv_kw, K)
+        g = OnnxGraph(fe.entry("prefill", 16), fuse_act=True, s2d_stem=True)
+        sc = [sn for sn in g.nodes if isinstance(sn, LlmAttnScores8Node)]
+        pv = [sn for sn in g.nodes if isinstance(sn, LlmAttnPV8Node)]
+        self.assertTrue(sc and all(sn.R == 1280 and sn.C == self.CTX for sn in sc))
+        self.assertTrue(pv and all(sn.kw == K and sn.Q == 16 * K for sn in pv))
+        self.assertTrue(all(sn.K == K for sn in g.nodes if isinstance(sn, AttnPrepRoNode)))
+        self.assertTrue(all(sn.skips_start for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode)))
+        # the calls: a key range every 1280 keys, none on the unit beyond 1024
+        self.assertEqual(len(sc[0].kernel_calls({}, keys=self.CTX)), self.RANGES)
+        self.assertEqual(len(sc[0].kernel_calls({}, keys=1280)), 1)
+        sm = next(sn for sn in g.nodes if isinstance(sn, LlmAttnSoftmaxVopNode))
+        self.assertEqual(sm.kernel_calls({}, keys=1056), [])
+        self.assertEqual(pv[0].kernel_calls({}, keys=self.CTX)[0].fields["in_ch"], self.CTX // K)
+        src = CodeGenerator(g, model_path="prefill").generate_source()
+        for s in ("kernel_skip(KERNEL_VECTOROP)", "llm_smx_unit_cols(", "llm_ro_vimage8(",
+                  "_state_scatter8k(", "_k0 += 1280u", f"_keys / {K}u"):
+            self.assertIn(s, src)
+
+    def test_session_matches_study(self):
+        import test_llama as TL
+        from src.codegen import CodeGenerator
+        G = self.G
+        kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
+        kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
+        cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(self._fe(), kinds).items()}
+        sm, sc = G.study_model(self.CFG, self.W, self.formats, policy=self.POLICY, positions=self.CTX)
+        rng = np.random.default_rng(107)
+        n0, n1 = self.PROMPT
+        prompt = rng.integers(2, 256, n0 + n1)       # prefills up to position n0 + n1 + 1, past the last range's start
+        toks = [int(t) for t in rng.integers(2, 256, 4)]
+        ses = TL.Session(cgs, list(BUCKETS))
+        seq = TL.study.Seq(sc, self.CTX)
+        a = [ses.prefill(list(prompt[:n0]))] + [ses.prefill(list(prompt[n0:]))]
+        a += [ses.decode(t) for t in toks]
+        b = [sm.forward([seq], [np.concatenate([[1], prompt[:n0]])])[0][-1]]
+        b += [sm.forward([seq], [prompt[n0:]])[0][-1]]
+        b += [sm.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
+        for i, (x, y) in enumerate(zip(a, b, strict=True)):
+            np.testing.assert_array_equal(x, y, err_msg=f"call {i}")
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulated_runs_match_simulation(self):
+        """The entries' C at position POS (the harness's pos, test_fill): a prefill of 15 rows
+        with its logits past the last q.K^T range's start (the softmax on the A53, P.V a 1 x KW kernel,
+        the V image's byte TRANSPOSEs at an unaligned position) and a decode step, against the
+        simulation."""
+        import json
+
+        import onnx
+
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.numeric import METADATA_KEY
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with tempfile.TemporaryDirectory() as td, self.subTest(kind=kind):
+                m = self._fe().entry(kind, T, with_head=True)          # the prefill's logits checked too
+                p = next(p for p in m.metadata_props if p.key == METADATA_KEY)
+                meta = json.loads(p.value)
+                pos = next(k for k, v in meta["test_fill"].items() if v == 3)
+                meta["test_fill"][pos] = self.POS
+                p.value = json.dumps(meta)
+                path = os.path.join(td, f"{kind}.onnx")
+                onnx.save(m, path)
+                cg = CodeGenerator(OnnxGraph(path), model_path=path)
+                rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+                self.assertEqual(rc, 0, out[-3000:])
+                self.assertEqual(host_emu.failures(out), [])
+                self.assertIn("test_inference PASSED", out)
+
+
+class TestQwen3LongContext4k(TestQwen3LongContext):
+    """... and a context beyond twice ConvKernel8's in_ch (Qwen3-0.6B's 4096, CHAT_PLAN §33):
+    the V cache interleaved by 4 (P.V a 1 x 4 kernel, key quantum 64), q.K^T in three ranges."""
+    CTX = 2816
+    KW = 4
+    RANGES = 3
+    PROMPT = (1300, 1300)
+    POS = 2600
+
+
 class TestLlama8Refused(_Tiny, unittest.TestCase):
     """The frontend's i8 needs the FPGA attention with its prep on the unit; outside the
     8-bit platform its graphs are refused."""
@@ -248,7 +463,7 @@ class TestLlama8Refused(_Tiny, unittest.TestCase):
 if ON_I8:
     del TestLlama8Refused
 else:
-    del TestLlama8, TestLlama8HostPrep
+    del TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext, TestQwen3LongContext4k
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -259,7 +474,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("7 passed", r.stdout)
+        self.assertIn("17 passed", r.stdout)
 
 
 if __name__ == "__main__":

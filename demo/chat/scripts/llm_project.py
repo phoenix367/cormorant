@@ -87,6 +87,9 @@ FORMATS_POLICY = "pow2+sink+p12"        # their exponents (both use the p12 form
 # the 8-bit platform's (platforms/kv260_i8.json; doc/plans/INT8_PLAN.md §11.4): every
 # linear W8A16, the attention as the 8-bit kernels compute it, its own formats (I8Cal)
 I8_FLAGS = "+i8a16+i8r1+i8p16+i8o16"           # §11.9: o int16, every MatMul on ConvKernel8
+# ... and, where the formats were calibrated with it, the K cache int16 (Qwen3: its keys lose too
+# much at one int8 exponent per head; the K cache as ConvKernel8's int16 conv weights)
+I8_K16 = "+i8k16"
 
 
 def i8_default() -> bool:
@@ -119,8 +122,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
         raise ValueError(f"no policy for prefill attention {prefill_attn!r} with decode "
                          f"attention {decode_attn!r} (decode on the FPGA needs FPGA prefill)")
     i8 = i8_default()
+    k16 = False
     if i8:          # an 8-bit formats JSON records the whole policy (I8Cal calibrates under it)
-        flags = ("+vsmx", "+rowops", "+drope", "+hprep") + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        flags = ("+vsmx", "+rowops", "+drope", "+hprep", I8_K16) + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        k16 = I8_K16[1:] in formats.split("+")     # the int16 K cache (Qwen3): the formats decide
         while any(formats.endswith(f) for f in flags):
             formats = formats[:formats.rindex("+")]
     base = ATTN_POLICIES[(prefill_attn, decode_attn)]
@@ -142,8 +147,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     if i8 and not (vsmx and rowops and (drope or hprep)):
         raise ValueError("the 8-bit platform's policy is studied with vsmx, rowops and drope (or hprep: "
                          "heads beyond the unit's ROPE, the prep on the host)")
+    if k16 and hprep:
+        raise ValueError("an int16 K cache (i8k16) needs the attention prep on the row-ops unit, not hprep")
     return (base + ("+vsmx" if vsmx else "") + ("+rowops" if rowops else "") + ("+drope" if drope else "")
-            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else ""))
+            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else "") + (I8_K16 if k16 else ""))
 
 
 POLICY = policy()
@@ -153,8 +160,20 @@ BUCKETS = (16, 64, 256)                 # prefill entries (rows per call)
 
 def context(assets: Optional[str] = None) -> int:
     """The library's context: CONTEXT, or a shorter max_position_embeddings
-    (stories15m: 256; llm_model.Profile)."""
-    return llm_model.Profile(assets or default_assets()).ctx
+    (stories15m: 256; llm_model.Profile), or the manifest's models.<name>.context
+    (Qwen3-0.6B on the 8-bit platform: 4096, doc/plans/CHAT_PLAN.md §33), at most
+    max_position_embeddings."""
+    assets = assets or default_assets()
+    try:
+        with open(MANIFEST) as f:
+            spec = json.load(f)["models"].get(llm_model.model_name(assets), {})
+    except (OSError, KeyError, ValueError):
+        spec = {}
+    if not spec.get("context"):
+        return llm_model.Profile(assets).ctx
+    with open(os.path.join(assets, "config.json")) as f:
+        mp = int(json.load(f).get("max_position_embeddings") or spec["context"])
+    return min(int(spec["context"]), mp)
 
 
 def gate_prompts(assets: Optional[str] = None) -> Tuple[str, str]:
@@ -164,7 +183,10 @@ def gate_prompts(assets: Optional[str] = None) -> Tuple[str, str]:
     assets = assets or default_assets()
     if llm_model.Profile(assets).chat:
         # a model with a sliding window: a prompt beyond it too (study.WINDOW_PROMPTS)
-        return "factual,summarise,multi-turn" + (",long-summary" if windowed(assets) else ""), "factual"
+        # a library beyond CONTEXT: the longest prompt that fits (study.LONG_PROMPTS)
+        ctx = context(assets)
+        return ("factual,summarise,multi-turn" + (",long-summary" if windowed(assets) else "")
+                + (",long-context-4k" if ctx >= 4096 else ",long-context" if ctx > CONTEXT else "")), "factual"
     return "dragon,long,dialogue", "dragon"
 
 
@@ -328,9 +350,8 @@ class SimSession:
         self.ctx = ctx
         self.buckets = tuple(sorted(buckets))
         self.states: Dict[str, np.ndarray] = {}
-        for cg in cgs.values():
-            for k, v in cg.initial_states().items():
-                self.states.setdefault(k, v)
+        for cg in cgs.values():            # one copy each (Qwen3's 4096-position caches: 1.9 GB)
+            self.states.update(cg.initial_states(skip=self.states))
         self.pos = 1
         self.trace: List[dict] = []            # (entry, arrays) of the last call, optional
 

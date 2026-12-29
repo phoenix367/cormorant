@@ -96,6 +96,7 @@ true`, `transcript.text.delta` events (one per part) and a final
 | `logprobs`, `top_logprobs` (0–20) | SmolLM2 only, not with `stream`: `choices[0].logprobs.content`, one entry per generated token (`token`, `logprob`, `bytes`, `top_logprobs`) — the model's distribution before the sampler's penalties, as OpenAI returns it |
 | `n` | 1 only |
 | `top_k`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `dry_*`, `loop_guard`, `min_tokens` | the generative models' extra sampling fields ([Sampling](SMOLLM2.md#sampling)) |
+| `chat_template_kwargs` | the chat template's variables, as in vLLM — e.g. `{"enable_thinking": true}` for `qwen3-0.6b`, whose default (`template_kwargs` in the deploy config) is off; an object of at most 16 names to booleans, numbers, strings (≤ 256 characters) or null, not the template's own inputs (`messages`, `add_generation_prompt`, the special tokens) |
 
 Anything else is ignored.  The speech and transcription fields are in
 their guides ([Text to speech](TEXT_TO_SPEECH.md#requests),

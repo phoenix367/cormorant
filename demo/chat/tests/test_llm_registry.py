@@ -49,7 +49,7 @@ class TestDescriptors(unittest.TestCase):
         from smollm2_backend import Smollm2Backend
         from stories_backend import StoriesBackend
         chat = self.desc("mychat", kind="chat", lib=self.lib, tokenizer=os.path.join(SMOLLM2, "tokenizer.json"),
-                         cma_mb=123, sampling={"top_k": 7})
+                         cma_mb=123, sampling={"top_k": 7}, template_kwargs={"enable_thinking": False})
         text = self.desc("mytext", kind="text", lib=fake_llm_lib("stories15m"),
                          tokenizer=os.path.join(STORIES, "tokenizer.json"), cma_mb=45, reserve=64,
                          sampling={"temperature": 0.5}, model_id="tiny-stories")
@@ -60,6 +60,7 @@ class TestDescriptors(unittest.TestCase):
         self.assertIs(type(c), Smollm2Backend)
         self.assertIs(type(t), StoriesBackend)
         self.assertEqual((c.cma_mb, c.defaults.temperature, c.defaults.top_k), (123, 0.3, 7))
+        self.assertEqual(c.template_kwargs, {"enable_thinking": False})
         self.assertEqual((t.cma_mb, t.reserve, t.defaults.temperature, t.defaults.top_p), (45, 64, 0.5, 0.9))
         for b in bs.values():
             b.load_host()
@@ -136,8 +137,10 @@ class TestDeployEntries(unittest.TestCase):
             self.assertEqual(e["tokenizer"], os.path.join(assets, "tokenizer.json"))
             self.assertIn("--project " + os.path.relpath(proj, CHAT), e["install"])
             c = self.cfg([name], llm_models={name: {"assets": assets, "kind": "chat", "cma_mb": 99,
-                                                    "model_id": "m"}})
+                                                    "model_id": "m",
+                                                    "template_kwargs": {"enable_thinking": False}}})
             (e,) = deploy.llm_entries(c)
+            self.assertEqual(deploy.llm_descriptor(c, e)["template_kwargs"], {"enable_thinking": False})
             self.assertEqual((e["kind"], e["cma_mb"], e["model_id"]), ("chat", 99, "m"))
 
 

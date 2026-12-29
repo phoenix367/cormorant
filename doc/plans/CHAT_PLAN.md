@@ -3187,3 +3187,324 @@ Checks: the scheduler suite (2060 tests) and again with a store forced on for ev
 the encoded one raises, the storage words and the hard link, the 8-bit int8 form in
 `encode_b` and the W8A16 simulation) and `test_graph_builder.py` (encoded, deferred, raw on the
 8-bit platform); the nine projects of §32 compared file by file with §32.1's.
+
+### 32.3 The simulation gate's memory (2026-12-27)
+
+`llm_sched_check.py` held far more than the generator: on Qwen3-0.6B at 4096 positions
+(§33) it reached 28.3 GB before its first prompt and was stopped, the dev PC's other
+programs leaving no room.  Five causes, largest first:
+
+1. **The entries did not share their 8-bit weights.**  `graph.share_constant_arrays` kept one
+   array per (name, attribute) and gave it to the next entry that held an equal one.  On the
+   8-bit platform ConvKernel8's finalize writes the weights anew after the first sharing pass,
+   so the pool kept the replaced arrays alive and the finished ones were never shared: a copy
+   of every weight per entry (Qwen3-0.6B: 1.6 GB each, five entries).  The pool now holds weak
+   references to every array of a name a graph still holds and shares with any live, equal
+   one; the second call after finalize shares the finished arrays.  On the tiny 8-bit model the
+   old pool shared 3 of 17 equal arrays, now all of them (`TestLlama8.test_entries_share_the_weights`).
+2. **The emulation's weights were int64 / float64.**  `llm_study.Model.w` of a quantized model is
+   now an `EncodedWeights` dict: the int8 weights' integer grid in the narrowest of int8 / int16,
+   the int16 path's float64 grid as int16 with its negative zeros noted; each read gives back
+   the array the encoding made, bit for bit (a transient copy).  Qwen3-0.6B's 8-bit model:
+   4.5 GB as 0.6.
+3. **The float model lived through the run** — it serves only the attention sink's token at
+   position 0.  The gate builds the quantized model first, computes the sink's K / V once
+   (kept per token, `Model._sink`) and drops the float model (Qwen3-0.6B: 4.5 GB).
+4. **The checkpoint and the entries' weights in memory.**  The checkpoint is read lazily
+   (`load_model(lazy=True)`), and the graphs are built with the generator's weight store
+   active (§32, beside `--save`; `AXI_WEIGHT_STORE` as there), trimmed once the code generators
+   exist: the weights become mapped files, which the kernel can drop and read again.
+5. **The session's states.**  `SimSession` made every entry's initial states and kept the
+   first of each — four throwaway float64 copies of the KV caches (Qwen3 at 4096 positions:
+   1.9 GB each); it now makes each once (`initial_states(skip=...)`).  Each prompt's session
+   and study sequence are freed before the next (3.7 GB at 4096 positions).
+
+Peak memory, before → after (`/usr/bin/time` and a 0.2 s sampler of the process's anonymous
+and file-backed memory; the mapped store's pages count in the resident peak but the kernel
+can drop them, so the anonymous peak is what must fit):
+
+| run | before | after: resident (anonymous) | time |
+|---|---|---|---|
+| SmolLM2-135M, 8-bit: 3 prompts + a second turn, 32 decode steps | 5.5 GiB | **2.2 GiB** (1.5) | 6 min 9 s → 5 min 32 s |
+| the same, `AXI_WEIGHT_STORE=off` | | 3.3 GiB (2.7) | 6 min 31 s |
+| Qwen3-0.6B at 4096 positions, setup | 28.3 GB, stopped | **10.3 GiB** | 7 min 21 s |
+| Qwen3-0.6B, the 3954-token prompt, 4 decode steps | — | **11.9 GiB** (7.8) | 55 min |
+
+The saved results are byte-identical to the old code's (135M, with and without the store).
+With causes 1–3 alone (lazy reading included) the full Qwen3 gate — five conversation parts
+× 33 logits vectors, the 3954-token prompt included — passed in 1 h 26 min at 16.4 GiB
+(§33).  The store costs no time: the 135M run is as fast with it as without (the old code's
+6 min 9 s in between).  The host emulation's and the board gate's comparison with the
+simulation (`llm_board.check_logits`) does the same — the lazy checkpoint, the store, one
+session at a time: Qwen3's 4096-position host emulation at 9.1 GiB (§33).
+
+Checks: `TestLlama8.test_entries_share_the_weights` (equal arrays of the decode, prefill and
+head entries are one object), `TestEncodedWeights.test_round_trip` (int8 / int16 grids, a
+float64 grid with negative zeros, F order, kept arrays: same dtype, shape, layout and bits);
+the scheduler suite, the chat suite, lint and the facts check.
+
+## 33. Qwen3-0.6B on the 8-bit configuration (2026-12-23)
+
+**Verdict: GO with an int16 K cache** — the 8-bit policy of the other chat models loses
+Qwen3-0.6B's keys (KL 0.62, perplexity +73 %); with the K cache in int16 (`i8k16`) it is
+within the served Gemma 3's error (KL 0.019 against 0.028) on the original checkpoint, and
+the library is bit-exact on the board at 90 ms per token.
+
+**Model.**  `Qwen/Qwen3-0.6B` @ `c1899de2`, Apache-2.0 (no 1B Qwen3 exists; 1.7B's pool,
+about 1.7 GB, does not fit the 1400 MB CMA):
+
+| | |
+|---|---|
+| parameters | 596 M (156 M of them the 151 936 × 1024 tied embedding) |
+| layers, hidden, FFN | 28, 1024, 3072 (SwiGLU) |
+| heads / KV heads, head_dim | 16 / 8, 128 |
+| norms | RMSNorm, and per-head RMSNorm of q and k before RoPE (QK-norm, as Gemma 3 — §31) |
+| positions | RoPE θ 10⁶, 40 960 positions, no sliding window, no biases |
+| chat | the checkpoint's template with a thinking mode (`<think>` … `</think>`); no BOS — the sink is `<\|im_start\|>` (151644) |
+
+The block needed no new code (`src/llm_arch.py` reads `qwen3` since §31).  The float model
+equals torch's float32 (`llm_calibrate.py validate`, 8 min): logits within 2.7e-4 at
+|logit| ≤ 36.7, the 1024-token held-out window included, greedy 128 tokens identical on
+12 / 12 prompts.
+
+**Numerics** (`llm_study.py study`, 12 chat prompts × 128 tokens rendered with the template's
+defaults — thinking on —, 3 × 1024 WikiText-2 tokens; float perplexity 18.585; 2 h 12 min,
+26 GB):
+
+| policy | top-1 prompts / responses / held-out | KL held-out | ppl | identical |
+|---|---|---:|---:|---:|
+| bf16 (yardstick) | 0.978 / 0.985 / 0.977 | 0.0007 | 18.572 | 3 / 12 |
+| int16 (`pow2+sink+p12+vsmx+rowops+drope`) | 0.971 / 0.979 / 0.969 | 0.0043 | 18.518 | 2 / 12 |
+| 8-bit, as SmolLM2 (`…+i8a16+i8r1+i8p16+i8o16`) | 0.752 / 0.785 / 0.647 | 0.617 | 32.193 | 0 / 12 |
+| **8-bit + `i8k16`** (the library's) | **0.945 / 0.958 / 0.926** | **0.0185** | **18.892** | **0 / 12** |
+
+With `i8k16` the answers keep their facts (Paris, Jane Austen, 6 apples, the √n prime test,
+"Comment ça va ?") and change wording sooner than int16's; the weakest two: the sky answer
+explains the wavelength scattering without naming Rayleigh within 128 tokens, and the
+multi-turn packing list drifts and repeats "camera".
+
+**What breaks: the int8 K cache.**  The quick study (4 prompts × 32 tokens, one 256-token
+window) separates it: the int8 linears alone with the attention in int16 (`i8a16+i8lin`) keep
+top-1 0.953 and KL 0.0077 on the held-out window, the full 8-bit policy falls to 0.600 / 0.70.
+Making the keys exact in that policy restores 0.906 / 0.023, keys and values 0.949 / 0.014.
+QK-norm's per-channel gains make the keys uneven — |k| reaches 518 in layer 0 — and int8
+with one exponent per KV group leaves the channels a hundred times smaller a level or
+two at most.  Equalizing the q / k gains (`llm_equalize.py`, as Gemma's) is no substitute
+(alone: top-1 0.753, KL 0.157 on the quick window) and adds little on top (with `i8k16`:
+0.922 / 0.021 against the original's 0.894 / 0.022, perplexity 25.84 against 25.44), so
+the library uses the original checkpoint, without fine-tuning.
+
+**`i8k16`** (a policy modifier: `llm_study.py`, `src/llama.py`'s `Formats.k16`,
+`llm_project.policy`):
+- the K cache is an int16 DMA state at the int16 policy's `k` exponents (`k@<layer>`),
+  the V cache stays int8;
+- RowOpsKernel8's ROPE writes k as int16 (`OP_ROPE, K_I16, K_I32, K_I16`), the ks staging
+  state is int16 and its copy into the cache an int16 COPY (`AttnPrepRoNode` `k16`);
+- q·Kᵀ runs on ConvKernel8 with the cache rows as int16 conv weights (format b5, the
+  round-on-load path of INT8_PLAN §11.11 step 3: `int8_spec.w16_operand` saturates them to
+  ±32 639) times the int8 blocked q image, shift `f_q8 + 7 + f_k − f_s`
+  (`LlmAttnScores8Node`, attribute `k_exp` in place of `k8_exp`);
+- no bitstream change.  The host prep (`hprep`) has int8 caches only, so `i8k16` needs the
+  row-ops unit's prep (head_dim ≤ 128); the frontend refuses the combination;
+- cost: the K cache doubles (56 MiB at 1024 positions) and q·Kᵀ reads 2 bytes per key.
+
+**The thinking mode.**  Qwen3's template renders `<think>\n\n</think>\n\n` after the
+generation prompt when `enable_thinking` is false.  The study and the gates render the
+defaults (bit-exactness does not depend on the prompt); the server takes a model's template
+variables from its deploy entry (`llm_models.<name>.template_kwargs`, `{"enable_thinking":
+false}` for this one) and a request's `chat_template_kwargs` (vLLM's name) over them
+(`smollm2_backend.py`, validated: at most 16 identifier names, scalar values, not the
+template's own inputs).  `chat.py --thinking` (or `/thinking` in its REPL) sends
+`{"enable_thinking": true}`, prints the reasoning dimmed and keeps only the final answer in
+the history; the template drops earlier turns' reasoning anyway, but not that of an answer cut
+off while thinking.  The context was the limit: on the board (2026-12-23, sampling on) "What
+is 17 + 25?" reasoned for 450–990 tokens, and a follow-up's reasoning ran out of the 1024
+positions before its answer — hence the 2048-position library below.
+
+**The library** (`generate_llm_project.py`, `AXI_PLATFORM=kv260_i8`, the formats of
+`llm_study.py formats --base pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16+i8k16`,
+2 min 40 s): entries `decode`, `prefill_16 / 64 / 256`, `head`, context 1024; 8 min 21 s,
+7.0 GB peak; pool 764 MiB (`cma_mb` 818), weights 953 MiB.
+
+**Gates, all bit-exact:**
+- `llm_sched_check.py`: factual with a second turn, summarise, multi-turn, 32 decode steps
+  each (27 min, 26 GB);
+- `llm_host_emu.py`: 4 × 33 logits vectors, re-open identical (59 min — the bench alone
+  41 min on the kernels' software models);
+- the board (`llm_board.py --reopen`, `88c703d97c53`): 4 × 33 with the R5 driving and again
+  with the A53, the greedy tokens equal the study's; `llm_lib_check.py` ok (797 MB of CMA
+  in use, chunked prefill and threads identical).
+
+| board (`88c703d97c53`) | R5 driving | A53 driving |
+|---|---:|---:|
+| decode (positions 15–176) | 87.5–90.1 ms / token | 88.8–91.3 ms / token |
+| prefill 16 / 64 / 256 | 99 / 275 / 1024 ms | 102 / 278 / 1033 ms |
+| `llm_open`, cold / re-open | 66 s / 2.1 s | 66 s |
+| A53 CPU of the bench | 7.8 s | — |
+
+The cold open reads the 953 MiB of weights from the SD card.
+
+**The 2048-position context** (2026-12-23).  The library above held 1024 positions, too few
+for the thinking mode's turns.  Three bounds stood in the way at 2048, all met without a
+bitstream change and with the numbers of 1024 positions unchanged — the study and its formats
+stay at 1024, a longer context only adds keys (`llm_models.json` `models.qwen3-0.6b.context`,
+read by `llm_project.context`):
+- **ConvKernel8's in_ch (1024): P·V.**  Its in_ch is the keys.  Beyond 1024 positions the
+  V cache is stored interleaved by 2 (`src/llama.py` `pv_kw` 2 on the 8-bit platform: each
+  group's rows as a 1 × 2 conv input image, the int16 library's layout with one-byte
+  elements), and P·V is a 1 × 2 kernel over `keys / 2` channels, stride (1, 2)
+  (`LlmAttnPV8Node`, `kw` 2) — the same sums in the same order.  The key quantum becomes 32.
+  The prep writes the new rows with RowOpsKernel8's byte TRANSPOSE: the 32-row blocks
+  inside as R = 2 tiles, the boundary rows as one-byte granules (`rowops_nodes.vimage_jobs`
+  with `E = 1`, its C twin `llm_ro_vimage8`); the sink row's initial image goes through
+  `_state_scatter8k`.
+- **ConvKernel8's out_ch (1280): q·Kᵀ.**  Its out_ch is the keys: beyond 1280 the call
+  repeats over ranges of 1280 keys (`LlmAttnScores8Node` `R`: the cache rows and the score
+  rows at the range's offset, one Start each).
+- **The softmax unit's column mode (1024 keys): a prefill's softmax.**  Up to 1024 keys the
+  unit's calls as before; beyond them the unit's integer specification on the A53
+  (`smx_nodes.SMX_UNIT_C`, `llm_smx_unit_cols`: 32 query columns a work item over the host
+  threads, bit for bit `vectorop_smx.softmax_cols`), after the R5's batch; no Start, so the
+  lane's next `kernel_wait()` returns at once (`kernel_skip`, emitted only in such a
+  library).  A decode step's softmax was a host op already.
+
+Every other library is generated byte-identical (SmolLM2-135M's 8-bit project checked).  The
+tiny Qwen3 at 1536 positions (`test_attn8.py` `TestQwen3LongContext`): a session of 1330 + 4
+tokens equals the study, and the C of a prefill (with its logits) and a decode step at
+position 1300 equals the simulation; a broken V interleave, key range or softmax rounding
+fails it.
+
+**The A53's softmax beyond 1024 keys.**  Its first version followed the unit key by key, each
+query's exponentials computed twice: through the server a 256-token chunk past 1024 keys cost
+4.5–6 s, against 1.1–1.3 s below.  The second one (2026-12-24) copies each 32-query block of
+the keys-major scores into a query-major tile on the worker's stack (32 × (keys + 8) int16,
+132 KiB at 2048 keys), then walks each query's row in order: the maximum, each exponential
+once, the reciprocal, P.  The same numbers; one chunk's softmax (28 layers × 16 heads, 4
+threads, measured on the board) 3.20 → 1.40 s at 1281 keys and 5.37 → 2.30 s at 2048.
+
+**The 2048-position library** (2026-12-23/24): generated in 8 min 12 s, 8.0 GB peak; pool
+855 MiB (`cma_mb` 912), weights 962 MiB (953 at 1024 positions: the q·Kᵀ calls' parameter
+records, 10 KiB per layer, group and entry, and a RoPE table twice as long).  Its first
+request evicts SmolLM2-360M, Moonshine, SmolLM2-135M and BERT, and it loads beside SmolVLM,
+Piper and stories15M in 67 s (three loads; the 1024-position library had loaded alone,
+[DEPLOY.md](../../demo/chat/doc/DEPLOY.md)).
+
+**Gates, all bit-exact** — the gate prompts gain `long-context` (`llm_study.LONG_PROMPTS`,
+1541 tokens: past 1024 keys for P·V and the softmax and past 1280 for q·Kᵀ):
+- `llm_sched_check.py`: 5 prompts × 33 logits vectors (41 min, 28 GB before §32.3);
+- `llm_host_emu.py`: 5 × 33 on the first softmax version (2 h 44 min, 21 GB); the second
+  differs from it in that one C function, checked by `TestQwen3LongContext` and on the board;
+- the board (`llm_board.py --reopen`): 5 × 33 with the R5 driving and again with the A53, both
+  versions, the greedy tokens equal the study's; `llm_lib_check.py` ok, with its leak rule
+  made exact (no `/dev/dri` mapping left after `llm_close`).  Its old rule — CmaFree after
+  the close at most 4 MiB below its value before the open — failed three runs in a row by
+  6–12 MB; three open / close cycles leave no mapping and CmaFree above its start, for this
+  library and for SmolLM2-135M's.  The difference is the process's own memory in free CMA
+  pages: `llm_bench`'s run of all five prompts ends 52–64 MB below, with either version, and
+  a re-open comes back to the same level (§19 and §20 saw the same rule miss).
+
+| board (`88c703d97c53`) | R5 driving | A53 driving |
+|---|---:|---:|
+| decode, positions 15–220 | 88–94 ms / token | 89–95 ms / token |
+| decode, positions 1542–1573 | 157.6 ms / token | 155.0 ms / token |
+| prefill 16 / 64 / 256 | 102 / 279 / 1023 ms | 103 / 284 / 1032 ms |
+| prefill of 1541 tokens (first softmax version) | 11.3 s (16.4 s) | 11.4 s (16.4 s) |
+| A53 CPU of the bench (first version) | 16.3 s (33.9 s) | 19.1 s (36.7 s) |
+| `llm_open`, cold / re-open | 66 s / 2.2 s | 66 s |
+
+Up to 1024 positions it runs as the 1024-position library did (decode within 1 ms, prefill
+within 3 ms).  Through the chat server (`max_tokens` 1, each prompt starting differently so
+nothing of the last one's cache is reused), the time to the first token:
+
+| prompt tokens | 246 | 503 | 759 | 983 | 1239 | 1495 | 1751 | 1975 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| first softmax version, s | 1.04 | 2.10 | 3.31 | 4.57 | 10.75 | 15.50 | 20.88 | 26.95 |
+| second, s | 1.04 | 2.10 | 3.31 | 4.61 | 7.99 | 10.87 | 14.01 | 17.51 |
+
+**The 4096-position context** (2026-12-25/27; every gate bit-exact, served since
+2026-12-27).  Accuracy first: the 8-bit
+model against float over two held-out WikiText-2 windows of 4096 tokens, with the library's
+formats (scored per range of 1024 positions, about 2000 positions each; bf16's KL 0.0007–0.0008
+throughout):
+
+| positions | KL | top-1 | top-5 | ppl (float) |
+|---|---:|---:|---:|---:|
+| 1–1023 | 0.0149 | 0.935 | 0.999 | 20.05 (19.80) |
+| 1024–2047 | 0.0247 | 0.919 | 0.997 | 19.56 (19.33) |
+| 2048–3071 | 0.0239 | 0.919 | 0.999 | 21.49 (21.19) |
+| 3072–4095 | 0.0233 | 0.923 | 1.000 | 18.92 (18.80) |
+
+The softmax's P at 2^-12 holds over 4096 keys: KL rises past 1024 positions and stays flat to
+4096, perplexity within 1.4 % of float in every range (the served Gemma: KL 0.028, top-1
+0.930).  The change from 2048 is small, the same three bounds one step further:
+- **P·V:** beyond 2048 positions the V cache is interleaved by 4 (`pv_kw` 4: a 1 × 4 kernel of
+  the int16 P over `keys / 4` channels, stride (1, 4); key quantum 64), the prep's byte
+  TRANSPOSEs in R = 4 tiles (`AttnPrepRoNode`, `LlmAttnPV8Node` now take an interleave of
+  1, 2 or 4).
+- **q·Kᵀ:** four key ranges (1280, 1280, 1280, 256).
+- **The prefill softmax beyond 1024 keys:** the A53's tile grows to 32 × (keys + 8) int16,
+  257 KiB at 4096 keys, inside the default 8 MiB thread stack.
+
+The study model's RoPE tables reach the library's positions (`llm_study.Model` `positions`,
+passed by `llm_sched_check.py` and the tests), and a 4096-position library's gates take the
+prompt `long-context-4k` (`llm_study.LONG_PROMPTS`, 3955 tokens: the fourth q·Kᵀ range)
+instead of `long-context`.  The tiny Qwen3 at 2816 positions (`TestQwen3LongContext4k`:
+interleave 4, three key ranges): a session of two 1300-token prefills equals the study, and
+the C at position 2600 equals the simulation.  The library: generated in 9 min 22 s, 9.5 GB
+peak; pool 1034.7 MiB (`cma_mb` 1101).  `llm_sched_check.py` first stopped after its setup at
+28.3 GB, the dev PC's other programs leaving too little memory; after §32.3 it passed: 5
+prompts × 33 logits vectors bit-exact, the 3954-token prompt included (1 h 26 min, 16.4 GiB;
+the final code holds 11.9 GiB on that prompt).  The other gates (2026-12-27), all 5 × 33
+logits vectors bit-exact, the greedy tokens equal the study's:
+- `llm_host_emu.py`: 8 h 6 min, 9.1 GiB — the bench alone 7 h 20 min on the kernels'
+  software models, 6 h 37 min of it the 3954-token prefill; its comparison with the
+  simulation (`llm_board.check_logits`, shared with the board gate) now reads the checkpoint
+  lazily and keeps the weights in the store, as §32.3's gate does: 0.36 GB on stories15M;
+- the board (`llm_board.py --reopen`): with the R5 driving and again with the A53;
+  `llm_lib_check.py` ok (1031.5 MB of CMA in use, chunked prefill and threads identical,
+  no buffer left after the close).
+
+| board (`88c703d97c53`) | R5 driving | A53 driving |
+|---|---:|---:|
+| decode, positions 15–176 | 88.3–94.6 ms / token | 89.7–96.8 ms / token |
+| decode, positions 3955–3986 | 260.0–262.8 ms / token | 258.0–261.9 ms / token |
+| prefill 16 / 64 / 256 | 103 / 286 / 1032 ms | 105 / 287 / 1040 ms |
+| prefill of 3954 tokens | 56.8 s | 57.0 s |
+| `llm_open`, cold / re-open | 66.8 s / 2.3 s | 66.8 s |
+
+The 2048-position projection had said about 270 ms / token near 4096 and about 70 s to fill
+the context.  On the chat server (2026-12-27), the time to the first token of one request
+(`max_tokens` 1; the server reuses the first 5 tokens of the cached prefix):
+
+| prompt tokens | 246 | 983 | 1975 | 2967 | 3544 | 3928 |
+|---|---:|---:|---:|---:|---:|---:|
+| first token, s | 1.23 | 4.62 | 17.8 | 35.4 | 46.0 | 56.9 |
+
+Its first request evicted six models (SmolLM2-360M, Moonshine, SmolLM2-135M, BERT, Piper,
+SmolVLM) and loaded beside stories15M in 68 s, 177 MB of CmaFree left; the server maps its
+pool as 1034.7 MiB ([DEPLOY.md](../../demo/chat/doc/DEPLOY.md)).
+
+**Commands** (from the repo root; runtimes on the dev PC):
+
+```bash
+python3 demo/chat/scripts/llm_calibrate.py add qwen3-0.6b --repo Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca
+python3 demo/chat/scripts/llm_calibrate.py fetch qwen3-0.6b
+python3 demo/chat/scripts/llm_calibrate.py validate qwen3-0.6b                       # 8 min
+python3 demo/chat/scripts/llm_calibrate.py calibrate qwen3-0.6b --record            # the int16 formats, 1 min
+P=pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16+i8o16
+.venv-export/bin/python demo/chat/scripts/llm_study.py --assets demo/chat/assets/qwen3-0.6b study \
+    --policies bf16,pow2+sink+p12+vsmx+rowops+drope,$P,$P+i8k16                      # 2 h 12 min
+.venv-export/bin/python demo/chat/scripts/llm_study.py --assets demo/chat/assets/qwen3-0.6b formats \
+    --base $P+i8k16 --out fmt_qwen3_i8.json                                           # 3 min
+cd inference-scheduler                       # DD: the four 8-bit drivers (demo/chat/doc/DEPLOY.md)
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/generate_llm_project.py \
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --model-name qwen3-0.6b \
+    --driver-dirs "$DD" --out-dir ../demo/chat/build/llm_project_qwen3_0_6b_i8         # 9 min; context 4096 (llm_models.json)
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_sched_check.py \
+    --assets ../demo/chat/assets/qwen3-0.6b --formats fmt_qwen3_i8.json --save sched.json  # 41 min at 2048; 1 h 26 min at 4096 (§32.3)
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_host_emu.py \
+    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8                             # 2 h 44 min at 2048; 8 h 6 min at 4096
+AXI_PLATFORM=kv260_i8 .venv/bin/python ../demo/chat/scripts/llm_board.py \
+    --project ../demo/chat/build/llm_project_qwen3_0_6b_i8 --remote-dir /root/kv260_chat_i8 \
+    --weights-dir /root/kv260_chat_i8/qwen3_0_6b_weights --reopen --study-json sched.json --rpu r5
+```
