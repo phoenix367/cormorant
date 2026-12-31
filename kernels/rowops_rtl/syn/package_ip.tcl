@@ -41,7 +41,7 @@ set_property display_name RowOpsKernel $core
 set_property description  "Row-ops unit (SystemVerilog RTL): the transformer graphs' row ops —\
  norms, residual adds, SiLU*up, RoPE, dequant, copies and block transposes — in fixed point;\
  128-bit gmem0 (read + write)" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 1 $core
 
 # Interface widths are fixed by the RTL: expose the HLS parameter names, read only.

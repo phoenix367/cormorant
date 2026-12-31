@@ -1,0 +1,14 @@
+// Copyright 2026 Ivan Gubochkin
+// SPDX-License-Identifier: Apache-2.0
+
+`verilator_config
+// The command sequencer (rtl/bcu_seq*.sv): word-aligned AXI-Lite addresses,
+// 16- / 64-byte aligned card addresses, 16-wide lane views of NL lanes, and
+// the kernel register reads of which only the status bits are used.
+lint_off -rule UNUSEDSIGNAL -file "*bcu_seq*.sv" -match "*Bits of signal are not used*"
+// Its block-design wrapper (rtl/bcu_seq_bd.v): the control block takes whole words (no strobes), and the fetch
+// counts its read beats (no RLAST).
+lint_off -rule UNUSEDSIGNAL -file "*bcu_seq_bd.v" -match "*'s_ctrl_wstrb'*"
+lint_off -rule UNUSEDSIGNAL -file "*bcu_seq_bd.v" -match "*'m_mem_rlast'*"
+// Its testbench's kernel stub (word-aligned AXI-Lite addresses).
+lint_off -rule UNUSEDSIGNAL -file "*tb_kernel.sv" -match "*Bits of signal are not used*"

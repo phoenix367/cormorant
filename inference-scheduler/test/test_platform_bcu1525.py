@@ -1,0 +1,67 @@
+# Copyright 2026 Ivan Gubochkin
+# SPDX-License-Identifier: Apache-2.0
+
+"""The BCU-1525 card's platforms (platforms/bcu1525.json and bcu1525_i8.json,
+doc/plans/BCU1525_PLAN.md): the card carries the KV260's kernels, so the
+scheduler must see the same configuration, clock, bounds and capability flags
+on it as on the KV260 platform each one mirrors, or the card's results would not
+be bit-exact with the KV260's.  Only the part and the board differ."""
+
+import json
+import os
+import unittest
+from unittest import mock
+
+from src import (_conv_hw_config, _matmul_hw_config, _pool_hw_config, _rowops_hw_config,
+                 _vectorop_hw_config, platform_config)
+from src.kernels import registry
+
+PLATFORMS = os.path.join(os.path.dirname(__file__), "..", "..", "platforms")
+MIRRORS = {"bcu1525": "kv260", "bcu1525_i8": "kv260_i8"}
+RESOLVERS = (_conv_hw_config, _matmul_hw_config, _pool_hw_config, _rowops_hw_config,
+             _vectorop_hw_config)
+
+
+def _json(name):
+    with open(os.path.join(PLATFORMS, name + ".json")) as f:
+        return json.load(f)
+
+
+class TestCardPlatforms(unittest.TestCase):
+    def test_part(self):
+        for card in MIRRORS:
+            # the 0.72 V variant: the card runs VCCINT at 0.79 V (doc/plans/BCU1525_PLAN.md §1)
+            self.assertEqual(_json(card)["part"], "xcvu9p-fsgd2104-2LV-e")
+
+    def test_same_kernels_block(self):
+        for card, kv in MIRRORS.items():
+            with self.subTest(card=card):
+                self.assertEqual(_json(card)["kernels"], _json(kv)["kernels"])
+
+    def test_configuration_and_clock(self):
+        for card, kv in MIRRORS.items():
+            with self.subTest(card=card):
+                self.assertEqual(platform_config.config(card), platform_config.config(kv))
+                self.assertEqual(platform_config.is_i8(card), platform_config.is_i8(kv))
+        # lower than the KV260's 250 / 285.714: the designs close timing at 0.72 V
+        self.assertEqual(platform_config.kernel_mhz("bcu1525"), 200)
+        self.assertEqual(platform_config.kernel_mhz("bcu1525_i8"), 214.286)
+
+    def test_resolvers(self):
+        for card, kv in MIRRORS.items():
+            for r in RESOLVERS:
+                with self.subTest(card=card, resolver=r.__name__):
+                    self.assertEqual(r.resolve(card), r.resolve(kv))
+
+    def test_kernel_set(self):
+        for card, kv in MIRRORS.items():
+            with self.subTest(card=card):
+                with mock.patch.dict(os.environ, {"AXI_PLATFORM": card}):
+                    on_card = sorted(registry())
+                with mock.patch.dict(os.environ, {"AXI_PLATFORM": kv}):
+                    on_kv = sorted(registry())
+                self.assertEqual(on_card, on_kv)
+
+
+if __name__ == "__main__":
+    unittest.main()

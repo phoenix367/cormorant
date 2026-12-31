@@ -86,6 +86,8 @@ add_subdirectory(kernels/conv_i8_rtl)
 add_subdirectory(kernels/vectorop_i8_rtl)
 add_subdirectory(kernels/rowops_i8_rtl)
 add_subdirectory(kernels/pool_i8_rtl)
+# The BCU-1525's command sequencer: lint and its Verilator testbench (any platform).
+add_subdirectory(hw/bcu1525)
 
 # The hardware build's VectorOPKernel is the SystemVerilog one
 # (kernels/vectorop_rtl; VLNV xilinx.com:hls:VectorOPKernel:1.0, the HLS
@@ -209,6 +211,9 @@ if(TARGET TestPoolI8Rtl)
 endif()
 if(TARGET conv_rtl_dsp_check)
     list(APPEND _AXI_TEST_TARGETS conv_rtl_dsp_check)
+endif()
+if(TARGET TestBcuSeqRtl)
+    list(APPEND _AXI_TEST_TARGETS TestBcuSeqRtl)
 endif()
 
 add_custom_target(run_tests
@@ -353,6 +358,51 @@ if(EXISTS "${_HW_REPO}/build.sh")
 else()
     message(STATUS "axi_kernels: 'build_hw_kv260' and 'sim_hw_kv260' not available — submodule not initialised")
     message(STATUS "             Run: git submodule update --init hw/cormorant_hw_128")
+endif()
+
+# ---------------------------------------------------------------------------
+# BCU-1525 PCIe card (doc/plans/BCU1525_PLAN.md): build_hw_bcu1525 / build_hw_bcu1525_i8
+# in a build configured with -DAXI_PLATFORM=bcu1525 / bcu1525_i8 (its kernel IPs are
+# packaged for the card's part).  hw/bcu1525/scripts/build.tcl recreates the whole block
+# design; the outputs land in <build>/hw_<platform>/.
+#
+#   cmake .. -DAXI_PLATFORM=bcu1525 [-DBCU1525_CHANNELS=0,1,2,3]
+#   make build_hw_bcu1525
+# ---------------------------------------------------------------------------
+if(AXI_PLATFORM MATCHES "^bcu1525(_i8)?$")
+    find_program(AXI_VIVADO vivado HINTS $ENV{XILINX_VIVADO}/bin
+        DOC "Vivado, for the BCU-1525 bitstream")
+    set(BCU1525_CHANNELS "" CACHE STRING
+        "BCU-1525: the DDR4 channels the bitstream drives (0..3, comma-separated; empty: build.tcl's default for the part)")
+    string(JSON _bcu_cfg ERROR_VARIABLE _bcu_err GET "${_axi_pjson}" config)
+    string(JSON _bcu_mhz GET "${_axi_pjson}" kernel_mhz)
+    string(JSON _bcu_part GET "${_axi_pjson}" part)
+    set(_bcu_chan_args)
+    set(_bcu_chan_text "build.tcl's default")
+    if(BCU1525_CHANNELS)
+        set(_bcu_chan_args -channels ${BCU1525_CHANNELS})
+        set(_bcu_chan_text ${BCU1525_CHANNELS})
+    endif()
+    if(_bcu_cfg STREQUAL "i8")
+        set(_bcu_set i8)
+    else()
+        set(_bcu_set int16)
+    endif()
+    if(AXI_VIVADO)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/hw_${AXI_PLATFORM}")
+        add_custom_target("build_hw_${AXI_PLATFORM}"
+            COMMAND "${AXI_VIVADO}" -mode batch -nojournal -log build.log
+                    -source "${CMAKE_SOURCE_DIR}/hw/bcu1525/scripts/build.tcl"
+                    -tclargs -kernels ${_bcu_set} -part ${_bcu_part} -mhz ${_bcu_mhz} ${_bcu_chan_args}
+                    -ip-repo "${CMAKE_BINARY_DIR}/rtl_ip" -out "${CMAKE_BINARY_DIR}/hw_${AXI_PLATFORM}"
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/hw_${AXI_PLATFORM}"
+            DEPENDS "synthesize_${AXI_PLATFORM}"
+            COMMENT "Vivado: the BCU-1525 bitstream (${_bcu_part}, ${_bcu_set} kernels at ${_bcu_mhz} MHz, channels ${_bcu_chan_text})"
+            USES_TERMINAL VERBATIM)
+        message(STATUS "axi_kernels: target 'build_hw_${AXI_PLATFORM}' (depends on synthesize_${AXI_PLATFORM})")
+    else()
+        message(STATUS "axi_kernels: 'build_hw_${AXI_PLATFORM}' not available — vivado not found")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ make TestVectorOpRtl   # VectorOPKernel in SystemVerilog (kernels/vectorop_rtl/,
 make TestPoolRtl       # PoolingKernel in SystemVerilog (kernels/pool_rtl/, Verilator 5.x)
 make TestConvRtl       # ConvKernel in SystemVerilog (kernels/conv_rtl/, Verilator 5.x)
 make TestRowOpsRtl     # RowOpsKernel in SystemVerilog (kernels/rowops_rtl/, Verilator 5.x)
+make TestBcuSeqRtl     # the BCU-1525's command sequencer (hw/bcu1525/rtl/bcu_seq*.sv, Verilator 5.x)
 ctest                  # run all
 
 # Vivado IP export for the KV260 (every kernel's HLS synthesis is retired)
@@ -177,7 +178,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python inference_scheduler.py --entry decode=test/models/llama_tiny_decode.onnx \
     --entry head=test/models/llama_tiny_head.onnx --out-dir /tmp/multi
 
-# Run all tests (2060 tests, none skipped once demo/asr/scripts/asr_study.py fetch has run — test_moonshine.py's
+# Run all tests (2065 tests, none skipped once demo/asr/scripts/asr_study.py fetch has run — test_moonshine.py's
 # TestMoonshineTiny needs its checkpoint; test_bert_base.py downloads bertsquad-12 — 435 MB — into
 # demo/bert_squad/assets/ on its first run (demo/bert_squad/scripts/fetch_assets.py); BERT_SQUAD_DOWNLOAD=0 skips it instead)
 .venv/bin/python -m pytest test/ -v

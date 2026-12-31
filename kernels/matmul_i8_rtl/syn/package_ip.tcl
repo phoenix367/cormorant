@@ -41,7 +41,7 @@ set_property version      1.0 $core
 set_property display_name MatmulKernel8 $core
 set_property description  "8-bit GEMM/GEMV kernel (SystemVerilog RTL): int8 weights,\
  int8 (blocked) or int16 activations, per-column bias and shift; 128-bit gmem0/1/2" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 # the m_axi bus parameters (outstanding counts, burst lengths, read / write only) as
 # MatmulKernel's revision 3
 set_property core_revision 1 $core

@@ -41,7 +41,7 @@ set_property version      1.0 $core
 set_property display_name ConvKernel $core
 set_property description  "Q8.8 2-D convolution kernel (SystemVerilog RTL), register- and\
  layout-compatible with the Vitis HLS ConvKernel; 128-bit gmem0..3" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 2 $core
 
 # Interface widths are fixed by the RTL: expose the HLS parameter names, read only.

@@ -41,7 +41,7 @@ set_property version      1.0 $core
 set_property display_name VectorOPKernel8 $core
 set_property description  "The 8-bit build's element-wise vector kernel (SystemVerilog RTL): the RTL\
  VectorOPKernel's Q8.8 ops and an int8 mode (INT8_PLAN 10.4); 128-bit gmem0/1/2" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 2 $core
 
 # Interface widths are fixed by the RTL: expose the HLS parameter names, read only.

@@ -41,7 +41,7 @@ set_property version      1.0 $core
 set_property display_name MatmulKernel $core
 set_property description  "Q8.8 GEMM/GEMV kernel (SystemVerilog RTL), register- and\
  layout-compatible with the Vitis HLS MatmulKernel; 128-bit gmem0/1/2" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 # 3: the m_axi bus parameters (outstanding counts, burst lengths, read / write only)
 set_property core_revision 3 $core
 

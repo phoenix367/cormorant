@@ -78,13 +78,14 @@ no hardware.
 | `TestMatmulI8Rtl` | MatmulKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's MatmulKernel; CTest runs it on the 24 fixtures of `int8_spec` and 200 random cases checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-matmulkernel8-systemverilog-8-bit)) |
 | `TestConvI8Rtl` | ConvKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's ConvKernel; CTest runs it on the 86 fixtures of `int8_spec` and 200 random jobs checked against its C++ oracle — only if Verilator 5.x is found ([below](#rtl-convkernel8-systemverilog-8-bit)) |
 | `TestVectorOpI8Rtl` | VectorOPKernel8 (RTL, 8-bit) | Verilator testbench of the 8-bit configuration's VectorOPKernel; CTest runs the Q8.8 fixtures and cases (but DIV, which VectorOPKernel8 leaves out) against the C++ model and the 30 int8 fixtures of `int8_spec` against its int8 oracle, with 300 random jobs — only if Verilator 5.x is found ([below](#rtl-vectoropkernel8-systemverilog-8-bit)) |
+| `TestBcuSeqRtl` | BCU-1525 command sequencer (RTL) | Verilator testbench of `hw/bcu1525/rtl/bcu_seq*.sv` against kernel stubs, built for both kernel sets; CTest runs `TestBcuSeqRtl` (all five lanes) and `TestBcuSeqRtl_i8` (no lane 1) on 1000 random programs each (`BCU_SEQ_RANDOM_PROGRAMS`) with the host's traffic beside them, then the directed tests (~7 s each) — only if Verilator 5.x is found ([BCU1525_SEQ_PLAN](../plans/BCU1525_SEQ_PLAN.md) §8.1) |
 
 | Aggregate | Description |
 |-----------|-------------|
-| `run_tests` | Builds `TestVectorOpModel`, `TestConvModel`, `TestConvModelGrid`, `TestMatmulModel`, `TestPoolModel` (and `TestMatmulModelBlas`, `TestMatmulRtl`, `TestVectorOpRtl`, `TestPoolRtl`, `TestConvRtl`, `TestRowOpsRtl`, `TestMatmulI8Rtl`, `TestConvI8Rtl`, `TestVectorOpI8Rtl`, `TestRowOpsI8Rtl`, `TestPoolI8Rtl`, `conv_rtl_dsp_check`, `conv_i8_rtl_dsp_check` when present), then runs `ctest --output-on-failure` |
+| `run_tests` | Builds `TestVectorOpModel`, `TestConvModel`, `TestConvModelGrid`, `TestMatmulModel`, `TestPoolModel` (and `TestMatmulModelBlas`, `TestMatmulRtl`, `TestVectorOpRtl`, `TestPoolRtl`, `TestConvRtl`, `TestRowOpsRtl`, `TestMatmulI8Rtl`, `TestConvI8Rtl`, `TestVectorOpI8Rtl`, `TestRowOpsI8Rtl`, `TestPoolI8Rtl`, `conv_rtl_dsp_check`, `conv_i8_rtl_dsp_check`, `TestBcuSeqRtl` when present), then runs `ctest --output-on-failure` |
 | `test` | Runs the CTest tests without rebuilding (equivalent to `ctest`) |
 
-CTest registers thirty-eight tests: `TestVectorOpModel`, `TestConvModel`,
+CTest registers forty tests: `TestVectorOpModel`, `TestConvModel`,
 `TestConvModelGrid`, `TestConvModelSweep`, `TestMatmulModel`, `TestMatmulModelBlas` (only
 with BLAS), `TestPoolModel`, `MatmulRtlDriver`, `TestMatmulRtl` (only
 with Verilator), `VectorOpRtlDriver`, `VectorOpRtlActRom` and
@@ -100,8 +101,9 @@ Verilator and Vivado's `DSP48E2.v`), `VectorOpI8RtlDriver`, `VectorOpI8RtlActRom
 `VectorOpI8RtlSmxRom`, `VectorOpI8RtlFixtures` (only with numpy), `TestVectorOpI8Rtl`
 (only with Verilator), `RowOpsI8RtlDriver`, `RowOpsI8RtlFixtures` (only with numpy),
 `TestRowOpsI8Rtl` (only with Verilator),
-`PoolI8RtlDriver`, `PoolI8RtlFixtures` (only with numpy) and `TestPoolI8Rtl` (only with
-Verilator and the Vitis HLS headers).
+`PoolI8RtlDriver`, `PoolI8RtlFixtures` (only with numpy), `TestPoolI8Rtl` (only with
+Verilator and the Vitis HLS headers), `TestBcuSeqRtl` and `TestBcuSeqRtl_i8` (only with
+Verilator).
 
 ---
 
@@ -481,6 +483,17 @@ Require the `hw/cormorant_hw_128` submodule, Vivado, and `dtc`.
 | `sim_hw_kv260` | Hardware-level simulation of the integrated design (block-design testbench, 123 cases over the five kernels, ~8 min; see [TESTING.md §3](TESTING.md#3-hardware-simulation-vivado-no-board)); `scripts/sim.tcl` exits 1 unless `simulate.log` contains `ALL TESTS PASSED` |
 | `dtbo_kv260_cormorant` | Compile the device-tree blob overlay (`.dtbo`) for the KV260; `dtc`'s `reg_format` / `avoid_default_addr_size` warnings are expected |
 | `dtbo_kv260_cormorant_capture` | The same for `dts/kv260/cormorant_capture.dts`, which includes `cormorant.dts` and adds the camera's media pipeline (`build/dts/kv260/design_cormorant_capture.dtbo`; only over a bitstream with the capture path, `demo/camera/README.md`) |
+
+The BCU-1525 card's bitstreams need only Vivado: `hw/bcu1525/scripts/build.tcl` recreates the
+whole block design.  The target exists in a build configured for a card platform
+(`cmake .. -DAXI_PLATFORM=bcu1525` or `bcu1525_i8`), whose kernel IPs are packaged for its part.
+The command sequencer's Verilator targets exist in every build.
+
+| Target | Description |
+|--------|-------------|
+| `TestBcuSeqRtl` | The command sequencer's Verilator testbench for both kernel sets, `<build>/hw/bcu1525/vl/Vtb` and `vl_i8/Vtb` (in `all`, any platform); CTest `TestBcuSeqRtl` / `TestBcuSeqRtl_i8` ([BCU1525_SEQ_PLAN](../plans/BCU1525_SEQ_PLAN.md) §8.1) |
+| `lint_bcu_seq` | `verilator --lint-only -Wall` of `bcu_seq` with `hw/bcu1525/scripts/lint_waivers.vlt`, both lane sets |
+| `build_hw_bcu1525` / `build_hw_bcu1525_i8` | Vivado project, block design, synthesis, implementation and bitstream of the card ([BCU1525_PLAN](../plans/BCU1525_PLAN.md) §3.1): the platform's `part` (the 0.72 V variant `xcvu9p-fsgd2104-2LV-e`), the int16 or 8-bit kernels at its `kernel_mhz`, the DDR4 channels of the `BCU1525_CHANNELS` cache variable (empty: all four at 0.72 V).  Depends on `synthesize_<platform>`.  Outputs in `<build>/hw_<platform>/`: `bcu1525_<set>.bit` / `.bin`, `bitstream_id.txt`, `address_map.txt`, the timing and utilisation reports; exits 1 when timing is not met.  `hw/bcu1525/scripts/bcu_card.py load BIT` loads it on the card's host |
 
 ---
 

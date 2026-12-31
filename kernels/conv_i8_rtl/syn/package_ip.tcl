@@ -41,7 +41,7 @@ set_property version      1.0 $core
 set_property display_name ConvKernel8 $core
 set_property description  "8-bit 2-D convolution kernel (SystemVerilog RTL): int8 (or blocked int8, or int16) weights,\
  int8 (blocked) or int16 x, per-channel bias and shift, int8 or int16 y; 128-bit gmem0..3" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 1 $core
 
 # Interface widths are fixed by the RTL: expose the HLS parameter names, read only.

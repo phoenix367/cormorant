@@ -246,6 +246,27 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
   the tree (its upload config is local) and no `perf_models/kv260_i8/`, so `--plan`
   refuses and the R5 policy uses its analytic estimates.
 
+## The BCU-1525 card (`bcu1525.json`, `bcu1525_i8.json`)
+
+Two platforms describe the BCU-1525 PCIe card (the Xilinx VCU1525 board: a Virtex
+UltraScale+ `xcvu9p-fsgd2104-2L-e`, four DDR4 DIMM channels, an x86 host over XDMA Gen3
+x16), following [BCU1525_PLAN](../plans/BCU1525_PLAN.md):
+- `bcu1525.json` carries the int16 kernels (`kv260.json`'s bounds and flags);
+- `bcu1525_i8.json` carries the 8-bit configuration (`kv260_i8.json`'s bounds, flags and
+  `kernel_mhz`).
+
+They change only the part (and the board), so the scheduler plans for the card exactly as
+for the KV260.  Every kernel IP declares the `virtexuplus` family beside `zynquplus`:
+
+```bash
+cmake .. -DAXI_PLATFORM=bcu1525        # or bcu1525_i8
+make synthesize_bcu1525                # the IPs, packaged for the VU9P
+```
+
+There is no card bitstream yet (phase 1 of the plan), no performance model, no perf
+baseline and no runtime backend: generated projects still build for the KV260's XRT / UIO
+runtime.
+
 ---
 
 ## Example — kv260.json

@@ -40,7 +40,7 @@ set_property version      1.0 $core
 set_property display_name PoolingKernel8 $core
 set_property description  "Q8.8 2-D pooling kernel (SystemVerilog RTL), register- and\
  layout-compatible with the Vitis HLS PoolingKernel8; 128-bit gmem0/1" $core
-set_property supported_families {zynquplus Production} $core
+set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 2 $core
 
 # Interface widths are fixed by the RTL: expose the HLS parameter names, read only.
