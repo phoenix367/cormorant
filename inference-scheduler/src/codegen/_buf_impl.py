@@ -126,6 +126,105 @@ void inference_buf_read_float(const inference_buf_t *buf,
         dst[i] = buf_to_float(src[i]);
 }
 
+#if defined(__linux__) && defined(INFERENCE_PCIE)
+
+////////////////////////////////////////////////////////////////////////
+/* Linux on an x86 host: the BCU-1525 card over PCIe                   */
+/* (INFERENCE_TARGET=LINUX_PCIE; src/inference_pcie.c,                 */
+/* doc/plans/BCU1525_PLAN.md §3.2).                                    */
+/*                                                                     */
+/* An owner buffer is a host copy (virt, page aligned) and a range of  */
+/* card memory (phys, from the allocator every library on the host     */
+/* shares).  The kernels reach card memory only, so the sync calls     */
+/* copy: sync_to_device writes the buffer's range to the card (H2C     */
+/* DMA), sync_from_device reads it back (C2H) — the same hand-offs as  */
+/* the KV260's cache clean / invalidate.  A view syncs its own range   */
+/* (its virt and phys carry the same offset).  A new buffer is written */
+/* whole once, as zeros: every ECC line of its range starts valid.     */
+/* A DMA that fails aborts (the card is gone; results would be wrong). */
+/*                                                                     */
+/* The kernels' drivers keep their register code; their Initialize    */
+/* (UIO by name on the KV260) takes the kernel's BAR0 slot instead.    */
+////////////////////////////////////////////////////////////////////////
+
+#include <stdio.h>
+#include "inference_pcie.h"
+@PCIE_DRIVERS@
+int inference_buf_pool_init(void)
+{
+    return inference_pcie_open(@PCIE_SET@);
+}
+
+void inference_buf_pool_deinit(void)
+{
+    inference_pcie_close();
+}
+
+inference_buf_t *inference_buf_alloc(unsigned n_elem)
+{
+    /* whole 4 KiB pages: the kernels read / write whole 16-byte words past n_elem */
+    size_t           bytes = ((size_t)n_elem * INFERENCE_BYTES_PER_ELEM + 4095u) & ~(size_t)4095u;
+    inference_buf_t *buf = (inference_buf_t *)calloc(1, sizeof(inference_buf_t));
+    void            *virt = NULL;
+
+    if (!buf) return NULL;
+    if (bytes == 0u) bytes = 4096u;
+    if (posix_memalign(&virt, 4096, bytes) != 0) {
+        free(buf);
+        return NULL;
+    }
+    memset(virt, 0, bytes);
+    buf->phys = inference_pcie_alloc(bytes);
+    if (buf->phys == 0u || inference_pcie_write(buf->phys, virt, bytes) != 0) {
+        inference_pcie_free(buf->phys);
+        free(virt);
+        free(buf);
+        return NULL;
+    }
+    buf->virt      = virt;
+    buf->count     = n_elem;
+    buf->refcount  = 1u;
+    buf->is_owner  = 1u;
+    buf->cached    = 1u;     /* host memory: the host ops read and write it directly */
+    buf->bo        = 0u;
+    buf->bo_offset = 0u;
+    return buf;
+}
+
+/* No write-combined memory here: the command sequencer's program has its own
+ * buffers (src/inference_seq.c). */
+inference_buf_t *inference_buf_alloc_uncached(unsigned n_elem)
+{
+    return inference_buf_alloc(n_elem);
+}
+
+static void _inference_buf_dealloc(inference_buf_t *buf)
+{
+    inference_pcie_free(buf->phys);
+    free(buf->virt);
+    free(buf);
+}
+
+/* The buffer's range to the card: before a kernel reads it, and before a
+ * kernel writes part of it (the rest must hold what the host wrote). */
+void inference_buf_sync_to_device(inference_buf_t *buf)
+{
+    size_t bytes = (size_t)buf->count * INFERENCE_BYTES_PER_ELEM;
+    if (bytes != 0u && inference_pcie_write(buf->phys, buf->virt, bytes) != 0)
+        abort();
+}
+
+/* The buffer's range from the card, after a kernel wrote it (and its lane
+ * drained), before the host reads it. */
+void inference_buf_sync_from_device(inference_buf_t *buf)
+{
+    size_t bytes = (size_t)buf->count * INFERENCE_BYTES_PER_ELEM;
+    if (bytes != 0u && inference_pcie_read(buf->phys, buf->virt, bytes) != 0)
+        abort();
+}
+
+#elif defined(__linux__)
+
 ////////////////////////////////////////////////////////////////////////
 /* Linux — XRT Buffer Object (BO) API                                 */
 /*                                                                     */
@@ -158,8 +257,6 @@ void inference_buf_read_float(const inference_buf_t *buf,
 /* Requires XRT runtime (/opt/xilinx/xrt) and access to the XRT       */
 /* device node.                                                        */
 ////////////////////////////////////////////////////////////////////////
-
-#ifdef __linux__
 
 #include <stdio.h>
 #include <xrt.h>
@@ -396,7 +493,7 @@ void inference_buf_sync_from_device(inference_buf_t *buf)
                                   (INTPTR)(buf->count * INFERENCE_BYTES_PER_ELEM));
 }
 
-#endif /* __linux__ */
+#endif /* LINUX_PCIE / __linux__ / bare metal */
 """
 
 # scripts/check_inference_setup.sh — preflight check for the inference library.
@@ -521,8 +618,12 @@ class _BufImplMixin:
     def generate_buf_impl(self) -> str:
         """Content for src/inference_buf.c.
 
-        Platform-independent public API (accessors) plus two platform
-        implementations selected at compile time by __linux__:
+        Platform-independent public API (accessors) plus three platform
+        implementations selected at compile time:
+          - LINUX_PCIE (__linux__ and INFERENCE_PCIE): the BCU-1525 card from an
+                        x86 host — host copies and card ranges, DMA syncs
+                        (runtime/inference_pcie.c), the drivers' Initialize on
+                        the kernels' BAR0 slots.
           - Linux:      XRT buffer objects (xclAllocBO / xclMapBO), mapped
                         cacheable by default (INFERENCE_BUF_CACHEABLE), with
                         xclSyncBO range flush / invalidate.
@@ -533,7 +634,44 @@ class _BufImplMixin:
             _file_banner("inference_buf.c", self._graph, self._model_path) +
             _BUF_IMPL_TEMPLATE.replace("@BUF_FLOAT_CONVERSIONS@",
                                        self._dtype.c_buf_float_conversions())
+                              .replace("@PCIE_DRIVERS@", self._pcie_drivers())
+                              .replace("@PCIE_SET@", self._pcie_kernel_set())
         )
+
+    def _pcie_kernel_set(self) -> str:
+        """The BCU-1525 design ID's kernel set (bits 7:0) this project's kernels
+        are: inference_pcie_open() refuses a bitstream of the other set."""
+        from .. import platform_config
+        return "INFERENCE_PCIE_SET_I8" if platform_config.is_i8() else "INFERENCE_PCIE_SET_INT16"
+
+    def _pcie_drivers(self) -> str:
+        """LINUX_PCIE: each active kernel's driver Initialize / Release (the
+        drivers' *_linux.c, UIO by name, are not built): its control block is the
+        BAR0 slot its Cortex-R5 lane + 1 (hw/bcu1525/scripts/bd.tcl), the command
+        sequencer's lane of the kernel."""
+        out = []
+        for kd in self._active_kernels:
+            t, slot = kd.c_type, kd.rpu_lane + 1
+            out.append(
+                f'#include "{kd.driver_prefix}.h"\n'
+                f"\n"
+                f"/* {kd.name}: BAR0 slot {slot} (InstanceName, the KV260's UIO name, is not used) */\n"
+                f"int {t}_Initialize({t} *InstancePtr, const char *InstanceName)\n"
+                f"{{\n"
+                f"    void *base = inference_pcie_kernel({slot}u);\n"
+                f"    (void)InstanceName;\n"
+                f"    if (!base) return XST_DEVICE_NOT_FOUND;\n"
+                f"    InstancePtr->Ctrl_BaseAddress = (u64)(uintptr_t)base;\n"
+                f"    InstancePtr->IsReady = XIL_COMPONENT_IS_READY;\n"
+                f"    return XST_SUCCESS;\n"
+                f"}}\n"
+                f"\n"
+                f"int {t}_Release({t} *InstancePtr)\n"
+                f"{{\n"
+                f"    InstancePtr->IsReady = 0;\n"
+                f"    return XST_SUCCESS;\n"
+                f"}}\n")
+        return "\n".join(out)
 
     def generate_setup_script(self) -> str:
         """Content for scripts/check_inference_setup.sh."""

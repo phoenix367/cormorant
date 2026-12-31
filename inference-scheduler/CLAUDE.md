@@ -159,19 +159,22 @@ left in place, non-depthwise grouped Conv) and a worked example on
 
 ```
 <out_dir>/
-├── CMakeLists.txt            INFERENCE_TARGET=BARE_METAL (default)|LINUX
+├── CMakeLists.txt            INFERENCE_TARGET=BARE_METAL (default)|LINUX|LINUX_PCIE (the BCU-1525 card)
 ├── include/
 │   ├── inference.h           Public API: Data_t, size macros, DMA buffer API,
 │   │                         init/run/deinit declarations, UIO instance defaults
 │   ├── inference_prof.h      Per-layer profiler (-DINFERENCE_PROFILING=ON)
 │   ├── inference_ddr.h       DDR-traffic counters for the profiler
-│   └── inference_irq.h, inference_rpu.h, rpu_ctrl.h   the interrupt waits, the R5 recorder, its protocol
+│   ├── inference_irq.h, inference_rpu.h, rpu_ctrl.h   the interrupt waits, the R5 recorder, its protocol
+│   └── inference_pcie.h      the BCU-1525 card from an x86 host (LINUX_PCIE)
 ├── src/
 │   ├── inference.c           Weight ROM arrays, run_*() helpers, kernel_wait(),
 │   │                         host-op helpers, init/deinit/run bodies
-│   ├── inference_buf.c       DMA buffer alloc/sync (Linux XRT BOs or bare-metal Xil)
+│   ├── inference_buf.c       DMA buffer alloc/sync (Linux XRT BOs, bare-metal Xil, or LINUX_PCIE:
+│   │                         host copies + card ranges, DMA syncs, the drivers' Initialize on BAR0)
 │   ├── inference_prof.c, inference_ddr.c, inference_ddr_backend.h, ddr/zuplus_apm.c,
-│   │   inference_rpu.c (the R5 recorder), inference_irq.c (the waits on the kernels' interrupts)
+│   │   inference_rpu.c (the R5 recorder), inference_irq.c (the waits on the kernels' interrupts),
+│   │   inference_pcie.c, inference_seq.c (LINUX_PCIE: the card, its command sequencer)
 ├── test/test_inference.c     On-device test: ramp fill → run → compare vs GT
 ├── scripts/check_inference_setup.sh
 ├── driver/                   Kernel driver sources, flat (copied or stub README.md)
@@ -204,7 +207,13 @@ runtime/                 inference_prof / inference_ddr sources copied into proj
                          model-independent, one build per bitstream (rpu_main.c, rpu_irq.c, the
                          protocol rpu_ctrl.h, lscript.ld, CMake / toolchain) and the gate harness
                          rpu_host.c — ../doc/plans/RPU_PLAN.md §9; inference_irq.[ch] the A53's
-                         waits on the kernels' UIO interrupts while it drives them (§12)
+                         waits on the kernels' UIO interrupts while it drives them (§12);
+                         inference_pcie.[ch] the BCU-1525 card from an x86 host (the XDMA device
+                         files, BAR0, DMA, the card-memory allocator the host's libraries share) and
+                         inference_seq.c its command sequencer behind the R5 recorder's API (the
+                         recorder's functions copied from inference_rpu.c, test_runtime_seq.py keeps
+                         them equal) — ../doc/plans/BCU1525_PLAN.md §3.2, BCU1525_SEQ_PLAN.md §5;
+                         test/ the C tests (test_inference_seq.c: a fake card)
 rpu_board.py             Board tool: builds the firmware against the BSP (../tools/rpu/), loads it
                          through remoteproc (../board/kv260/rpu/rpu.dts), builds each project on the
                          board and runs its rpu_host (N inferences on the R5, bit for bit against
@@ -385,7 +394,7 @@ test/
                          VectorOP / Matmul / Conv / RowOps kernels and runs test_inference
   models/                Generated ONNX models (single_add.onnx, etc.)
   c/                     C harness for test_profiler_overlap.py
-  test_*.py              112 pytest modules, 2065 tests, all pass (test_bert_base.py
+  test_*.py              113 pytest modules, 2072 tests, all pass (test_bert_base.py
                          downloads bertsquad-12, 435 MB, on its first run) — includes
                          test_dag.py (DAG correctness), test_parallel_waits.py (split
                          start/wait emission), test_nop_corner_cases.py (NOP-layer
@@ -833,7 +842,8 @@ per-call overhead above 5 % of the predicted time) stay on the A53, large ones g
 waits are recorded (the drivers write a shadow page) and flushed to the firmware before every
 host op and before the output sync; `rpu/rpu_host.c` is the gate (`make rpu_host`).
 
-Build knobs: `-DINFERENCE_TARGET=BARE_METAL|LINUX`, `-DINFERENCE_BUF_CACHEABLE=ON|OFF`
+Build knobs: `-DINFERENCE_TARGET=BARE_METAL|LINUX|LINUX_PCIE` (`LINUX_PCIE`: env `INFERENCE_PCIE_DEV`,
+`INFERENCE_PCIE_MEM`, `INFERENCE_SEQ=0` for host issue, `INFERENCE_SEQ_STATS=1`), `-DINFERENCE_BUF_CACHEABLE=ON|OFF`
 (env `INFERENCE_BUF_CACHEABLE`), `-DINFERENCE_HOST_THREADS=N` (env
 `INFERENCE_HOST_THREADS`, host ops only), `-DINFERENCE_PROFILING=ON`,
 `-DINFERENCE_WEIGHTS_DIR=...`, `-DINFERENCE_<KERNEL>_INSTANCE=...`.

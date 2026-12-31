@@ -165,22 +165,34 @@ memory model, and 13 test modules already run in it.
 
 ### 3.2 Runtime (a generated-code backend, `INFERENCE_TARGET=LINUX_PCIE`)
 
+Built in phase 2 (§6, 2026-12-31): `runtime/inference_pcie.[ch]`, the sequencer backend
+`runtime/inference_seq.c` ([BCU1525_SEQ_PLAN](BCU1525_SEQ_PLAN.md) §5) and the generated
+code's `LINUX_PCIE` section and target.
+
+- **The card:** `INFERENCE_PCIE_DEV` (default `/dev/xdma0`) names the XDMA driver's
+  files.  `inference_pcie_open()` maps BAR0 and refuses a design whose ID lacks the magic
+  or has the other kernel set, whose kernel clock hasn't locked, or whose memory region
+  reaches a channel that isn't built or didn't calibrate (an uncalibrated controller
+  stalls the bus).  The device files are root's (run as root, or a udev rule).
 - **Buffers:**
-  - `virt` is a host shadow (huge-page aligned) and `phys` is the card address, from a
-    card-memory allocator.
-  - `inference_buf_sync_to_device` writes the range to the card (`pwrite` on an H2C
-    channel); `sync_from_device` reads it back (`pread` on C2H).
-  - Weights load into the shadow and go to the card once, at init.
-- **Registers:** `/dev/xdma0_user` mapped once; each kernel's `Ctrl_BaseAddress` is the
-  mapping plus its BAR0 offset.  The generated drivers' register code and the `IsDone`
-  polling stay.
-- **Waits:** `/dev/xdma0_events_N`, one per kernel, with the existing ISR / GIE handshake;
-  polling as the fallback.  Each register read is a PCIe round trip (about 1 µs), so
-  interrupts matter more than on the KV260.
+  - `virt` is a page-aligned host copy and `phys` the card address.
+  - `inference_buf_sync_to_device` writes the range to the card (`pwrite` on the H2C
+    channel); `sync_from_device` reads it back (`pread` on C2H).  A failed DMA aborts.
+  - A new buffer is written whole once, as zeros, so every ECC line of it starts valid
+    (§6, the stale lines after a reload).
+  - Weights load into the host copy and go to the card once, at init.
+- **Card memory shared between libraries:** one allocator for every library of every
+  process on the host — a table in `/dev/shm` (`cormorant-xdma0-mem`) changed under
+  `flock`, each range tagged with its process; a range whose process is gone is reused.
+  The region is `INFERENCE_PCIE_MEM` = `base:bytes`, default C0 from 4 GiB, 8 GiB.
+- **Registers:** BAR0 mapped once; each kernel driver's `Initialize` (generated into
+  `inference_buf.c`; the drivers' `_linux.c` aren't built) sets `Ctrl_BaseAddress` to the
+  kernel's BAR0 slot, its Cortex-R5 lane + 1.  The drivers' register code stays.
+- **Issue and waits:** the command sequencer drives the kernels (the R5 recorder's API);
+  `INFERENCE_SEQ=0` makes the host issue, and then the lanes poll `IsDone` (each read a
+  PCIe round trip).  The per-kernel interrupts aren't used.
 - **Build:** no XRT; the R5 path stays out; `-ffp-contract=off` stays, since x86 has FMA.
   The NEON paths already have scalar fallbacks.
-- **Card memory shared between libraries:** the chat server loads several libraries.  A
-  first version gives each process a region; a shared allocator follows in phase 5.
 
 ### 3.3 Board tools
 
@@ -198,7 +210,7 @@ memory model, and 13 test modules already run in it.
 |---|---|---|
 | **0 Groundwork** | This plan; `platforms/bcu1525.json`, `platforms/bcu1525_i8.json`; `virtexuplus` in the ten `package_ip.tcl` | All ten IPs package for the VU9P (`cmake -DAXI_PLATFORM=bcu1525[_i8]`, `make synthesize_bcu1525[_i8]`) |
 | **1 Hardware** | `hw/bcu1525/`: block design, pins, build, loader; both bitstreams | Timing closed at 250 / 285.714 MHz; on the card: ID and calibration read, every kernel's control block answers, one kernel call by hand bit-exact |
-| **2 Runtime** | The `LINUX_PCIE` backend: buffers, registers, waits, CMake | Host suites unchanged; the backend's allocator and sync logic tested on the development PC against a fake device |
+| **2 Runtime** (done 2026-12-31, §6) | The `LINUX_PCIE` backend: buffers, registers, waits, CMake | Host suites unchanged; the backend's allocator and sync logic tested on the development PC against a fake device |
 | **3 Gates** | Remote config, loader integration, board lock | int16: `run_remote_tests.py` (148 cases) bit-exact; 8-bit: the `kv260_i8` kernel gates bit-exact |
 | **4 Models** | CNN demos, BERT, the chat libraries; perf models `perf_models/bcu1525*/` | Bit-exact against the host emulation; latencies next to the KV260's |
 | **5 The card's size** | All four channels, channel-aware placement, more lanes or kernel instances, a higher clock, the shared card allocator; the command sequencer ([BCU1525_SEQ_PLAN](BCU1525_SEQ_PLAN.md)) | Per item |
@@ -421,3 +433,17 @@ memory model, and 13 test modules already run in it.
     - **For phase 2:** after a load, the runtime should write (zero) its card buffers once,
       from page-aligned host buffers. Otherwise reads of stale lines fail, and the ECC counters
       fill with stale-data errors that hide real ones.
+- 2026-12-31, 8-bit BERT-SQuAD on the card, before phase 2: the KV260's 8-bit project with
+  a scratch PCIe backend (not in the repo), the host issuing, on the 8-bit sequencer
+  bitstream `5cc74fb89de1`.  Bit-exact: the 50 examples' logits equal the KV260's
+  (SHA-256 `5e5c054d8072a86c…`, EM / F1 88.0 / 90.27).  231.8 ms an inference against the
+  KV260's 144.6 ms; the kernel clock is 214 MHz here against 286 there.
+- 2026-12-31, phase 2 done: the `LINUX_PCIE` target (§3.2) and the sequencer backend
+  ([BCU1525_SEQ_PLAN](BCU1525_SEQ_PLAN.md) §8.4).
+  - **Host:** `test/test_runtime_seq.py` runs both runtime files against a fake card
+    (device files as regular files, a thread playing the sequencer) and builds a generated
+    project for `LINUX_PCIE`; the scheduler suite passes.
+  - **Card:** the 8-bit BERT-SQuAD project, regenerated with this code and built for
+    `LINUX_PCIE`, is bit-exact with the sequencer on and off (the logits above).  The
+    sequencer leaves the latency as it was (231.6 ms) and cuts the host's CPU from a
+    busy core to 2 % of one.

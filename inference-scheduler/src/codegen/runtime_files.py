@@ -33,6 +33,12 @@ RUNTIME_FILES = (
     ("inference_rpu.c", "src/inference_rpu.c"),
     ("rpu/rpu_ctrl.h", "include/rpu_ctrl.h"),
     ("rpu/rpu_host.c", "rpu/rpu_host.c"),
+    # the BCU-1525 card from an x86 host (INFERENCE_TARGET=LINUX_PCIE, doc/plans/BCU1525_PLAN.md
+    # §3.2): its device files and card memory, and its command sequencer behind the R5
+    # recorder's API (doc/plans/BCU1525_SEQ_PLAN.md §5); only that target builds them
+    ("inference_pcie.h", "include/inference_pcie.h"),
+    ("inference_pcie.c", "src/inference_pcie.c"),
+    ("inference_seq.c", "src/inference_seq.c"),
 )
 
 

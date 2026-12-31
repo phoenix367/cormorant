@@ -389,8 +389,9 @@ engines at the 250 MHz kernel clock); large weights / host tables / GT arrays ad
 <out_dir>/
 │
 ├── CMakeLists.txt
-│     Cross-platform build system. Selects bare-metal or Linux target via
-│     -DINFERENCE_TARGET=BARE_METAL|LINUX at cmake configure time.
+│     Cross-platform build system. Selects bare-metal, Linux or the BCU-1525 card
+│     (x86 host, doc/plans/BCU1525_PLAN.md §3.2) via
+│     -DINFERENCE_TARGET=BARE_METAL|LINUX|LINUX_PCIE at cmake configure time.
 │     Produces static library libinference.a and test executable test_inference.
 │
 ├── include/
@@ -404,7 +405,8 @@ engines at the 250 MHz kernel clock); large weights / host tables / GT arrays ad
 │   ├── inference_ddr.h           DDR-traffic counters used by the profiler
 │   ├── inference_irq.h           kernel_wait() on the kernels' UIO interrupts (Linux)
 │   ├── inference_rpu.h           The Cortex-R5 recorder (Linux; doc/plans/RPU_PLAN.md §9)
-│   └── rpu_ctrl.h                Its protocol with the R5 firmware
+│   ├── rpu_ctrl.h                Its protocol with the R5 firmware
+│   └── inference_pcie.h          The BCU-1525 card from an x86 host (LINUX_PCIE)
 │
 ├── src/
 │   ├── inference.c
@@ -415,7 +417,9 @@ engines at the 250 MHz kernel clock); large weights / host tables / GT arrays ad
 │   │
 │   ├── inference_buf.c
 │   │     Platform-specific DMA buffer allocator and cache sync.
-│   │     Two implementations selected by #ifdef __linux__:
+│   │     Three implementations selected at compile time:
+│   │       LINUX_PCIE: host copies and card ranges, DMA at every sync, the
+│   │                   kernel drivers' Initialize on their BAR0 slots
 │   │       Linux:      XRT buffer objects (xclAllocBO / xclMapBO / xclSyncBO),
 │   │                   mapped cacheable by default
 │   │       Bare-metal: the inference_buf_pool_set() region, else malloc(),
@@ -423,6 +427,7 @@ engines at the 250 MHz kernel clock); large weights / host tables / GT arrays ad
 │   │
 │   ├── inference_prof.c, inference_ddr.c, inference_ddr_backend.h
 │   ├── inference_irq.c, inference_rpu.c   (LINUX target only)
+│   ├── inference_pcie.c, inference_seq.c  (LINUX_PCIE only: the card, its command sequencer)
 │   └── ddr/zuplus_apm.c          ZynqMP APM DDR-counter backend
 │
 ├── test/
@@ -873,7 +878,7 @@ See `driver/README.md`.
 ```bash
 cd inference-scheduler
 
-# Run the full test suite (2065 tests; test_bert_base.py downloads the 435 MB
+# Run the full test suite (2072 tests; test_bert_base.py downloads the 435 MB
 # bertsquad-12 model into demo/bert_squad/assets/ on its first run)
 .venv/bin/python -m pytest test/ -v
 

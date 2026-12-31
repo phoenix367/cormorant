@@ -271,15 +271,23 @@ design's worst paths are inside a DDR4 controller.
 The software comes after BCU1525_PLAN phase 2: the `LINUX_PCIE` backend,
 with card buffers, BAR0 registers and the XDMA event files.
 
-- **One recorder:** the recording half of `runtime/inference_rpu.c` (the
-  shadow pages, the REGS / REGSO diff, START, WAIT, the flush points) moves
-  into a shared `inference_cmd.c`.  The R5 backend submits its batches to the
-  R5's ring and the sequencer backend to card memory, so the generated code
-  doesn't change.
-- **Mode 1, streamed (first):** each batch, between two flush points, is
-  copied into a card buffer by one DMA, then `CTRL.START`, then a blocking
-  read on `/dev/xdma0_events_5`.  This is the R5 protocol's shape on the
-  card.
+- **One recorder:** the sequencer backend (`runtime/inference_seq.c`)
+  implements the R5 backend's API (`inference_rpu_*`, `runtime/inference_rpu.h`),
+  so the generated code doesn't change, and records with the R5 backend's
+  functions: `enable` (the shadow pages), `room`, `inference_rpu_start` (the
+  REGS / REGSO diff, START) and `inference_rpu_wait` are copied word for word
+  from `runtime/inference_rpu.c`, and `test/test_runtime_seq.py` fails when
+  the two copies differ.  The plan was one shared `inference_cmd.c`; the copy
+  keeps the R5 backend, which runs in production on the KV260, byte for byte
+  as it is.  The R5 backend submits its batches to the R5's ring, the
+  sequencer backend to card memory.
+- **Mode 1, streamed (first; S2, §8.4):** each batch, between two flush
+  points, ends with END and goes to a card buffer in one DMA; then
+  `CTRL.START`, a spin of `INFERENCE_SEQ_SPIN_US` (100) on STATE, then
+  `poll()` on `/dev/xdma0_events_5` (the DONE / ERROR interrupt) with a 10 ms
+  re-check of STATE.  This is the R5 protocol's shape on the card.  An ERROR
+  prints the code, the command and the lane's registers against what the
+  host recorded, and the sequencer is reset.
 - **Mode 2, resident:**
   - the run's whole stream, with `YIELD` at each flush point and `END` last,
     stays in card memory per entry;
@@ -292,8 +300,9 @@ with card buffers, BAR0 registers and the XDMA event files.
   PCIe costs more than the sequencer at every size, so there's no per-entry
   choice like the R5's (RPU_PLAN §9.3).  `INFERENCE_SEQ=0` falls back to
   direct issue, for debugging and the gates.
-- **One program at a time:** the libraries in one process (the chat server)
-  share the sequencer through a lock in the backend.
+- **One program at a time:** the libraries share the sequencer through a
+  lock file in `/dev/shm` (`flock`, so libraries in one process and in
+  several processes alike); a flush first brings the sequencer to IDLE.
 - **Profiling:** the trace gives each call's start and done cycles with no
   host in the loop, so `perf_calibrate.py` on the card measures the kernels
   alone, and each host op costs YIELD → RESUME.
@@ -327,7 +336,7 @@ spent in YIELD.  Two levers follow, neither part of this module:
 |---|---|---|
 | **S0 RTL** (done, §8.1) | `bcu_seq.sv`, Verilator testbench: kernel stubs (the control-slave map, ISR / IER / GIE, random job lengths, the registers checked at each Start), an AXI memory model for fetch and trace, random programs against a C++ reference checker | Every check passes on both lane sets; lint clean; the control slaves' write rate measured |
 | **S1 Hardware** (int16 done, §8.2; 8-bit done, §8.3) | `bd.tcl` (§4), both kernel sets at 0.72 V; the fixture runner's 416 int16 cases (and the 8-bit fixtures) as sequencer programs | Timing met; every fixture bit-exact through the sequencer; trace timings next to the direct runs; issue cost per call measured |
-| **S2 Streamed** | After BCU1525_PLAN phase 2: `inference_cmd.c` shared with the R5 backend, the sequencer backend, mode 1; recorded streams as testbench programs first | The phase 3 gates bit-exact with `INFERENCE_SEQ` on and off |
+| **S2 Streamed** (8-bit BERT done, §8.4; the phase 3 suites wait for BCU1525_PLAN phase 3) | After BCU1525_PLAN phase 2: the sequencer backend with the R5 backend's recorder (§5), mode 1; a fake card on the host instead of recorded streams in the testbench | The phase 3 gates bit-exact with `INFERENCE_SEQ` on and off |
 | **S3 Resident** | Mode 2: per-entry images, compare and patch, YIELD / RESUME | Decode bit-exact; patched bytes per token, host CPU per token and latency measured |
 | **S4 Options** | Early register writes for kernels that latch at Start (RowOps verified first), lanes for more kernel instances, `CALL` (§7) | Per item, from S1–S3's traces |
 
@@ -459,6 +468,44 @@ spent in YIELD.  Two levers follow, neither part of this module:
   program — the sequencer's per-call overhead is ~13 cycles (61 ns) for a
   recorded stream's typical one-word diff.
 
+### 8.4 S2 results (2026-12-31)
+
+- **What it is:**
+  - `runtime/inference_pcie.[ch]`: the card from an x86 host — the XDMA
+    device files, BAR0, DMA in 64 MiB pieces, and the card-memory allocator
+    every library on the host shares (a table in `/dev/shm` under `flock`,
+    each range tagged with its process; a range whose process is gone is
+    reused).  `inference_pcie_open()` checks the design ID's magic and kernel
+    set, the kernel clock's lock and that the memory region's channels have
+    calibrated.
+  - `runtime/inference_seq.c`: the sequencer backend (§5).
+  - The generated code's `LINUX_PCIE` target (BCU1525_PLAN §3.2).
+- **On the host:** `test/test_runtime_seq.py` builds the two runtime files
+  against a fake card (`runtime/test/test_inference_seq.c`: the device files
+  as regular files, a thread playing the sequencer).  1200 random jobs over
+  three lanes, across 4 runs and flushes of a full program, each start with
+  exactly the registers the host wrote; an error program stops before its
+  job and the next program runs; the allocator's first fit, reuse, a dead
+  process's range and a full region; the design checks.  It also checks the
+  recorder copy (§5), the generated `inference_buf.c` and CMake, and builds a
+  generated int16 project for `LINUX_PCIE` without warnings.
+- **On the card** (bitstream `5cc74fb89de1`): the 8-bit BERT-SQuAD project,
+  regenerated (the code is the KV260's apart from the generation time),
+  built for `LINUX_PCIE` on the development PC.
+  - `test_inference` passes.
+  - 50 SQuAD examples: the logits' SHA-256 is `5e5c054d8072a86c…` with
+    `INFERENCE_SEQ=0` and with the sequencer, the same as the KV260's.
+  - Latency: 231.8 ms with the host issuing, 231.6 ms with the sequencer
+    (mean of 50; the KV260 runs 144.6 ms).  BERT on the card is bound by the
+    kernels' run time, not by the issue.
+  - Host CPU for the 51 runs (with one host-op thread): 11.86 s with the host
+    issuing (user + sys: a core busy all the time) against 0.24 s with the
+    sequencer, at the same wall time (11.9 s).
+  - Per inference, 2 programs (the one host op, `BertMaskLen`, splits it) and
+    605 kernel calls; about 6 630 words a program.  The interrupt ended
+    the wait of all 102 programs; each wait re-checked STATE about 11 times
+    (the 10 ms timeout) before it.
+
 ## 9. Risks
 
 1. **Host ops dominate on PCIe** (§7): the sequencer still pays for itself
@@ -467,6 +514,7 @@ spent in YIELD.  Two levers follow, neither part of this module:
    clock, tested in S0 with the host path and the sequencer competing; S1
    checks its timing in the kernels' SLRs.
 3. **Interrupt latency through the XDMA user interrupts** decides the cost
-   of each YIELD; measured in S2.
+   of each YIELD.  S2 showed the interrupt arriving (it ended the wait of
+   every one of BERT's 102 programs, §8.4); its latency is not measured yet.
 4. **A wrong program can hang a lane.**  The watchdog stops issuing, and a
    bitstream reload clears the hung kernel, as it does today.

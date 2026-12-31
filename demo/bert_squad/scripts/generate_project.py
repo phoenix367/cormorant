@@ -134,7 +134,7 @@ def patch_cmake(project_dir: Path, gen: CodeGenerator) -> None:
         "# UIO instance macros take the same quoted form as test_inference:\n"
         "# -DINFERENCE_..._INSTANCE=\\\"name\\\"\n"
         "# -----------------------------------------------------------------------\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    # the static library also goes into the shared one\n"
         "    set_property(TARGET inference PROPERTY POSITION_INDEPENDENT_CODE ON)\n"
         "    add_executable(squad_bench test/squad_bench.c test/bert_api.c)\n"
