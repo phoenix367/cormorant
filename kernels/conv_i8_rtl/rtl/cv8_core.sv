@@ -29,11 +29,19 @@
 module cv8_core
   import cv8_pkg::*;
 #(
+  // the build's configuration (doc/plans/CONV8_WIDE_PLAN.md §3): bytes per data word on gmem0, gmem1
+  // and gmem3 (the bias port stays 16), output pixels per grid instant, an
+  // accumulator bank per pixel (1: windows of n_pos instants; 0: one bank, at least NPIX),
+  // and chunks of balanced height (1: the rows split evenly; 0: full chunks, then the rest)
+  parameter int XB                         = 16,
+  parameter int NPIX                       = 2,
+  parameter int PBANK                      = 0,
+  parameter int CBAL                       = 0,
   parameter int C_S_AXI_CTRL_DATA_WIDTH    = 32,
   parameter int C_S_AXI_CTRL_ADDR_WIDTH    = 9,
   parameter int C_M_AXI_GMEM0_ID_WIDTH    = 1,
   parameter int C_M_AXI_GMEM0_ADDR_WIDTH  = 64,
-  parameter int C_M_AXI_GMEM0_DATA_WIDTH  = 128,
+  parameter int C_M_AXI_GMEM0_DATA_WIDTH  = 8 * XB,
   parameter int C_M_AXI_GMEM0_AWUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM0_ARUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM0_WUSER_WIDTH = 1,
@@ -44,7 +52,7 @@ module cv8_core
   parameter int C_M_AXI_GMEM0_CACHE_VALUE = 3,
   parameter int C_M_AXI_GMEM1_ID_WIDTH    = 1,
   parameter int C_M_AXI_GMEM1_ADDR_WIDTH  = 64,
-  parameter int C_M_AXI_GMEM1_DATA_WIDTH  = 128,
+  parameter int C_M_AXI_GMEM1_DATA_WIDTH  = 8 * XB,
   parameter int C_M_AXI_GMEM1_AWUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM1_ARUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM1_WUSER_WIDTH = 1,
@@ -66,7 +74,7 @@ module cv8_core
   parameter int C_M_AXI_GMEM2_CACHE_VALUE = 3,
   parameter int C_M_AXI_GMEM3_ID_WIDTH    = 1,
   parameter int C_M_AXI_GMEM3_ADDR_WIDTH  = 64,
-  parameter int C_M_AXI_GMEM3_DATA_WIDTH  = 128,
+  parameter int C_M_AXI_GMEM3_DATA_WIDTH  = 8 * XB,
   parameter int C_M_AXI_GMEM3_AWUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM3_ARUSER_WIDTH= 1,
   parameter int C_M_AXI_GMEM3_WUSER_WIDTH = 1,
@@ -288,6 +296,22 @@ module cv8_core
   output logic                                  interrupt
 );
 
+  // The configuration (doc/plans/CONV8_WIDE_PLAN.md §3): NPIX output pixels per
+  // grid instant, a power of two; the x stream's pixel group (NPIX columns of kw
+  // bytes, kw <= 4) lies in one memory word.  The units take XB = 16 until the
+  // memory words are generalised (§4 R3); the data ports' widths follow XB.
+  localparam int LPX = $clog2(NPIX);
+  if (XB < 16 || XB > 64 || (1 << $clog2(XB)) != XB) begin : g_cfg_check
+    $error("cv8_core: XB = %0d: 16, 32 or 64", XB);
+  end
+  if (NPIX < 2 || (1 << LPX) != NPIX || 4 * NPIX > XB) begin : g_npix_check
+    $error("cv8_core: NPIX = %0d: a power of two from 2 to XB / 4", NPIX);
+  end
+  if (C_M_AXI_GMEM0_DATA_WIDTH != 8 * XB || C_M_AXI_GMEM1_DATA_WIDTH != 8 * XB ||
+      C_M_AXI_GMEM3_DATA_WIDTH != 8 * XB || C_M_AXI_GMEM2_DATA_WIDTH != 128) begin : g_width_check
+    $error("cv8_core: gmem0, gmem1 and gmem3 are 8 * XB bits wide, gmem2 128");
+  end
+
   // ===========================================================================
   // Control slave and the job's registers
   // ===========================================================================
@@ -337,7 +361,7 @@ module cv8_core
   // in cycle i, product in mp3 in cycle i + 3), and three divisions — the
   // chunk height, the ow-tile width and the m-group residency cap.
   // ===========================================================================
-  typedef enum logic [3:0] {T_IDLE, T_PA, T_PB, T_DIV, T_GEO, T_GEO2, T_PC, T_SEQ, T_WAIT, T_DONE} tst_t;
+  typedef enum logic [3:0] {T_IDLE, T_PA, T_PB, T_DIV, T_GEO, T_GEO2, T_BAL, T_PC, T_SEQ, T_WAIT, T_DONE} tst_t;
   tst_t        tstate;
   logic [3:0]  ci;
   job_t        j;
@@ -397,10 +421,22 @@ module cv8_core
   //       instant: one m-tile, or two with int8 weights and kw > 1 (a beat serves
   //       g_n m-tiles, two instants with unpaired int16 weights or kw = 1; where
   //       it serves more the line buffer keeps up, and the weight slabs would
-  //       share gmem1 with x for nothing);
+  //       share gmem1 with x for nothing); with ports of XB > 16 bytes up to one
+  //       m-group (MPG m-tiles: the weights stay resident, and the line buffer's
+  //       column a cycle is below the grid's NPIX);
   //   pr: int16 weights with at most 8 output channels (one m-tile of 8 pairs).
   // Its ow-tile is the whole output row, or XS_ROW bytes of the input row.
-  logic       q_xs, q_pr, xs_kw, xs_geo, xs_win;
+  // With ports of XB > 16 bytes the x stream reads XB-byte words: x, its rows
+  // and (blocked x) the δ plane on XB-byte boundaries too (xs_al), else the
+  // line buffer reads the job.
+  logic       q_xs, q_pr, xs_kw, xs_geo, xs_win, xs_al;
+  if (XB > 16) begin : g_xs_al
+    localparam int LW = $clog2(XB) - 4;
+    always_ff @(posedge clk)
+      xs_al <= (q_in_w[LW+3:4] == '0) && (q_x[LW-1:0] == '0) && ((q_xfmt != 2'd1) || (q_d[LW-1:0] == '0));
+  end else begin : g_xs_al16
+    assign xs_al = 1'b1;
+  end
   logic [1:0] q_kwl;
   logic [8:0] xs_cap;
   always_ff @(posedge clk) begin
@@ -410,8 +446,9 @@ module cv8_core
               (q_pt == '0) && (q_pl == '0) && (q_sh == 32'd1) && (q_in_w[3:0] == 4'd0) &&
               (q_out_h <= q_in_h) && (q_xfmt != 2'd2);
     xs_win <= ((q_out_w << q_kwl) <= q_in_w);
-    q_xs   <= xs_kw && xs_geo && xs_win &&
-              ((m_tiles == 7'd1) || (m_tiles == 7'd2 && q_kw != 3'd1 && !q_w16));
+    q_xs   <= xs_kw && xs_geo && xs_win && xs_al &&
+              ((m_tiles == 7'd1) || (m_tiles == 7'd2 && q_kw != 3'd1 && !q_w16) ||
+               (XB > 16 && m_tiles <= 7'(MPG)));
     q_pr   <= q_w16 && (q_out_ch <= 32'd8);
     xs_cap <= (q_out_w < (32'(XS_ROW) >> q_kwl)) ? 9'(q_out_w) : 9'(XS_ROW >> q_kwl);
   end
@@ -495,6 +532,29 @@ module cv8_core
   cv8_div #(.N(7), .DW(7))   u_dv1 (.clk, .start (dv1_start), .dividend (dv1_dividend),
                                    .divisor (dv1_divisor), .quotient (dv1_r), .done (dv1_done));
 
+  // Balanced chunks (CBAL): per = ceil(out_h / ceil(out_h / per)) rows, so the
+  // last chunk is no short tail — a chunk's sweeps must outlast the next
+  // slab's weight fill, which a tail's sweeps of several m-groups expose
+  // (doc/plans/CONV8_WIDE_PLAN.md §5 E2); with one m-group a short last chunk
+  // is cheaper (a shorter final drain).  T_BAL's two divisions on u_dvb
+  // (14 cycles each), only for a job of more than one chunk and m-group and
+  // out_h < 2^13.
+  logic        bal_start, bal_done, bal_ph;
+  logic [1:0]  bal_st;
+  logic [13:0] bal_dividend, bal_q;
+  logic [12:0] bal_divisor, bal_n;         // the divisor: per, then the chunk count
+  assign bal_divisor  = bal_ph ? bal_n : per;
+  assign bal_dividend = 14'(q_out_h[12:0]) + 14'(bal_divisor) - 14'd1;
+  if (CBAL != 0) begin : g_bal
+    cv8_div #(.N(14), .DW(13)) u_dvb (.clk, .start (bal_start), .dividend (bal_dividend),
+                                      .divisor (bal_divisor), .quotient (bal_q), .done (bal_done));
+  end else begin : g_nobal
+    assign bal_q    = '0;
+    assign bal_done = 1'b0;
+    logic unused_bal;
+    assign unused_bal = bal_start ^ ^bal_dividend ^ ^bal_st ^ ^bal_n;
+  end
+
   // the contract (beyond it the job reads and writes nothing)
   logic contract;
   assign contract = (q_batch != '0) && (q_in_ch != '0) && (q_in_ch <= 32'(MAXIC)) &&
@@ -563,9 +623,11 @@ module cv8_core
       tstate    <= T_IDLE;
       job_start <= 1'b0;
       dv_start  <= 1'b0;
+      bal_start <= 1'b0;
     end else begin
       job_start <= 1'b0;
       dv_start  <= 1'b0;
+      bal_start <= 1'b0;
       case (tstate)
         T_IDLE: if (ap_start) begin
           ci      <= '0;
@@ -625,10 +687,11 @@ module cv8_core
           p = (dv0_q == '0) ? 17'd1 : dv0_q;
           if (32'(p) > q_out_h) p = 17'(q_out_h);
           geo_p <= p;
-          // ow-tile: (LBC - window_w) / stride_w + 1, even, at most out_w; the x
-          // stream's: the output row, or XS_ROW / kw (even)
+          // ow-tile: (LBC - window_w) / stride_w + 1, a multiple of NPIX (when
+          // at least NPIX), at most out_w; the x stream's: the output row, or
+          // XS_ROW / kw (a multiple of NPIX)
           w = rw_big ? 7'd1 : dv1_q + 7'd1;
-          if (w > 7'd1) w = w & ~7'd1;
+          if (w >= 7'(NPIX)) w = w & ~7'(NPIX - 1);
           if (w > ow_cap) w = ow_cap;
           owpt   <= q_xs ? xs_cap : {2'b0, w};
           tstate <= T_GEO2;
@@ -637,7 +700,29 @@ module cv8_core
           per    <= (!q_dwm && m_tiles > 7'(MPG) && 17'(dv2_q) + 17'd1 < geo_p) ? 13'(dv2_q) + 13'd1
                                                                                 : 13'(geo_p);
           ci     <= '0;
-          tstate <= T_PC;
+          bal_st <= '0;
+          tstate <= (CBAL != 0) ? T_BAL : T_PC;
+        end
+        T_BAL: begin
+          // (CBAL) the chunk count n = ceil(out_h / per), then per = ceil(out_h / n)
+          case (bal_st)
+            2'd0: if (q_out_h <= 32'(per) || q_out_h >= 32'd8192 || m_tiles <= 7'(MPG)) tstate <= T_PC;
+                  else begin
+                    bal_start <= 1'b1;
+                    bal_ph    <= 1'b0;
+                    bal_st    <= 2'd1;
+                  end
+            2'd1: if (bal_done) begin
+                    bal_n     <= bal_q[12:0];
+                    bal_start <= 1'b1;
+                    bal_ph    <= 1'b1;
+                    bal_st    <= 2'd2;
+                  end
+            default: if (bal_done) begin
+                    per    <= bal_q[12:0];
+                    tstate <= T_PC;
+                  end
+          endcase
         end
         T_PC: begin
           ci <= ci + 4'd1;
@@ -691,8 +776,14 @@ module cv8_core
     if (j_ld) begin
       // int16 weights: each tap's two planes are two instants of the window, or
       // (paired) one instant on a DSP's two fields
-      j_n_win    <= (q_w16 && !q_pr) ? {n_pos[5:0], 1'b0}
-                                     : ((n_pos[5:0] < 6'd2) ? 7'd2 : {1'b0, n_pos[5:0]});
+      // (one accumulator bank: at least NPIX instants, pixel x seeds at position x
+      // and the stores take one a cycle; a bank per pixel: n_pos)
+      if (PBANK != 0)
+        j_n_win  <= (q_w16 && !q_pr) ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};
+      else
+        j_n_win  <= (q_w16 && !q_pr) ? ((NPIX > 2 && {n_pos[5:0], 1'b0} < 7'(NPIX)) ? 7'(NPIX)
+                                                                                   : {n_pos[5:0], 1'b0})
+                                     : ((n_pos[5:0] < 6'(NPIX)) ? 7'(NPIX) : {1'b0, n_pos[5:0]});
       j_wpos     <= (q_w16 || q_wbr) ? {n_pos[5:0], 1'b0} : {1'b0, n_pos[5:0]};   // words in memory
       j_xs       <= q_xs;
       j_pr       <= q_pr;
@@ -781,6 +872,12 @@ module cv8_core
   logic [6:0]  k_mrem;                     // m-tiles from the group on
   sweep_t      k;
 
+  // (ow mod NPIX) * v: the tile's first column past its group's
+  function automatic logic [31:0] grp_off(input logic [12:0] ow, input logic [31:0] v);
+    grp_off = '0;
+    for (int b = 0; b < LPX; b++) if (ow[b]) grp_off = grp_off + (v << b);
+  endfunction
+
   logic sq_x_rdy, sq_p_rdy, sq_w_rdy, sq_f_rdy, sq_e_rdy, s_push;
   assign s_push = (qs == Q_PUSH) && sq_x_rdy && sq_p_rdy && sq_w_rdy && sq_f_rdy && sq_e_rdy;
 
@@ -827,10 +924,12 @@ module cv8_core
                                  : ((s_chrem >= CHB'(LN))  ? 6'(LN)  : s_chrem[5:0]);
           k.ih0         <= s_ih0;
           k.ow_start    <= s_ow;
-          k.pair_base   <= {s_ow[12:1], 1'b0};
-          k.iwb0        <= s_iws - (s_ow[0] ? j.sw : 32'd0);
+          // the tile's first pixel group starts at s_ow rounded down to NPIX:
+          // its column, input column and accumulator word
+          k.grp_base    <= s_ow & ~13'(NPIX - 1);
+          k.iwb0        <= s_iws - grp_off(s_ow, j.sw);
           k.mt_base     <= j.dwm ? s_ct : s_mtb;
-          k.wrow0       <= 13'(s_owm - (s_ow[0] ? {25'b0, j.m_tiles} : 32'd0)) + (j.dwm ? {6'b0, s_ct} : {6'b0, s_mtb});
+          k.wrow0       <= 13'(s_owm - grp_off(s_ow, {25'b0, j.m_tiles})) + (j.dwm ? {6'b0, s_ct} : {6'b0, s_mtb});
           k.w_off       <= j.dwm ? s_cwo : s_mgw + s_cwo;
           // a lane tile's two tiles are 2 n_pos weight words, n_pos δ bytes
           k.wd_off      <= s_mgd + {1'b0, s_cwo[31:1]};
@@ -845,7 +944,7 @@ module cv8_core
         Q_K2: begin
           k_hi          <= ($signed(k_iwe) >= $signed(j.in_w)) ? q_inw1 : k_iwe;
           k.ow_end      <= k_owe;
-          k.n_pairs     <= ((k_owe - 13'd1) >> 1) - {1'b0, s_ow[12:1]} + 13'd1;
+          k.n_grps      <= ((k_owe - 13'd1) >> LPX) - (s_ow >> LPX) + 13'd1;
           k.coh         <= (k_ohrem >= {19'b0, per}) ? per : 13'(k_ohrem);
           k.run_len     <= (k_ohrem >= {19'b0, per}) ? 13'(per_ow) : 13'(k_yrem);
           k.g_n         <= j.dwm ? 3'd1 : ((k_mrem >= {4'b0, mtpg}) ? mtpg : 3'(k_mrem));
@@ -929,15 +1028,25 @@ module cv8_core
   // ===========================================================================
   // Units
   // ===========================================================================
-  logic   xq_v, pq_v, wq_v, fq_v, eq_v, xq_r, pq_r, wq_r, fq_r, eq_r;
-  sweep_t xq, pq, wq, fq, eq;
-  logic [2:0] xq_n, pq_n, wq_n, fq_n, eq_n;
+  // the weight loaders' fill streams (doc/plans/CONV8_WIDE_PLAN.md §5 E2): a
+  // loader per 16 bytes of gmem1's word
+  localparam int NV = XB / 16;
+  logic   xq_v, pq_v, fq_v, eq_v, xq_r, pq_r, fq_r, eq_r;
+  logic [NV-1:0] wq_v, wq_r, wq_in_r;
+  sweep_t xq, pq, fq, eq;
+  sweep_t wq [NV];
+  logic [2:0] xq_n, pq_n, fq_n, eq_n;
+  logic [NV-1:0][2:0] wq_n;
   cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_xq (.clk, .rst (urst_x),
     .in_valid (s_push), .in_ready (sq_x_rdy), .in_data (k), .out_valid (xq_v), .out_ready (xq_r), .out_data (xq), .count (xq_n));
   cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_pq (.clk, .rst (urst_p),
     .in_valid (s_push), .in_ready (sq_p_rdy), .in_data (k), .out_valid (pq_v), .out_ready (pq_r), .out_data (pq), .count (pq_n));
-  cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_wq (.clk, .rst (urst_w),
-    .in_valid (s_push), .in_ready (sq_w_rdy), .in_data (k), .out_valid (wq_v), .out_ready (wq_r), .out_data (wq), .count (wq_n));
+  for (genvar v = 0; v < NV; v++) begin : g_wq
+    cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_wq (.clk, .rst (urst_w),
+      .in_valid (s_push), .in_ready (wq_in_r[v]), .in_data (k), .out_valid (wq_v[v]), .out_ready (wq_r[v]),
+      .out_data (wq[v]), .count (wq_n[v]));
+  end
+  assign sq_w_rdy = &wq_in_r;
   cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_fq (.clk, .rst (urst_e),
     .in_valid (s_push), .in_ready (sq_f_rdy), .in_data (k), .out_valid (fq_v), .out_ready (fq_r), .out_data (fq), .count (fq_n));
   cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_eq (.clk, .rst (urst_e),
@@ -947,9 +1056,9 @@ module cv8_core
   logic [COLW-1:0]      col_d, colq_d;
   logic [8:0]           colq_n;
   logic                 pt_v, pt_r;
-  logic [PATCH_W-1:0]   pt_d;
-  logic                 wv_v, wv_r;
-  logic [TIC*WLW+WCW-1:0] wv_d;          // a weight vector and its block code
+  logic [NPIX*PXW-1:0]  pt_d;
+  logic [NV-1:0]        wv_v, wv_r;
+  logic [NV-1:0][TIC*WLW+WCW-1:0] wv_d;  // a weight vector and its block code, per loader
   logic                 bias_ok;
   logic [6:0]           bias_tile;
   logic [TM*32-1:0]     bias_vec;
@@ -958,90 +1067,140 @@ module cv8_core
   logic                 dr_v, dr_r;
   dreq_t                dr;
   logic                 d_ren, d_par, d_free, d_free_par;
-  logic [11:0]          d_addr;
-  logic [TM*ACW-1:0]    d_rdata;
+  localparam int DBK = (PBANK != 0) ? NPIX : 1;   // the accumulator banks the drain reads
+  logic [DBK-1:0][11:0]       d_addr;
+  logic [DBK-1:0][TM*ACW-1:0] d_rdata;
   logic                 run_v, run_r, yw_v, yw_r;
   logic [31:0]          run_e;
   logic [9:0]           run_len;
   logic                 run_dl;
-  logic [BW-1:0]        yw_d;
+  logic [8*XB-1:0]      yw_d;
   logic xl_idle, pa_idle, wl_idle, bi_idle, en_idle, dr_idle, yw_idle;
+  logic [NV-1:0] wl_idlev;
+  assign wl_idle = &wl_idlev;
 
   // The read channels, registered at the kernel's boundary: every reader
   // keeps RREADY high (its buffer has room for each beat it requests), so the
   // register is a pure delay — the outstanding-burst counts only fall a
-  // cycle later.
-  logic          x_rv, x_rl, w_rv, w_rl, b_rv, b_rl;
-  logic [BW-1:0] x_rd, w_rd, b_rd;
+  // cycle later.  gmem0's readers (the line buffer's runs, the x stream) read
+  // XB-byte beats; with ports of XB > 16 bytes gmem1's register is the router's
+  // (cv8_rdn, below): the weight loaders read 16-byte words, the x stream beats.
+  logic          x_rv, x_rl, b_rv, b_rl;
+  logic [8*XB-1:0] x_rd;
+  logic [BW-1:0] b_rd;
+  // the readers' AR on gmem0
+  logic          g0_arvalid, g0_arready;
+  logic [63:0]   g0_araddr;
+  logic [7:0]    g0_arlen;
+  logic          xl_rready;
   always_ff @(posedge clk) begin
-    x_rv <= m_axi_gmem0_RVALID && !rst;
-    w_rv <= m_axi_gmem1_RVALID && !rst;
     b_rv <= m_axi_gmem2_RVALID && !rst;
-    x_rl <= m_axi_gmem0_RLAST;
-    w_rl <= m_axi_gmem1_RLAST;
     b_rl <= m_axi_gmem2_RLAST;
-    x_rd <= m_axi_gmem0_RDATA;
-    w_rd <= m_axi_gmem1_RDATA;
     b_rd <= m_axi_gmem2_RDATA;
+    x_rv <= m_axi_gmem0_RVALID && !rst;
+    x_rl <= m_axi_gmem0_RLAST;
+    x_rd <= m_axi_gmem0_RDATA;
   end
+  assign m_axi_gmem0_ARVALID = g0_arvalid;
+  assign g0_arready          = m_axi_gmem0_ARREADY;
+  assign m_axi_gmem0_ARADDR  = g0_araddr;
+  assign m_axi_gmem0_ARLEN   = g0_arlen;
+  assign m_axi_gmem0_RREADY  = xl_rready;
+  // gmem1's readers: the weight loaders (16-byte words) and, with the x stream,
+  // the x loader's runs of the odd channels (XB-byte beats)
+  logic [NV-1:0] wl_arvalid, wl_arready, wl_rv, wl_rl, wl_rready;
+  logic [NV-1:0][63:0] wl_araddr;
+  logic [NV-1:0][7:0]  wl_arlen;
+  logic [NV-1:0][BW-1:0] wl_rd;
+  logic          x1_arvalid, x1_arready, x1_rv, x1_rl;
+  logic [63:0]   x1_araddr;
+  logic [7:0]    x1_arlen;
+  logic [8*XB-1:0] x1_rd;
+  if (XB == 16) begin : g_r16
+    logic          jxs1;                     // the job streams x (stable while it runs)
+    always_ff @(posedge clk) jxs1 <= j.xs;
+    logic          w_rv, w_rl;
+    logic [BW-1:0] w_rd;
+    always_ff @(posedge clk) begin
+      w_rv <= m_axi_gmem1_RVALID && !rst;
+      w_rl <= m_axi_gmem1_RLAST;
+      w_rd <= m_axi_gmem1_RDATA;
+    end
 
-  // gmem1: the weight loader's reads and, with the x stream, the x loader's
-  // runs of the odd channels.  Without it the weight loader drives the port as
-  // before.  With it one AR register takes the weight loader's request first,
-  // then the x loader's, with at most G1_OUTS bursts in flight on the port (its
-  // declared count; the weight loader's own at most W_OUTS); one ID, so the R
-  // beats come back in AR order, and a FIFO of the bursts' owners routes them.
-  logic          wl_arvalid, wl_arready, x1_arvalid, x1_arready;
-  logic [63:0]   wl_araddr, x1_araddr;
-  logic [7:0]    wl_arlen, x1_arlen;
-  logic          wl_rv, x1_rv;
-  logic          jxs1;                       // the job streams x (stable while it runs)
-  logic          a1_v, a1_acc, g1_w, g1_x, o1_head, o1_v, o1_in_ready;
-  logic [63:0]   a1_addr;
-  logic [7:0]    a1_len;
-  logic [$clog2(G1_OUTS):0] o1_n, o1_fn;     // bursts granted and not yet complete
-  always_ff @(posedge clk) jxs1 <= j.xs;
-  assign a1_acc = !a1_v || m_axi_gmem1_ARREADY;
-  assign g1_w   = jxs1 && a1_acc && wl_arvalid && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
-  assign g1_x   = jxs1 && a1_acc && !wl_arvalid && x1_arvalid && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
-  always_ff @(posedge clk) begin
-    if (urst) begin
-      a1_v <= 1'b0;
-      o1_n <= '0;
-    end else begin
-      if (a1_v && m_axi_gmem1_ARREADY) a1_v <= 1'b0;
-      if (g1_w || g1_x) a1_v <= 1'b1;
-      o1_n <= o1_n + (($clog2(G1_OUTS)+1)'(g1_w || g1_x)) - (($clog2(G1_OUTS)+1)'(jxs1 && w_rv && w_rl));
+    // gmem1: the weight loader's reads and, with the x stream, the x loader's
+    // runs of the odd channels.  Without it the weight loader drives the port as
+    // before.  With it one AR register takes the weight loader's request first,
+    // then the x loader's, with at most G1_OUTS bursts in flight on the port (its
+    // declared count; the weight loader's own at most W_OUTS); one ID, so the R
+    // beats come back in AR order, and a FIFO of the bursts' owners routes them.
+    logic          a1_v, a1_x, a1_acc, g1_w, g1_x, o1_head, o1_v, o1_in_ready;
+    logic [63:0]   a1_addr;
+    logic [7:0]    a1_len;
+    logic [$clog2(G1_OUTS):0] o1_n, o1_fn;   // bursts granted and not yet complete
+    assign a1_acc = !a1_v || m_axi_gmem1_ARREADY;
+    assign g1_w   = jxs1 && a1_acc && wl_arvalid[0] && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
+    assign g1_x   = jxs1 && a1_acc && !wl_arvalid[0] && x1_arvalid && (o1_n < ($clog2(G1_OUTS)+1)'(G1_OUTS));
+    always_ff @(posedge clk) begin
+      if (urst) begin
+        a1_v <= 1'b0;
+        o1_n <= '0;
+      end else begin
+        if (a1_v && m_axi_gmem1_ARREADY) a1_v <= 1'b0;
+        if (g1_w || g1_x) a1_v <= 1'b1;
+        o1_n <= o1_n + (($clog2(G1_OUTS)+1)'(g1_w || g1_x)) - (($clog2(G1_OUTS)+1)'(jxs1 && w_rv && w_rl));
+      end
+      if (g1_w || g1_x) begin
+        a1_addr <= g1_x ? x1_araddr : wl_araddr[0];
+        a1_len  <= g1_x ? x1_arlen : wl_arlen[0];
+        a1_x    <= g1_x;
+      end
     end
-    if (g1_w || g1_x) begin
-      a1_addr <= g1_x ? x1_araddr : wl_araddr;
-      a1_len  <= g1_x ? x1_arlen : wl_arlen;
-    end
+    assign wl_arready[0]       = jxs1 ? g1_w : m_axi_gmem1_ARREADY;
+    assign x1_arready          = g1_x;
+    assign m_axi_gmem1_ARVALID = jxs1 ? a1_v : wl_arvalid[0];
+    assign m_axi_gmem1_ARADDR  = jxs1 ? a1_addr : wl_araddr[0];
+    assign m_axi_gmem1_ARLEN   = jxs1 ? a1_len : wl_arlen[0];
+    assign m_axi_gmem1_RREADY  = wl_rready[0];
+    cv8_fifo #(.W(1), .D(G1_OUTS), .BRAM(1'b0)) u_o1 (
+      .clk, .rst (urst), .in_valid (g1_w || g1_x), .in_ready (o1_in_ready), .in_data (g1_x),
+      .out_valid (o1_v), .out_ready (jxs1 && w_rv && w_rl), .out_data (o1_head), .count (o1_fn)
+    );
+    assign wl_rv[0] = w_rv && (!jxs1 || !o1_head);
+    assign wl_rd[0] = w_rd;
+    assign wl_rl[0] = w_rl;
+    assign x1_rv    = w_rv && jxs1 && o1_head;
+    assign x1_rd    = w_rd;
+    assign x1_rl    = w_rl;
+    logic unused_r16;
+    assign unused_r16 = o1_v ^ ^o1_fn ^ o1_in_ready ^ a1_x;
+  end else begin : g_rw
+    // gmem1: the NV weight loaders' words a beat a cycle together, the x
+    // stream's beats after them, at most G1_OUTS bursts in flight
+    cv8_rdn #(.XB(XB), .NR(NV), .OUTS(G1_OUTS), .BD(32)) u_r1 (
+      .clk, .rst (urst),
+      .s_arvalid (wl_arvalid), .s_arready (wl_arready), .s_araddr (wl_araddr), .s_arlen (wl_arlen),
+      .x_arvalid (x1_arvalid), .x_arready (x1_arready), .x_araddr (x1_araddr), .x_arlen (x1_arlen),
+      .m_arvalid (m_axi_gmem1_ARVALID), .m_arready (m_axi_gmem1_ARREADY),
+      .m_araddr (m_axi_gmem1_ARADDR), .m_arlen (m_axi_gmem1_ARLEN),
+      .m_rvalid (m_axi_gmem1_RVALID), .m_rready (m_axi_gmem1_RREADY),
+      .m_rdata (m_axi_gmem1_RDATA), .m_rlast (m_axi_gmem1_RLAST),
+      .o_rvalid (wl_rv), .o_rdata (wl_rd), .o_rlast (wl_rl),
+      .x_rvalid (x1_rv), .x_rdata (x1_rd), .x_rlast (x1_rl)
+    );
   end
-  assign wl_arready          = jxs1 ? g1_w : m_axi_gmem1_ARREADY;
-  assign x1_arready          = g1_x;
-  assign m_axi_gmem1_ARVALID = jxs1 ? a1_v : wl_arvalid;
-  assign m_axi_gmem1_ARADDR  = jxs1 ? a1_addr : wl_araddr;
-  assign m_axi_gmem1_ARLEN   = jxs1 ? a1_len : wl_arlen;
-  cv8_fifo #(.W(1), .D(G1_OUTS), .BRAM(1'b0)) u_o1 (
-    .clk, .rst (urst), .in_valid (g1_w || g1_x), .in_ready (o1_in_ready), .in_data (g1_x),
-    .out_valid (o1_v), .out_ready (jxs1 && w_rv && w_rl), .out_data (o1_head), .count (o1_fn)
-  );
-  assign wl_rv = w_rv && (!jxs1 || !o1_head);
-  assign x1_rv = w_rv && jxs1 && o1_head;
 
   logic                 bt_v, bt_r;          // the x stream's beats, into the patch FIFO
-  logic [PATCH_W-1:0]   bt_d;
+  logic [NPIX*PXW-1:0]  bt_d;
 
-  cv8_xload u_xl (
+  cv8_xload #(.NPIX(NPIX), .XB(XB)) u_xl (
     .clk, .rst (urst_x), .j,
     .xq_valid (xq_v), .xq_ready (xq_r), .xq,
-    .arvalid (m_axi_gmem0_ARVALID), .arready (m_axi_gmem0_ARREADY),
-    .araddr  (m_axi_gmem0_ARADDR),  .arlen   (m_axi_gmem0_ARLEN),
-    .rvalid  (x_rv),  .rready  (m_axi_gmem0_RREADY),
+    .arvalid (g0_arvalid), .arready (g0_arready),
+    .araddr  (g0_araddr),  .arlen   (g0_arlen),
+    .rvalid  (x_rv),  .rready  (xl_rready),
     .rdata   (x_rd),  .rlast   (x_rl),
     .arvalid1 (x1_arvalid), .arready1 (x1_arready), .araddr1 (x1_araddr), .arlen1 (x1_arlen),
-    .rvalid1  (x1_rv), .rdata1 (w_rd), .rlast1 (w_rl),
+    .rvalid1  (x1_rv), .rdata1 (x1_rd), .rlast1 (x1_rl),
     .col_valid (col_v), .col_ready (col_r), .col_data (col_d),
     .bt_valid (bt_v), .bt_ready (bt_r), .bt_data (bt_d),
     .idle (xl_idle)
@@ -1053,7 +1212,7 @@ module cv8_core
     .out_valid (colq_v), .out_ready (colq_r), .out_data (colq_d), .count (colq_n)
   );
 
-  cv8_patch u_pa (
+  cv8_patch #(.NPIX(NPIX)) u_pa (
     .clk, .rst (urst_p), .j,
     .pq_valid (pq_v), .pq_ready (pq_r), .pq,
     .col_valid (colq_v), .col_ready (colq_r), .col_data (colq_d),
@@ -1062,16 +1221,18 @@ module cv8_core
     .idle (pa_idle)
   );
 
-  cv8_wload u_wl (
-    .clk, .rst (urst_w), .j,
-    .wq_valid (wq_v), .wq_ready (wq_r), .wq,
-    .arvalid (wl_arvalid), .arready (wl_arready),
-    .araddr  (wl_araddr),  .arlen   (wl_arlen),
-    .rvalid  (wl_rv),  .rready  (m_axi_gmem1_RREADY),
-    .rdata   (w_rd),  .rlast   (w_rl),
-    .wv_valid (wv_v), .wv_ready (wv_r), .wv_data (wv_d),
-    .idle (wl_idle)
-  );
+  for (genvar v = 0; v < NV; v++) begin : g_wl
+    cv8_wload #(.NV(NV), .K(v)) u_wl (
+      .clk, .rst (urst_w), .j,
+      .wq_valid (wq_v[v]), .wq_ready (wq_r[v]), .wq (wq[v]),
+      .arvalid (wl_arvalid[v]), .arready (wl_arready[v]),
+      .araddr  (wl_araddr[v]),  .arlen   (wl_arlen[v]),
+      .rvalid  (wl_rv[v]),  .rready  (wl_rready[v]),
+      .rdata   (wl_rd[v]),  .rlast   (wl_rl[v]),
+      .wv_valid (wv_v[v]), .wv_ready (wv_r[v]), .wv_data (wv_d[v]),
+      .idle (wl_idlev[v])
+    );
+  end
 
   cv8_bias u_bi (
     .clk, .rst (urst_b), .start (start_q), .j,
@@ -1083,7 +1244,7 @@ module cv8_core
     .idle (bi_idle)
   );
 
-  cv8_engine u_en (
+  cv8_engine #(.NPIX(NPIX), .PBANK(PBANK != 0), .NV(NV)) u_en (
     .clk, .rst (urst_e), .j,
     .fq_valid (fq_v), .fq_ready (fq_r), .fq,
     .wv_valid (wv_v), .wv_ready (wv_r), .wv_data (wv_d),
@@ -1095,7 +1256,7 @@ module cv8_core
     .idle (en_idle)
   );
 
-  cv8_drain u_dr (
+  cv8_drain #(.NPIX(NPIX), .PBANK(PBANK != 0), .XB(XB)) u_dr (
     .clk, .rst (urst_d), .j,
     .dr_valid (dr_v), .dr_ready (dr_r), .dr,
     .d_ren, .d_par, .d_addr, .d_rdata, .d_free, .d_free_par,
@@ -1105,7 +1266,8 @@ module cv8_core
     .idle (dr_idle)
   );
 
-  cv8_ywriter u_yw (
+  // The y writer writes XB-byte words (gmem3's beats) at XB-aligned addresses.
+  cv8_ywriter #(.XB(XB)) u_yw (
     .clk, .rst (urst_y), .j,
     .run_valid (run_v), .run_ready (run_r), .run_e, .run_len, .run_dl,
     .yw_valid (yw_v), .yw_ready (yw_r), .yw_data (yw_d),
@@ -1118,12 +1280,13 @@ module cv8_core
     .idle (yw_idle)
   );
 
-  assign all_idle = !xq_v && !pq_v && !wq_v && !fq_v && !eq_v && !colq_v &&
+  assign all_idle = !xq_v && !pq_v && !(|wq_v) && !fq_v && !eq_v && !colq_v &&
                     xl_idle && pa_idle && wl_idle && bi_idle && en_idle && dr_idle && yw_idle;
 
   // AXI constants and unused channels --------------------------------------------------------
+  localparam logic [2:0] XSIZE = 3'($clog2(XB));   // AxSIZE of the XB-byte ports
   assign m_axi_gmem0_ARID     = '0;
-  assign m_axi_gmem0_ARSIZE   = 3'b100;
+  assign m_axi_gmem0_ARSIZE   = XSIZE;
   assign m_axi_gmem0_ARBURST  = 2'b01;
   assign m_axi_gmem0_ARLOCK   = 2'b00;
   assign m_axi_gmem0_ARCACHE  = 4'(C_M_AXI_GMEM0_CACHE_VALUE);
@@ -1135,7 +1298,7 @@ module cv8_core
   assign m_axi_gmem0_AWADDR   = '0;
   assign m_axi_gmem0_AWID     = '0;
   assign m_axi_gmem0_AWLEN    = '0;
-  assign m_axi_gmem0_AWSIZE   = 3'b100;
+  assign m_axi_gmem0_AWSIZE   = XSIZE;
   assign m_axi_gmem0_AWBURST  = 2'b01;
   assign m_axi_gmem0_AWLOCK   = 2'b00;
   assign m_axi_gmem0_AWCACHE  = 4'(C_M_AXI_GMEM0_CACHE_VALUE);
@@ -1152,7 +1315,7 @@ module cv8_core
   assign m_axi_gmem0_BREADY   = 1'b1;
 
   assign m_axi_gmem1_ARID     = '0;
-  assign m_axi_gmem1_ARSIZE   = 3'b100;
+  assign m_axi_gmem1_ARSIZE   = XSIZE;
   assign m_axi_gmem1_ARBURST  = 2'b01;
   assign m_axi_gmem1_ARLOCK   = 2'b00;
   assign m_axi_gmem1_ARCACHE  = 4'(C_M_AXI_GMEM1_CACHE_VALUE);
@@ -1164,7 +1327,7 @@ module cv8_core
   assign m_axi_gmem1_AWADDR   = '0;
   assign m_axi_gmem1_AWID     = '0;
   assign m_axi_gmem1_AWLEN    = '0;
-  assign m_axi_gmem1_AWSIZE   = 3'b100;
+  assign m_axi_gmem1_AWSIZE   = XSIZE;
   assign m_axi_gmem1_AWBURST  = 2'b01;
   assign m_axi_gmem1_AWLOCK   = 2'b00;
   assign m_axi_gmem1_AWCACHE  = 4'(C_M_AXI_GMEM1_CACHE_VALUE);
@@ -1210,7 +1373,7 @@ module cv8_core
   assign m_axi_gmem2_BREADY   = 1'b1;
 
   assign m_axi_gmem3_AWID     = '0;
-  assign m_axi_gmem3_AWSIZE   = 3'b100;
+  assign m_axi_gmem3_AWSIZE   = XSIZE;
   assign m_axi_gmem3_AWBURST  = 2'b01;
   assign m_axi_gmem3_AWLOCK   = 2'b00;
   assign m_axi_gmem3_AWCACHE  = 4'(C_M_AXI_GMEM3_CACHE_VALUE);
@@ -1224,7 +1387,7 @@ module cv8_core
   assign m_axi_gmem3_ARADDR   = '0;
   assign m_axi_gmem3_ARID     = '0;
   assign m_axi_gmem3_ARLEN    = '0;
-  assign m_axi_gmem3_ARSIZE   = 3'b100;
+  assign m_axi_gmem3_ARSIZE   = XSIZE;
   assign m_axi_gmem3_ARBURST  = 2'b01;
   assign m_axi_gmem3_ARLOCK   = 2'b00;
   assign m_axi_gmem3_ARCACHE  = 4'(C_M_AXI_GMEM3_CACHE_VALUE);
@@ -1245,6 +1408,7 @@ module cv8_core
                         m_axi_gmem2_BRESP, m_axi_gmem2_BID, m_axi_gmem2_BUSER, m_axi_gmem3_ARREADY,
                         m_axi_gmem3_RVALID, m_axi_gmem3_RDATA, m_axi_gmem3_RLAST, m_axi_gmem3_RID,
                         m_axi_gmem3_RUSER, m_axi_gmem3_RRESP, m_axi_gmem3_BRESP, m_axi_gmem3_BID,
-                        m_axi_gmem3_BUSER, xq_n, pq_n, wq_n, fq_n, eq_n, colq_n, o1_v, o1_fn, o1_in_ready};
+                        m_axi_gmem3_BUSER, xq_n, pq_n, wq_n, fq_n, eq_n, colq_n,
+                        xl_rready, wl_rready};
 
 endmodule

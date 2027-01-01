@@ -16,6 +16,7 @@ set rtl_files [list \
   $root/rtl/cv8_bias.sv \
   $root/rtl/cv8_drain.sv \
   $root/rtl/cv8_ywriter.sv \
+  $root/rtl/cv8_rdn.sv \
   $root/rtl/cv8_core.sv \
   $root/rtl/ConvKernel8.v \
 ]

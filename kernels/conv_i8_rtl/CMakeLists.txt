@@ -21,9 +21,11 @@ enable_testing()
 # Targets (each one only when its tool is found):
 #   TestConvI8Rtl          Verilator testbench (vl/Vtb); ctest runs the fixtures
 #                          + C8_RTL_RANDOM_CASES random jobs
+#   TestConvI8RtlWide      the same of the wide configuration C8_RTL_WIDE (vlw/Vtb;
+#                          doc/plans/CONV8_WIDE_PLAN.md: the BCU-1525's kernel)
 #   conv_i8_rtl_dsp_check  cv8_mac_chain's behavioural model against the DSP48E2
 #                          unisim model (ctest ConvI8RtlDsp, with Vivado's data directory)
-#   lint_conv_i8_rtl       verilator --lint-only -Wall
+#   lint_conv_i8_rtl       verilator --lint-only -Wall (both configurations)
 #   perf_conv_i8_rtl       cycle counts of the ConvKernel benchmarks (ideal memory)
 #   conv_i8_rtl_tb_fst     testbench with FST tracing (vlt/Vtb --trace F.fst)
 #   driver_conv_i8_rtl     the C driver (scripts/gen_driver.py) -> driver/
@@ -31,14 +33,15 @@ enable_testing()
 #   synth_conv_i8_rtl      Vivado out-of-context synthesis + P&R -> synth/
 #   xsim_conv_i8_rtl       xvlog / xelab parse and elaboration
 # ctest: ConvI8RtlDriver, ConvI8RtlFixtures (the checked-in fixtures are
-# int8_spec's), TestConvI8Rtl, ConvI8RtlDsp.
+# int8_spec's), TestConvI8Rtl, TestConvI8RtlWide, ConvI8RtlDsp.
 # ---------------------------------------------------------------------------
 
 set(C8_RTL_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(C8_RTL_SOURCES
     rtl/cv8_pkg.sv rtl/cv8_fifo.sv rtl/cv8_lutram.sv rtl/cv8_div.sv rtl/cv8_ctrl_s_axi.sv
     rtl/cv8_mac_chain.sv rtl/cv8_engine.sv rtl/cv8_xload.sv rtl/cv8_patch.sv rtl/cv8_wload.sv
-    rtl/cv8_bias.sv rtl/cv8_drain.sv rtl/cv8_ywriter.sv rtl/cv8_core.sv rtl/ConvKernel8.v)
+    rtl/cv8_bias.sv rtl/cv8_drain.sv rtl/cv8_ywriter.sv rtl/cv8_rdn.sv
+    rtl/cv8_core.sv rtl/ConvKernel8.v)
 list(TRANSFORM C8_RTL_SOURCES PREPEND "${C8_RTL_DIR}/")
 set(C8_RTL_TB_SOURCES
     "${C8_RTL_DIR}/tb/verilator/tb_main.cpp"
@@ -48,6 +51,9 @@ set(C8_RTL_WAIVERS "${C8_RTL_DIR}/scripts/lint_waivers.vlt")
 set(C8_RTL_FIXTURES "${C8_RTL_REPO}/hw/test_data/conv_i8_test_data"
     CACHE PATH "ConvKernel8 fixtures (manifest.txt + test_NN_{x,d,w,b,y}.hex) for TestConvI8Rtl")
 set(C8_RTL_RANDOM_CASES 200 CACHE STRING "TestConvI8Rtl: random jobs after the fixtures")
+# the wide configuration's parameters (cv8_core's XB, NPIX; the defaults are the KV260's)
+set(C8_RTL_WIDE "-GXB=64 -GNPIX=4 -GPBANK=1 -GCBAL=1" CACHE STRING "TestConvI8RtlWide: Verilator -G overrides of the wide configuration")
+separate_arguments(_c8_rtl_wide_g UNIX_COMMAND "${C8_RTL_WIDE}")
 set(C8_RTL_PERIOD 3.333 CACHE STRING "synth_conv_i8_rtl: clock period in ns (OOC timing check)")
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -107,7 +113,8 @@ if(C8_RTL_VERILATOR)
 
     add_custom_target(lint_conv_i8_rtl
         COMMAND "${C8_RTL_VERILATOR}" --lint-only ${C8_RTL_VFLAGS} ${C8_RTL_SOURCES}
-        COMMENT "ConvKernel8 RTL: Verilator lint"
+        COMMAND "${C8_RTL_VERILATOR}" --lint-only ${C8_RTL_VFLAGS} ${_c8_rtl_wide_g} ${C8_RTL_SOURCES}
+        COMMENT "ConvKernel8 RTL: Verilator lint (default and wide configurations)"
         VERBATIM)
 
     function(c8_rtl_tb dir opt)
@@ -125,9 +132,11 @@ if(C8_RTL_VERILATOR)
     endfunction()
     c8_rtl_tb(vl -O3 -CFLAGS "-O2 -std=c++17")
     c8_rtl_tb(vlt -O2 --trace-fst -CFLAGS "-O2 -std=c++17")
+    c8_rtl_tb(vlw -O3 -CFLAGS "-O2 -std=c++17" ${_c8_rtl_wide_g})
 
     set(C8_RTL_TB "${CMAKE_CURRENT_BINARY_DIR}/vl/Vtb")
     add_custom_target(TestConvI8Rtl ALL DEPENDS "${C8_RTL_TB}")
+    add_custom_target(TestConvI8RtlWide ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/vlw/Vtb")
     add_custom_target(conv_i8_rtl_tb_fst DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/vlt/Vtb")
     add_custom_target(perf_conv_i8_rtl
         COMMAND "${C8_RTL_TB}" --perf
@@ -136,6 +145,9 @@ if(C8_RTL_VERILATOR)
         USES_TERMINAL VERBATIM)
     add_test(NAME TestConvI8Rtl
              COMMAND "${C8_RTL_TB}" --fixtures "${C8_RTL_FIXTURES}"
+                     --random ${C8_RTL_RANDOM_CASES} --seed 1 --timing rand --quiet)
+    add_test(NAME TestConvI8RtlWide
+             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/vlw/Vtb" --fixtures "${C8_RTL_FIXTURES}"
                      --random ${C8_RTL_RANDOM_CASES} --seed 1 --timing rand --quiet)
 
     # cv8_mac_chain's behavioural model (what the testbench simulates) against

@@ -33,6 +33,12 @@
 // (byte b / 2 of the run) beside its lanes, -128 read as -127 (wblk_operand).
 // Up to WB_OUTS bursts are in flight (a run is two).  Other jobs push code 0.
 //
+// NV loaders fill the weight cache together (NV > 1, ports of 16 NV bytes;
+// doc/plans/CONV8_WIDE_PLAN.md §5 E2): loader K reads the channels of the cache
+// columns c with (c / 2) mod NV = K — channels 2K + 2NV i and 2K + 2NV i + 1,
+// with paired int16 weights (channel m on columns 2m and 2m + 1) K + NV i — in
+// the same order, each run as above.
+//
 // int16 weights rounded on load (fmt b5 + b6, INT8_PLAN §11.11 step 3,
 // int8_spec.w16blk_round): the runs as int16 weights' (two beats a word, no δ
 // burst), each block of two words (four beats; a run's last block one word when
@@ -45,6 +51,10 @@
 // ---------------------------------------------------------------------------
 module cv8_wload
   import cv8_pkg::*;
+#(
+  parameter int NV = 1,                    // loaders (a power of two, <= 4)
+  parameter int K  = 0                     // this one
+)
 (
   input  logic          clk,
   input  logic          rst,
@@ -76,6 +86,9 @@ module cv8_wload
 
   // a standard run (one beat per kernel position, two with int16 weights, for
   // each of a lane tile's two tiles) is one burst unless it crosses 4 KiB
+  if (NV < 1 || NV > 4 || (1 << $clog2(NV)) != NV || K < 0 || K >= NV) begin : g_nv_check
+    $error("cv8_wload: NV = %0d, K = %0d: NV a power of two up to 4, K below it", NV, K);
+  end
   if (W_BURST < 2 * MAXK * MAXK || W_BURST < 2 * MAXWIN) begin : g_burst_check
     $error("cv8_wload: W_BURST must hold a run of 2 * MAXK * MAXK (4 * W16_MAXPOS) words");
   end
@@ -101,6 +114,24 @@ module cv8_wload
   logic   s_ld;                            // sq holds the next sweep
   sweep_t sq;
   assign wq_ready = !s_act && !s_ld;
+
+  // NV > 1: the loader's channels (s_r: the channel), from own0 = 2K (paired: K),
+  // each the next: + 1 from an even one, else + 2NV - 1 (paired: + NV).  The first
+  // cycle of a sweep (s_pre) moves the addresses to own0's run and takes the
+  // steps' strides; a sweep with no channel of the loader ends there.
+  logic        jpr;                        // paired int16 weights (stable while a job runs)
+  logic        s_pre;
+  logic [2:0]  own0;
+  logic [15:0] s_stn;                      // the stride of the longer step
+  logic [14:0] s_dn;                       // its δ bytes (blocked weights: never paired)
+  logic [2:0]  s_dc;                       // the channels it skips: 2NV - 1, NV (paired)
+  logic        s_long;                     // this run's step is the longer one
+  assign own0   = jpr ? 3'(K) : 3'(2 * K);
+  assign s_long = (NV > 1) && (jpr || s_r[0]);
+  // a * b for a of three bits, as shifts and adds (no DSP)
+  function automatic logic [31:0] mul3(input logic [2:0] a, input logic [31:0] b);
+    return (a[0] ? b : 32'd0) + (a[1] ? b << 1 : 32'd0) + (a[2] ? b << 2 : 32'd0);
+  endfunction
 
   logic [CHB-1:0] nrem;                    // out_ch <= MAXOC inside the contract
   assign nrem = CHB'(j.out_ch) - CHB'({sq.mt_base, 4'b0});
@@ -128,7 +159,7 @@ module cv8_wload
   logic       jwr;                         // the job's int16 weights are rounded on load
   logic [7:0] r_ent;                       // FIFO entries of run s_r: its beats, half of them (jwr)
   assign r_ent   = jwr ? {1'b0, s_len[7:1]} : s_len;
-  assign issue   = s_act && (!arvalid || arready) && (outs != outs_max) &&
+  assign issue   = s_act && !s_pre && (!arvalid || arready) && (outs != outs_max) &&
                    (!r_first || (rq_in_ready && credit >= FW'(r_ent)));
   assign d_end   = {1'b0, s_dbyte[3:0]} + s_dlen - 5'd1;
   assign d_two   = d_end[4];
@@ -143,6 +174,7 @@ module cv8_wload
       outs     <= '0;
       credit   <= FW'(FD);
       s_second <= 1'b0;
+      s_pre    <= 1'b0;
     end else begin
       if (arvalid && arready) arvalid <= 1'b0;
       if (!s_act && !s_ld && wq_valid) begin
@@ -152,7 +184,8 @@ module cv8_wload
       if (s_ld) begin
         s_ld     <= 1'b0;
         s_act    <= 1'b1;
-        s_r      <= '0;
+        s_pre    <= (NV > 1);
+        s_r      <= (NV > 1) ? 11'(own0) : '0;
         s_nruns  <= (nrem >= CHB'({sq.g_n, 4'b0})) ? {4'b0, sq.g_n, 4'b0} : 11'(nrem);
         s_waddr  <= j.w_w + WA'(sq.w_off);
         s_stride <= j.dwm ? {9'b0, j.dw_words} : j.per_m_words;
@@ -162,6 +195,15 @@ module cv8_wload
         s_dbyte  <= {j.wd_w, 4'b0} + (WA+4)'(sq.wd_off);
         // (int8 weights: wpos = n_pos <= WB_MAXPOS inside the contract)
         s_dlen   <= (sq.ch_valid > 6'(TIC)) ? j.wpos[4:0] : 5'((j.wpos[5:0] + 6'd1) >> 1);
+      end
+      if (s_pre) begin
+        // (NV > 1) own0's run: own0 strides on; the longer step's stride and δ bytes
+        s_pre   <= 1'b0;
+        s_waddr <= s_waddr + WA'(mul3(own0, 32'(s_stride)));
+        s_dbyte <= s_dbyte + (WA+4)'(mul3(own0, 32'(j.wnb)));
+        s_stn   <= 16'(mul3(s_dc, 32'(s_stride)));
+        s_dn    <= 15'(mul3(s_dc, 32'(j.wnb)));
+        if (s_r >= s_nruns) s_act <= 1'b0;
       end
       if (issue) begin
         arvalid  <= 1'b1;
@@ -176,11 +218,11 @@ module cv8_wload
           arlen    <= b_len - 8'd1;
           s_second <= !b_last;
           if (b_last) begin
-            s_waddr <= s_waddr + WA'(s_stride);
-            s_dbyte <= s_dbyte + (WA+4)'(j.wnb);
+            s_waddr <= s_waddr + (s_long ? WA'(s_stn) : WA'(s_stride));
+            s_dbyte <= s_dbyte + (s_long ? (WA+4)'(s_dn) : (WA+4)'(j.wnb));
             s_dph   <= jwb;
-            if (s_r + 11'd1 == s_nruns) s_act <= 1'b0;
-            s_r <= s_r + 11'd1;
+            if (s_r + (s_long ? 11'(s_dc) : 11'd1) >= s_nruns) s_act <= 1'b0;
+            s_r <= s_r + (s_long ? 11'(s_dc) : 11'd1);
           end
         end
       end
@@ -388,6 +430,8 @@ module cv8_wload
   logic          push_q;
   logic [VW-1:0] push_data_q;
   always_ff @(posedge clk) begin
+    jpr  <= j.w16 && j.pr;
+    s_dc <= jpr ? 3'(NV) : 3'(2 * NV - 1);
     jw16 <= j.w16;
     jwb  <= j.wblk && !j.wbr;              // the δ bursts: blocked weights from memory
     jwr  <= j.wbr;
@@ -425,7 +469,7 @@ module cv8_wload
   );
   assign fifo_pop = wv_valid && wv_ready;
 
-  assign idle = !s_act && !s_ld && !arvalid && (outs == '0) && !push_q && !lo_pend && !wv_valid &&
+  assign idle = !s_act && !s_ld && !s_pre && !arvalid && (outs == '0) && !push_q && !lo_pend && !wv_valid &&
                 !r1_v && !r2_v && !c_v && !k1_v && !k2_v && !k3_v && !k4_v && !u_v && !u_pend;
 
   logic unused;

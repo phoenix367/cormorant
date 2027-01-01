@@ -96,7 +96,7 @@ with Verilator), `ConvRtlDsp` (only with Verilator and Vivado's
 `DSP48E2.v` unisim model), `RowOpsRtlDriver`, `TestRowOpsRtl` (only with
 Verilator), `MatmulI8RtlDriver`, `MatmulI8RtlFixtures` (only with numpy),
 `TestMatmulI8Rtl` (only with Verilator), `ConvI8RtlDriver`, `ConvI8RtlFixtures` (only
-with numpy), `TestConvI8Rtl` (only with Verilator), `ConvI8RtlDsp` (only with
+with numpy), `TestConvI8Rtl`, `TestConvI8RtlWide` (only with Verilator), `ConvI8RtlDsp` (only with
 Verilator and Vivado's `DSP48E2.v`), `VectorOpI8RtlDriver`, `VectorOpI8RtlActRom`,
 `VectorOpI8RtlSmxRom`, `VectorOpI8RtlFixtures` (only with numpy), `TestVectorOpI8Rtl`
 (only with Verilator), `RowOpsI8RtlDriver`, `RowOpsI8RtlFixtures` (only with numpy),
@@ -338,6 +338,7 @@ The ConvKernel of the 8-bit configuration ([INT8_PLAN](../plans/INT8_PLAN.md) §
 | Target | Description |
 |--------|-------------|
 | `TestConvI8Rtl` | Verilator testbench `build/kernels/conv_i8_rtl/vl/Vtb` (in `all`); CTest runs the 86 checked-in fixtures (`hw/test_data/conv_i8_test_data/`) + 200 random jobs (`C8_RTL_RANDOM_CASES`) against the C++ oracle `tb/verilator/cv8_ref.h` under randomised AXI timing, and the oracle against the fixtures |
+| `TestConvI8RtlWide` | The same testbench of the wide configuration (`build/kernels/conv_i8_rtl/vlw/Vtb`, in `all`; `C8_RTL_WIDE`, default `-GXB=64 -GNPIX=4 -GPBANK=1 -GCBAL=1`, the BCU-1525's: [CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md)); CTest runs it on the same jobs |
 | `conv_i8_rtl_dsp_check` | `cv8_mac_chain`'s behavioural model against Vivado's DSP48E2 model (CTest `ConvI8RtlDsp`) |
 | `lint_conv_i8_rtl` | `verilator --lint-only -Wall` with `scripts/lint_waivers.vlt` |
 | `perf_conv_i8_rtl` | Cycle counts of the ConvKernel benchmarks (ideal memory) |

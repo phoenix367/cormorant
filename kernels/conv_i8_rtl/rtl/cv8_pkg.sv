@@ -88,7 +88,7 @@ package cv8_pkg;
   // The x stream (xs, the GEMV geometry: 1 x kw at stride kw, kw in {1, 2, 4}, no
   // padding, rows of whole words): the x loader reads its rows through both read
   // ports into a ring of XS_RING words a channel and hands the engine a pixel
-  // pair's beat a cycle, past the line buffer, in pieces of XS_PIECE words a
+  // group's beat, past the line buffer, in pieces of XS_PIECE words a
   // channel.  An ow-tile's row is at most XS_ROW bytes.
   localparam int XS_RING  = 32;        // the ring: the row buffer's 32 words a bank
   localparam int XS_PIECE = 8;         // words a channel per piece (one burst): four pieces in the ring
@@ -158,12 +158,12 @@ package cv8_pkg;
     logic [12:0] ow_start, ow_end;
     logic [31:0] iw_lo;                // first input column the tile loads (clipped)
     logic [6:0]  iw_cnt;               // input columns the tile loads (0..LBC)
-    logic [12:0] pair_base;            // even first column of the tile's pairs
-    logic [12:0] n_pairs;
-    logic [31:0] iwb0;                 // pair_base * stride_w - pad_left (signed)
+    logic [12:0] grp_base;             // first column of the tile's pixel groups (a multiple of NPIX)
+    logic [12:0] n_grps;               // pixel groups of the tile
+    logic [31:0] iwb0;                 // grp_base * stride_w - pad_left (signed)
     logic [6:0]  mt_base;              // first m-tile of the group
     logic [2:0]  g_n;                  // m-tiles in the group (1..MPG)
-    logic [12:0] wrow0;                // accumulator word of (row 0, pair_base, mt_base)
+    logic [12:0] wrow0;                // accumulator word of (row 0, grp_base, mt_base)
     logic [31:0] w_off;                // weight word offset of the slab's first run
     logic [31:0] wd_off;               // blocked weights: byte offset of its δ run (mt_base * 16 * wnb
                                       // + the lane tile's n_pos bytes per tile pair)
@@ -191,8 +191,7 @@ package cv8_pkg;
   localparam int SHW   = 16;           // the code as a one-hot multiplier (the 18-bit B port takes 2^15)
   localparam int COLW  = LN * XW + 3;  // an input column from the x loader: LN lanes, its δ
   localparam int PXW   = LN * XW + SCW;    // a pixel's patch column: LN lanes, its shift code
-
-  localparam int PIX2 = 2;             // output pixels per grid instant (a pixel pair)
-  localparam int PATCH_W = PIX2 * PXW; // one patch beat: two pixels' columns
+  // A patch beat is the columns of the build's NPIX output pixels (cv8_core's
+  // parameter, doc/plans/CONV8_WIDE_PLAN.md §3): pixel x at [x * PXW +: PXW].
 
 endpackage

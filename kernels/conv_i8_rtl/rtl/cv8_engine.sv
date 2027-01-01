@@ -12,9 +12,9 @@
 //                    └► seed reads (accumulators or bias) ───┘                   ▼
 //                                   accumulator buffers (one per chunk parity) ─► drain
 //
-// A sweep walks (output row, pixel pair, m-tile g, window position) at one
+// A sweep walks (output row, pixel group, m-tile g, window position) at one
 // instant per cycle, exactly the HLS flat sweep: each instant multiplies the
-// two pixels' LN-lane patch columns (a lane tile: two of the layout's tiles)
+// NPIX pixels' LN-lane patch columns (a lane tile: two of the layout's tiles)
 // against the weight words of the m-tile's TM channels.  A chain pair
 // (cv8_mac_chain) serves one pixel and two channels: two chains of LH DSPs
 // multiply packed weight pairs, accumulating DSPs behind them take the 16-term
@@ -22,9 +22,15 @@
 // 7 - δ for an int8 x, 8 / 0 for an int16 x's high / low bytes), add the two
 // chains' and sum the window (doc/plans/INT8_PLAN.md §10.6, §11.10).  The seed
 // of an accumulator word — the bias for the first lane tile, else the stored
-// partial sum — enters pixel 0's accumulating DSPs at position 0 and pixel
-// 1's at position 1; the window's sums leave them LH + 6 cycles after its
-// last instant and are stored, pixel 0 then pixel 1.  The fill takes a lane
+// partial sum — enters pixel x's accumulating DSPs at window position x (a
+// window is at least NPIX instants); the window's sums leave them LH + 6
+// cycles after its last instant and are stored, pixel 0 first, one a cycle.
+// With a bank per pixel (PBANK, doc/plans/CONV8_WIDE_PLAN.md E1) every pixel
+// seeds at the window's first instant and all store in the same cycle, each in
+// its own bank (pixel x of a group is a column = x mod NPIX: the drain reads
+// a column's word from bank column mod NPIX, at the same address), so a window
+// is n_pos instants.
+// The fill takes a lane
 // tile's two tiles one after the other (the first in a holding buffer) and
 // writes each position's 32 lanes at once.  A depthwise sweep is a
 // standard one with a single m-tile and diagonal weight words (channel m1
@@ -52,6 +58,11 @@
 // ---------------------------------------------------------------------------
 module cv8_engine
   import cv8_pkg::*;
+#(
+  parameter int NPIX  = 2,                 // output pixels per instant (a power of two)
+  parameter bit PBANK = 1'b0,              // an accumulator bank per pixel (E1)
+  parameter int NV    = 1                  // fill streams (weight loaders; E2): 1, 2 or 4
+)
 (
   input  logic          clk,
   input  logic          rst,
@@ -60,9 +71,9 @@ module cv8_engine
   input  logic          fq_valid,          // sweep descriptors for the fill
   output logic          fq_ready,
   input  sweep_t        fq,
-  input  logic          wv_valid,          // weight vectors (standard) / beats (depthwise)
-  output logic          wv_ready,
-  input  logic [TIC*WLW+WCW-1:0] wv_data,   // int8 weights: one 16-lane beat, its block code
+  input  logic [NV-1:0] wv_valid,          // weight vectors (standard) / beats (depthwise), per stream
+  output logic [NV-1:0] wv_ready,
+  input  logic [NV-1:0][TIC*WLW+WCW-1:0] wv_data,   // int8 weights: one 16-lane beat, its block code
 
   input  logic          eq_valid,          // sweep descriptors for the issue
   output logic          eq_ready,
@@ -70,7 +81,7 @@ module cv8_engine
 
   input  logic          pt_valid,          // patch beats: pixel x lane l at [x*PXW + l*XW +: XW]
   output logic          pt_ready,
-  input  logic [PATCH_W-1:0] pt_data,
+  input  logic [NPIX*PXW-1:0] pt_data,
 
   input  logic          bias_ok,           // the bias RAM is loaded
   output logic [6:0]    bias_tile,         // the m-tile of this instant's bias
@@ -81,8 +92,8 @@ module cv8_engine
   output dreq_t         dr,
   input  logic          d_ren,             // the drain's reads
   input  logic          d_par,
-  input  logic [11:0]   d_addr,
-  output logic [TM*ACW-1:0] d_rdata,       // three cycles after d_ren
+  input  logic [(PBANK ? NPIX : 1)-1:0][11:0] d_addr,         // per bank (PBANK: pixel x's bank x)
+  output logic [(PBANK ? NPIX : 1)-1:0][TM*ACW-1:0] d_rdata,  // three cycles after d_ren
   input  logic          d_free,            // the drain is done with buffer d_free_par
   input  logic          d_free_par,
 
@@ -95,7 +106,9 @@ module cv8_engine
   localparam int D_E  = 6;                 // issue -> E (lane 0's operands at the DSPs)
   localparam int LAT  = D_E + LH + 6;      // issue -> the window's sums (cv8_mac_chain)
   localparam int WBS  = 3;                 // write-back registers: the pixel mux, a middle one, a copy per buffer
-  localparam int LSTO = LAT + WBS + 1;     // issue -> the cycle of an instant's last store (pixel 1)
+  localparam int LSTO = LAT + WBS + NPIX - 1;   // issue -> the cycle of an instant's last store (pixel NPIX - 1)
+  localparam int PATCH_W = NPIX * PXW;     // a patch beat: the group's NPIX columns
+  localparam int LPX  = $clog2(NPIX);
   localparam int NG   = 4;                 // column groups of the fan-out trees
   localparam int GW   = TM / NG;           // channels per group
   localparam int GWP  = TMP / NG;          // grid columns (channel pairs) per group
@@ -126,6 +139,9 @@ module cv8_engine
   if (HAZ < LAT + WBS - (SRD + 2) + MAXWIN || MAXWIN < MAXK * MAXK || WC_POS < MAXWIN) begin : g_haz_check
     $error("cv8_engine: HAZ too short for the store latency");
   end
+  if (NV != 1 && NV != 2 && NV != 4) begin : g_nv_check
+    $error("cv8_engine: NV = %0d: 1, 2 or 4", NV);
+  end
   if (D_E != 6 || TMP % NG != 0) begin : g_pipe_check
     $error("cv8_engine: the operand pipeline assumes D_E = 6");
   end
@@ -144,6 +160,7 @@ module cv8_engine
   logic [6:0]  jq_m_tiles;
   logic [12:0] jq_row_words;
   logic        jq_dwm;
+  logic [11:0] jq_mtx [NPIX];              // x * m_tiles: pixel x's accumulator word past pixel 0's (x >= 2)
   always_ff @(posedge clk) begin
     jq_kh        <= j.kh;
     jq_kw        <= j.kw;
@@ -158,6 +175,7 @@ module cv8_engine
     jq_m_tiles   <= j.m_tiles;
     jq_row_words <= j.row_words;
     jq_dwm       <= j.dwm;
+    for (int x = 2; x < NPIX; x++) jq_mtx[x] <= 12'(x) * {5'b0, j.m_tiles};
   end
 
   // ===========================================================================
@@ -170,34 +188,22 @@ module cv8_engine
   logic       f_done_pulse, s_start, r_done;
 
   // ===========================================================================
-  // Fill.  The weight vectors pass a two-entry FIFO first: its count is a
-  // register, so neither side's handshake reaches the other's logic.
+  // Fill.  NV streams (doc/plans/CONV8_WIDE_PLAN.md §5 E2), stream k the
+  // weight loader k's vectors, writing the columns c with (c / 2) mod NV = k
+  // (channels 2k + 2NV i and 2k + 2NV i + 1; paired, whose channel m writes
+  // columns 2m and 2m + 1: k + NV i) — NV columns a cycle.  A slab is filled
+  // when every stream is done.  The weight vectors pass a two-entry FIFO
+  // first: its count is a register, so neither side's handshake reaches the
+  // other's logic.
   // ===========================================================================
-  logic        wf_valid, wf_ready;
-  logic [WVC-1:0] wf_data;
-  logic [1:0]  wf_n;
-  cv8_fifo #(.W(WVC), .D(2), .BRAM(1'b0)) u_wv (
-    .clk, .rst, .in_valid (wv_valid), .in_ready (wv_ready), .in_data (wv_data),
-    .out_valid (wf_valid), .out_ready (wf_ready), .out_data (wf_data), .count (wf_n)
-  );
-
-  logic        f_act, f_dw, f_bank;
-  logic [2:0]  f_t, f_gn;
-  logic [4:0]  f_m1, f_mv;
-  logic [CHB-1:0] f_mrem;
-  logic [2:0]  f_khi, f_kwi;
-  logic [5:0]  f_pos;
-  logic [3:0]  f_q;
-  logic        f_have;
-  logic        f_init;                     // first fill cycle: f_mv from f_mrem
-  logic        f_two;                      // the lane tile is two tiles: a channel's run is the first
-                                           // tile's positions, then the second's
-  logic        f_half;                     // the second tile's positions are filling
-  logic [127:0] f_beat;
-  logic        wc_we;
-  logic [3:0]  wc_col;
-  logic [8:0]  wc_addr;
-  logic [WWC-1:0] wc_data;
+  logic [NV-1:0] f_actv, f_fin, f_fd, wf_valid;
+  logic          f_act, f_all;
+  assign f_act        = |f_actv;
+  assign f_all        = &(f_fd | f_fin);
+  assign f_done_pulse = f_all;
+  always_ff @(posedge clk)
+    if (rst) f_fd <= '0;
+    else     f_fd <= f_all ? '0 : (f_fd | f_fin);
 
   logic [1:0]  f_ahead;
   assign f_ahead  = cB - cR;
@@ -207,158 +213,214 @@ module cv8_engine
     return (rem >= CHB'(TM)) ? 5'(TM) : rem[4:0];
   endfunction
 
-  // the fill's write this cycle
-  logic f_std_w, f_dw_w, f_dw_ld;
-  assign f_std_w  = f_act && !f_init && !f_dw && wf_valid;
-  assign f_dw_ld  = f_act && !f_init && f_dw && !f_have && wf_valid;
-  assign f_dw_w   = f_act && !f_init && f_dw && f_have;
-  assign wf_ready = f_std_w || f_dw_ld;
+  // the write reaches the RAMs through two registers: one copy, then one per
+  // column group (it lands the cycle after f_done_pulse; the first read of a
+  // sweep that waits for the slab is three cycles later): stream k's, wg_*[k]
+  logic          wg_we   [NV][NG];
+  logic [1:0]    wg_col  [NV][NG];
+  logic [8:0]    wg_addr [NV][NG];
+  logic [WWC-1:0] wg_data [NV][NG];
 
-  // A lane tile of two tiles: the first tile's vectors of a channel wait in a
-  // holding buffer (a position each); each of the second's is written with its
-  // position's first-tile vector, lanes 0-15 and 16-31 of one cache word.  A
-  // lone tile writes lanes 0-15 (lanes 16-31 meet zero patch lanes).
-  logic [WVC-1:0] hb_rd;
-  cv8_lutram #(.W(WVC), .D(WC_POS)) u_hb (
-    .clk, .we (f_std_w && f_two && !f_half), .waddr (f_pos), .wdata (wf_data),
-    .raddr (f_pos), .rdata (hb_rd)
-  );
+  for (genvar k = 0; k < NV; k++) begin : g_fs
+    logic        wf_ready;
+    logic [WVC-1:0] wf_data;
+    logic [1:0]  wf_n;
+    cv8_fifo #(.W(WVC), .D(2), .BRAM(1'b0)) u_wv (
+      .clk, .rst, .in_valid (wv_valid[k]), .in_ready (wv_ready[k]), .in_data (wv_data[k]),
+      .out_valid (wf_valid[k]), .out_ready (wf_ready), .out_data (wf_data), .count (wf_n)
+    );
 
-  // int16 weights: the cache position is the window index (high plane even);
-  // paired, the tap p's planes go to position p of columns 2 m1 + 1 (high) and
-  // 2 m1 (low)
-  always_comb begin
-    wc_we   = (f_std_w && (!f_two || f_half)) || f_dw_w;
-    wc_col  = jq_pr ? {f_m1[2:0], !f_pos[0]} : f_m1[3:0];
-    wc_addr = {f_bank, f_t[1:0], jq_pr ? {1'b0, f_pos[5:1]} : jq_w16 ? f_pos : {f_khi, f_kwi}};
-    if (f_dw) begin
-      wc_data = '0;
-      for (int l = 0; l < TIC; l++)
-        if (l == int'(f_m1)) wc_data[l * WLW +: WLW] = f_beat[f_q * WLW +: WLW];
-    end else begin
-      // the lanes, then the codes: chain B's (the second tile's vector), chain A's
-      wc_data = f_two ? {wf_data[WVW +: WCW], hb_rd[WVW +: WCW], wf_data[WVW-1:0], hb_rd[WVW-1:0]}
-                      : {{WCW{1'b0}}, wf_data[WVW +: WCW], {(WWW - WVW){1'b0}}, wf_data[WVW-1:0]};
-    end
-  end
+    logic        f_a, f_f;                 // the stream is filling; it is done (a pulse)
+    assign f_actv[k] = f_a;
+    assign f_fin[k]  = f_f;
+    logic        f_dw, f_bank;
+    logic [2:0]  f_t, f_gn;
+    logic [4:0]  f_m1, f_mv;
+    logic [CHB-1:0] f_mrem;
+    logic [2:0]  f_khi, f_kwi;
+    logic [5:0]  f_pos;
+    logic [3:0]  f_q;
+    logic        f_have;
+    logic        f_init;                   // first fill cycle: f_mv from f_mrem
+    logic        f_two;                    // the lane tile is two tiles: a channel's run is the first
+                                           // tile's positions, then the second's
+    logic        f_half;                   // the second tile's positions are filling
+    logic [127:0] f_beat;
+    logic        wc_we;
+    logic [3:0]  wc_col;
+    logic [8:0]  wc_addr;
+    logic [WWC-1:0] wc_data;
 
-  always_ff @(posedge clk) begin
-    f_done_pulse <= 1'b0;
-    if (rst) begin
-      f_act <= 1'b0;
-      f_have <= 1'b0;
-    end else if (!f_act) begin
-      if (fq_valid && fq_ready) begin
-        f_act  <= 1'b1;
-        f_dw   <= jq_dwm;
-        f_bank <= cB[0];
-        f_gn   <= fq.g_n;
-        f_t    <= '0;
-        f_m1   <= '0;
-        f_mrem <= jq_out_ch - CHB'({fq.mt_base, 4'b0});
-        f_init <= 1'b1;
-        f_two  <= !jq_dwm && (fq.ch_valid > 6'(TIC));
-        f_half <= 1'b0;
-        f_khi  <= '0;
-        f_kwi  <= '0;
-        f_pos  <= '0;
-        f_q    <= '0;
-        f_have <= 1'b0;
+    // the stream's channels: the first (own0), the one after f_m1 (m1n)
+    logic [4:0]  own0, m1n;
+    assign own0 = jq_pr ? 5'(k) : 5'(2 * k);
+    assign m1n  = (NV == 1) ? f_m1 + 5'd1 : jq_pr ? f_m1 + 5'(NV) : f_m1[0] ? f_m1 + 5'(2 * NV - 1)
+                                                                           : f_m1 + 5'd1;
+
+    // the fill's write this cycle
+    logic f_std_w, f_dw_w, f_dw_ld;
+    assign f_std_w  = f_a && !f_init && !f_dw && wf_valid[k];
+    assign f_dw_ld  = f_a && !f_init && f_dw && !f_have && wf_valid[k];
+    assign f_dw_w   = f_a && !f_init && f_dw && f_have;
+    assign wf_ready = f_std_w || f_dw_ld;
+
+    // A lane tile of two tiles: the first tile's vectors of a channel wait in a
+    // holding buffer (a position each); each of the second's is written with its
+    // position's first-tile vector, lanes 0-15 and 16-31 of one cache word.  A
+    // lone tile writes lanes 0-15 (lanes 16-31 meet zero patch lanes).
+    logic [WVC-1:0] hb_rd;
+    cv8_lutram #(.W(WVC), .D(WC_POS)) u_hb (
+      .clk, .we (f_std_w && f_two && !f_half), .waddr (f_pos), .wdata (wf_data),
+      .raddr (f_pos), .rdata (hb_rd)
+    );
+
+    // int16 weights: the cache position is the window index (high plane even);
+    // paired, the tap p's planes go to position p of columns 2 m1 + 1 (high) and
+    // 2 m1 (low)
+    always_comb begin
+      wc_we   = (f_std_w && (!f_two || f_half)) || f_dw_w;
+      wc_col  = jq_pr ? {f_m1[2:0], !f_pos[0]} : f_m1[3:0];
+      wc_addr = {f_bank, f_t[1:0], jq_pr ? {1'b0, f_pos[5:1]} : jq_w16 ? f_pos : {f_khi, f_kwi}};
+      if (f_dw) begin
+        wc_data = '0;
+        for (int l = 0; l < TIC; l++)
+          if (l == int'(f_m1)) wc_data[l * WLW +: WLW] = f_beat[f_q * WLW +: WLW];
+      end else begin
+        // the lanes, then the codes: chain B's (the second tile's vector), chain A's
+        wc_data = f_two ? {wf_data[WVW +: WCW], hb_rd[WVW +: WCW], wf_data[WVW-1:0], hb_rd[WVW-1:0]}
+                        : {{WCW{1'b0}}, wf_data[WVW +: WCW], {(WWW - WVW){1'b0}}, wf_data[WVW-1:0]};
       end
-    end else if (f_init) begin
-      f_mv   <= mvalid(f_mrem);
-      f_init <= 1'b0;
-    end else if (!f_dw) begin
-      if (f_std_w) begin
-        // order (t, m1, khi, kwi); int16 weights (t, m1, position f_pos: the taps'
-        // planes, high then low)
-        logic plast;
-        plast = jq_w16 ? (7'(f_pos) + 7'd1 == jq_n_tap)
-                       : (f_kwi == jq_kw - 3'd1 && f_khi == jq_kh - 3'd1);
-        f_pos <= f_pos + 6'd1;
-        if (f_kwi != jq_kw - 3'd1) f_kwi <= f_kwi + 3'd1;
-        else begin
-          f_kwi <= '0;
-          f_khi <= f_khi + 3'd1;
-        end
-        if (plast) begin
-          f_pos  <= '0;
+    end
+
+    always_ff @(posedge clk) begin
+      f_f <= 1'b0;
+      if (rst) begin
+        f_a <= 1'b0;
+        f_have    <= 1'b0;
+      end else if (!f_a) begin
+        if (fq_valid && fq_ready) begin
+          f_a <= 1'b1;
+          f_dw   <= jq_dwm;
+          f_bank <= cB[0];
+          f_gn   <= fq.g_n;
+          f_t    <= '0;
+          f_m1   <= own0;
+          f_mrem <= jq_out_ch - CHB'({fq.mt_base, 4'b0});
+          f_init <= 1'b1;
+          f_two  <= !jq_dwm && (fq.ch_valid > 6'(TIC));
+          f_half <= 1'b0;
           f_khi  <= '0;
           f_kwi  <= '0;
-          f_half <= f_two && !f_half;
-          if (f_two && !f_half) ;           // the same channel's second tile
-          else if (f_m1 + 5'd1 != f_mv) f_m1 <= f_m1 + 5'd1;
+          f_pos  <= '0;
+          f_q    <= '0;
+          f_have <= 1'b0;
+        end
+      end else if (f_init) begin
+        f_mv   <= mvalid(f_mrem);
+        f_init <= 1'b0;
+        // (NV > 1) none of the stream's channels: only the last m-tile is partial
+        if (NV > 1 && own0 >= mvalid(f_mrem)) begin
+          f_a <= 1'b0;
+          f_f  <= 1'b1;
+        end
+      end else if (!f_dw) begin
+        if (f_std_w) begin
+          // order (t, m1, khi, kwi); int16 weights (t, m1, position f_pos: the taps'
+          // planes, high then low)
+          logic plast;
+          plast = jq_w16 ? (7'(f_pos) + 7'd1 == jq_n_tap)
+                         : (f_kwi == jq_kw - 3'd1 && f_khi == jq_kh - 3'd1);
+          f_pos <= f_pos + 6'd1;
+          if (f_kwi != jq_kw - 3'd1) f_kwi <= f_kwi + 3'd1;
           else begin
-            f_m1 <= '0;
-            if (f_t + 3'd1 == f_gn) begin
-              f_act <= 1'b0;
-              f_done_pulse <= 1'b1;
-            end else begin
-              f_t    <= f_t + 3'd1;
-              f_mrem <= f_mrem - CHB'(TM);
-              f_mv   <= mvalid(f_mrem - CHB'(TM));
+            f_kwi <= '0;
+            f_khi <= f_khi + 3'd1;
+          end
+          if (plast) begin
+            f_pos  <= '0;
+            f_khi  <= '0;
+            f_kwi  <= '0;
+            f_half <= f_two && !f_half;
+            if (f_two && !f_half) ;         // the same channel's second tile
+            else if (m1n < f_mv) f_m1 <= m1n;
+            else begin
+              f_m1 <= own0;
+              if (f_t + 3'd1 == f_gn || (NV > 1 && own0 >= mvalid(f_mrem - CHB'(TM)))) begin
+                f_a <= 1'b0;
+                f_f  <= 1'b1;
+              end else begin
+                f_t    <= f_t + 3'd1;
+                f_mrem <= f_mrem - CHB'(TM);
+                f_mv   <= mvalid(f_mrem - CHB'(TM));
+              end
             end
           end
         end
-      end
-    end else begin
-      // depthwise: one beat (16 positions) at a time, one position per cycle
-      if (f_dw_ld) begin
-        f_beat <= wf_data[WVW-1:0];
-        f_have <= 1'b1;
-        f_q    <= '0;
-      end
-      if (f_dw_w) begin
-        if (f_kwi != jq_kw - 3'd1) f_kwi <= f_kwi + 3'd1;
-        else begin
-          f_kwi <= '0;
-          f_khi <= f_khi + 3'd1;
+      end else begin
+        // depthwise: one beat (16 positions) at a time, one position per cycle
+        if (f_dw_ld) begin
+          f_beat <= wf_data[WVW-1:0];
+          f_have <= 1'b1;
+          f_q    <= '0;
         end
-        f_q <= f_q + 4'd1;
-        if (f_pos + 6'd1 == jq_n_pos) begin
-          // the channel's last position: its remaining beat lanes are padding
-          f_have <= 1'b0;
-          f_pos  <= '0;
-          f_khi  <= '0;
-          f_kwi  <= '0;
-          if (f_m1 + 5'd1 == f_mv) begin
-            f_act <= 1'b0;
-            f_done_pulse <= 1'b1;
-          end else begin
-            f_m1 <= f_m1 + 5'd1;
+        if (f_dw_w) begin
+          if (f_kwi != jq_kw - 3'd1) f_kwi <= f_kwi + 3'd1;
+          else begin
+            f_kwi <= '0;
+            f_khi <= f_khi + 3'd1;
           end
-        end else begin
-          f_pos <= f_pos + 6'd1;
-          if (f_q == 4'd15) f_have <= 1'b0;
+          f_q <= f_q + 4'd1;
+          if (f_pos + 6'd1 == jq_n_pos) begin
+            // the channel's last position: its remaining beat lanes are padding
+            f_have <= 1'b0;
+            f_pos  <= '0;
+            f_khi  <= '0;
+            f_kwi  <= '0;
+            if (m1n >= f_mv) begin
+              f_a <= 1'b0;
+              f_f  <= 1'b1;
+            end else begin
+              f_m1 <= m1n;
+            end
+          end else begin
+            f_pos <= f_pos + 6'd1;
+            if (f_q == 4'd15) f_have <= 1'b0;
+          end
         end
       end
     end
-  end
 
-  // the write reaches the RAMs through two registers: one copy, then one per
-  // column group (it lands the cycle after f_done_pulse; the first read of a
-  // sweep that waits for the slab is three cycles later)
-  logic          wc_we_q;
-  logic [3:0]    wc_col_q;
-  logic [8:0]    wc_addr_q;
-  logic [WWC-1:0] wc_data_q;
-  (* keep = "true" *) logic          wg_we   [NG];
-  (* keep = "true" *) logic [1:0]    wg_col  [NG];
-  (* keep = "true" *) logic [8:0]    wg_addr [NG];
-  (* keep = "true" *) logic [WWC-1:0] wg_data [NG];
-  always_ff @(posedge clk) begin
-    wc_we_q   <= wc_we && !rst;
-    wc_col_q  <= wc_col;
-    wc_addr_q <= wc_addr;
-    wc_data_q <= wc_data;
-    for (int g = 0; g < NG; g++) begin
-      wg_we[g]   <= wc_we_q && (int'(wc_col_q) / GW == g) && !rst;
-      wg_col[g]  <= wc_col_q[1:0];
-      wg_addr[g] <= wc_addr_q;
-      wg_data[g] <= wc_data_q;
+    logic unused_fs;
+    assign unused_fs = f_t[2] ^ ^wf_n;
+
+    // the write: one copy, then one per column group (the stream's own registers)
+    (* keep = "true" *) logic          wk_we   [NG];
+    (* keep = "true" *) logic [1:0]    wk_col  [NG];
+    (* keep = "true" *) logic [8:0]    wk_addr [NG];
+    (* keep = "true" *) logic [WWC-1:0] wk_data [NG];
+    for (genvar g = 0; g < NG; g++) begin : g_o
+      assign wg_we[k][g]   = wk_we[g];
+      assign wg_col[k][g]  = wk_col[g];
+      assign wg_addr[k][g] = wk_addr[g];
+      assign wg_data[k][g] = wk_data[g];
+    end
+    logic          wc_we_q;
+    logic [3:0]    wc_col_q;
+    logic [8:0]    wc_addr_q;
+    logic [WWC-1:0] wc_data_q;
+    always_ff @(posedge clk) begin
+      wc_we_q   <= wc_we && !rst;
+      wc_col_q  <= wc_col;
+      wc_addr_q <= wc_addr;
+      wc_data_q <= wc_data;
+      for (int g = 0; g < NG; g++) begin
+        wk_we[g]   <= wc_we_q && (int'(wc_col_q) / GW == g) && !rst;
+        wk_col[g]  <= wc_col_q[1:0];
+        wk_addr[g] <= wc_addr_q;
+        wk_data[g] <= wc_data_q;
+      end
     end
   end
-
   // ===========================================================================
   // Weight cache: TM columns (one per channel of the m-tile) of WC_WORDS
   // words of LN lanes; columns [0, TM/2) in block RAM, [TM/2, TM) in
@@ -396,27 +458,28 @@ module cv8_engine
 
   for (genvar m = 0; m < TM; m++) begin : g_wc
     localparam int G = m / GW;
+    localparam int S = (m / 2) % NV;       // its fill stream
     for (genvar k = 0; k < WQ; k++) begin : g_q
       localparam int QW = 2 * WQW + ((k == WQ - 1) ? 2 * WCW : 0);
       logic [QW-1:0] wd, rd0, rd1;
       (* keep = "true" *) logic [QW-1:0] rd2;   // not absorbed into the UltraRAM
       if (k == WQ - 1) begin : g_cw
-        assign wd = {wg_data[G][WWW +: 2 * WCW], wg_data[G][LH * WLW + k * WQW +: WQW],
-                     wg_data[G][k * WQW +: WQW]};
+        assign wd = {wg_data[S][G][WWW +: 2 * WCW], wg_data[S][G][LH * WLW + k * WQW +: WQW],
+                     wg_data[S][G][k * WQW +: WQW]};
         assign wcw_q[m] = rd2[2 * WQW +: 2 * WCW];
       end else begin : g_nc
-        assign wd = {wg_data[G][LH * WLW + k * WQW +: WQW], wg_data[G][k * WQW +: WQW]};
+        assign wd = {wg_data[S][G][LH * WLW + k * WQW +: WQW], wg_data[S][G][k * WQW +: WQW]};
       end
       if (m < TM / 2) begin : g_b
         (* ram_style = "block" *) logic [QW-1:0] mem [WC_WORDS];
         always_ff @(posedge clk) begin
-          if (wg_we[G] && wg_col[G] == 2'(m % GW)) mem[wg_addr[G]] <= wd;
+          if (wg_we[S][G] && wg_col[S][G] == 2'(m % GW)) mem[wg_addr[S][G]] <= wd;
           rd0 <= mem[wa_q[m][k]];
         end
       end else begin : g_u
         (* ram_style = "ultra" *) logic [QW-1:0] mem [WC_WORDS];
         always_ff @(posedge clk) begin
-          if (wg_we[G] && wg_col[G] == 2'(m % GW)) mem[wg_addr[G]] <= wd;
+          if (wg_we[S][G] && wg_col[S][G] == 2'(m % GW)) mem[wg_addr[S][G]] <= wd;
           rd0 <= mem[wa_q[m][k]];
         end
       end
@@ -433,7 +496,7 @@ module cv8_engine
   // ===========================================================================
   logic        s_act, s_bank;
   sweep_t      sd;
-  logic [12:0] s_oh, s_pair, s_owa, s_word, s_wrow;
+  logic [12:0] s_oh, s_grp, s_owa, s_word, s_wrow;
   logic [2:0]  s_g, s_khi, s_kwi;
   logic [5:0]  s_pos;
   logic [15:0] s_iters, prev_iters;
@@ -445,16 +508,19 @@ module cv8_engine
   // need: the instant takes a patch beat (tile 0's taps); with int16 weights
   // (unpaired) a beat serves its tap's two instants and is popped at the second
   // (odd) one
-  logic need, adv, s_lastit, s_first, s_lastp, s_v0, s_v1, s_atpos;
+  logic need, adv, s_lastit, s_first, s_lastp, s_atpos;
+  logic [NPIX-1:0] s_v;                    // pixel x is the ow-tile's (cv8_patch's in_t)
   assign s_atpos  = ({1'b0, s_pos} < jq_n_iss);
   assign need     = s_act && s_atpos && (s_g == 3'd0);
   assign adv      = s_act && (!need || pt_valid);
   assign pt_ready = adv && need && (s_pos[0] || !jq_pop2);
   assign s_first  = (s_pos == 6'd0);
   assign s_lastp  = ({1'b0, s_pos} + 7'd1 == jq_n_win);
-  assign s_v0     = (s_owa >= sd.ow_start);
-  assign s_v1     = (s_owa + 13'd1 < sd.ow_end);
-  assign s_lastit = s_lastp && (s_g + 3'd1 == sd.g_n) && (s_pair + 13'd1 == sd.n_pairs) &&
+  for (genvar x = 0; x < NPIX; x++) begin : g_sv
+    assign s_v[x] = ((x == NPIX - 1) || (s_owa + 13'(x) >= sd.ow_start)) &&
+                    ((x == 0) || (s_owa + 13'(x) < sd.ow_end));
+  end
+  assign s_lastit = s_lastp && (s_g + 3'd1 == sd.g_n) && (s_grp + 13'd1 == sd.n_grps) &&
                     (s_oh + 13'd1 == sd.coh);
 
   logic slab_in, bias_in, buf_in, haz_ok;
@@ -476,11 +542,19 @@ module cv8_engine
     rf_we_q <= adv && need;
     rf_wa_q <= s_pos;
   end
-  for (genvar x = 0; x < PIX2; x++) begin : g_rf
+  for (genvar x = 0; x < NPIX; x++) begin : g_rf
     cv8_lutram #(.W(WW), .D(64)) u_rf (
       .clk, .we (rf_we_q), .waddr (rf_wa_q), .wdata (pd[1][x * WW +: WW]),
       .raddr (s_pos), .rdata (rf_rdata[x * WW +: WW])
     );
+  end
+  // A window of one instant (PBANK) reads the beat at the next m-tile's
+  // instant, the cycle its write lands: from the write's data.
+  logic [PATCH_W-1:0] rf_out;
+  if (PBANK) begin : g_rf_byp
+    assign rf_out = (rf_we_q && rf_wa_q == s_pos) ? pd[1] : rf_rdata;
+  end else begin : g_rf_ram
+    assign rf_out = rf_rdata;
   end
 
   // the bias RAM's read address: the instant's m-tile, SRD cycles after the
@@ -499,12 +573,12 @@ module cv8_engine
         sd      <= eq;
         s_bank  <= cS[0];
         s_oh    <= '0;
-        s_pair  <= '0;
+        s_grp   <= '0;
         s_g     <= '0;
         s_pos   <= '0;
         s_khi   <= '0;
         s_kwi   <= '0;
-        s_owa   <= eq.pair_base;
+        s_owa   <= eq.grp_base;
         s_word  <= eq.wrow0;
         s_wrow  <= eq.wrow0;
         s_iters <= '0;
@@ -521,16 +595,16 @@ module cv8_engine
           s_kwi <= '0;
           if (s_g + 3'd1 == sd.g_n) begin
             s_g <= '0;
-            if (s_pair + 13'd1 == sd.n_pairs) begin
-              s_pair <= '0;
-              s_owa  <= sd.pair_base;
+            if (s_grp + 13'd1 == sd.n_grps) begin
+              s_grp  <= '0;
+              s_owa  <= sd.grp_base;
               s_wrow <= s_wrow + jq_row_words;
               s_word <= s_wrow + jq_row_words;
               s_oh   <= s_oh + 13'd1;
             end else begin
-              s_pair <= s_pair + 13'd1;
-              s_owa  <= s_owa + 13'd2;
-              s_word <= s_word + {5'b0, jq_m_tiles, 1'b0} - {10'b0, sd.g_n} + 13'd1;
+              s_grp  <= s_grp + 13'd1;
+              s_owa  <= s_owa + 13'(NPIX);
+              s_word <= s_word + (13'(jq_m_tiles) << LPX) - {10'b0, sd.g_n} + 13'd1;
             end
           end else begin
             s_g    <= s_g + 3'd1;
@@ -577,15 +651,17 @@ module cv8_engine
   // Operand pipeline.  Issue cycle I; weights and patches meet at E = I + D_E
   // (chain B's patch lanes a cycle early); the shifts at E + LH + 1, the seeds
   // at E + LH + 3, wfb at E + LH + 4 (cv8_mac_chain); sums at E + LH + 6 =
-  // I + LAT; stored at I + LAT + WBS (pixel 0) and one cycle later (pixel 1).
+  // I + LAT; pixel x's stored at I + LAT + WBS + x.
   // ===========================================================================
   typedef struct packed {
     logic        v;                        // a real instant (not a bubble)
-    logic        first, last, v0, v1;
-    logic        sp0, sp1;                 // pixel 0 / 1 takes its seed now
+    logic        first, last;
+    logic [NPIX-1:0] vp;                   // pixel x is the ow-tile's
+    logic [NPIX-1:0] sp;                   // pixel x takes its seed now (window position x)
     logic        sbias;                    // seeds from the bias
     logic        par;
-    logic [11:0] w0, w1;
+    logic [11:0] w0;                       // pixel 0's accumulator word
+    logic [NPIX-1:1][11:0] wp;             // pixel x's: w0 + x * m_tiles
     logic [6:0]  btile;                    // the m-tile (its bias)
     logic        cdone;                    // the last instant of a chunk
   } ctl_t;
@@ -596,17 +672,16 @@ module cv8_engine
     ctl0.v     = adv;
     ctl0.first = s_first;
     ctl0.last  = s_lastp;
-    ctl0.v0    = s_v0;
-    ctl0.v1    = s_v1;
-    ctl0.sp0   = s_first;
-    ctl0.sp1   = (s_pos == 6'd1);
+    ctl0.vp    = s_v;
+    for (int x = 0; x < NPIX; x++) ctl0.sp[x] = PBANK ? (s_pos == 6'd0) : (s_pos == 6'(x));
     ctl0.sbias = sd.seed_bias;
     ctl0.par   = sd.par;
     ctl0.w0    = s_word[11:0];
-    ctl0.w1    = s_word[11:0] + {5'b0, jq_m_tiles};
+    for (int x = 1; x < NPIX; x++)
+      ctl0.wp[x] = s_word[11:0] + ((x == 1) ? {5'b0, jq_m_tiles} : jq_mtx[x]);
     ctl0.btile = sd.mt_base + {4'b0, s_g};
     ctl0.cdone = s_lastit && sd.chunk_last;
-    patch0     = (s_g == 3'd0) ? pt_data : rf_rdata;   // zeroed at I + 2 (pgate)
+    patch0     = (s_g == 3'd0) ? pt_data : rf_out;   // zeroed at I + 2 (pgate)
   end
 
   // control delay line: ctl_d[k] is the instant issued k cycles ago
@@ -664,54 +739,19 @@ module cv8_engine
   // sum in one step.  (The drain takes a buffer only after the chunk's last
   // store, so every seed read of the chunk is done by then.)
   // ===========================================================================
-  logic [TM*ACW-1:0] acc_rd [2];
-  logic [11:0]      a_ra [2];
-  logic [11:0]      aaddr1;                        // I + SRD + 1
-  (* keep = "true" *) logic             wq2_we   [2];  // the stores: a copy per buffer
-  (* keep = "true" *) logic [11:0]      wq2_addr [2];
-  (* keep = "true" *) logic [TM*ACW-1:0] wq2_data [2];
+  // the stores: a copy per buffer (and bank), from the write-back below
+  localparam int NB = PBANK ? NPIX : 1;           // accumulator banks per buffer
+  (* keep = "true" *) logic             wq2_we   [2][NB];
+  (* keep = "true" *) logic [11:0]      wq2_addr [2][NB];
+  (* keep = "true" *) logic [TM*ACW-1:0] wq2_data [2][NB];
 
-  always_ff @(posedge clk) begin
-    aaddr1 <= (ctl_d[SRD].sp1 && ctl_d[SRD].v1) ? ctl_d[SRD].w1 : ctl_d[SRD].w0;
-    for (int b = 0; b < 2; b++)
-      a_ra[b] <= (own[b] == B_DRAIN) ? d_addr : aaddr1;
-  end
-
-  for (genvar b = 0; b < 2; b++) begin : g_acc
-    (* ram_style = "ultra" *) logic [TM*ACW-1:0] mem [AWORDS];
-    logic [TM*ACW-1:0] r1, r2;
-    always_ff @(posedge clk) begin
-      if (wq2_we[b]) mem[wq2_addr[b]] <= wq2_data[b];
-      r1 <= mem[a_ra[b]];
-      r2 <= r1;
-    end
-    assign acc_rd[b] = r2;
-  end
-
-  // the drain's data: three cycles after its address
-  logic [2:0] dpar_d;
-  always_ff @(posedge clk) dpar_d <= {dpar_d[1:0], d_par};
-  assign d_rdata = acc_rd[dpar_d[2]];
-
-  logic unused_ren;
-  assign unused_ren = d_ren;
-
-  // ===========================================================================
-  // Seeds.  I + SRD + 4: the accumulator word (both buffers); + 5: the chunk's
-  // buffer's word or the bias (one copy, one LUT per bit; the lanes of
-  // channels >= out_ch are not masked: never emitted); + 6 = I + SDL: again,
-  // near the columns, on the accumulating DSPs' C ports, whose register's
-  // reset zeroes it unless the pixel seeds now (pixel 0 at its position 0,
-  // pixel 1 at its position 1).
-  // ===========================================================================
+  // the seed words at the chains, per pixel (one buffer: the same word for all)
+  logic [ACW-1:0]   swc [NPIX][TM];               // I + SDL
   logic [TM*32-1:0] bias_d2, bias_d3, bias_d4;   // I + SRD + 2 .. + 4
   (* keep = "true" *) logic par4 [NG];            // ctl.par, I + SRD + 4
   (* keep = "true" *) logic sb4  [NG];            // ctl.sbias, I + SRD + 4
-  logic [ACW-1:0]   sw5 [TM];                     // I + SRD + 5
-  logic [ACW-1:0]   sw6 [TM];                     // I + SDL
-  (* keep = "true" *) logic sp5 [PIX2][NG];       // pixel x seeds now: per group, I + SDL - 1
-  (* keep = "true" *) logic sp6 [PIX2][TMP];      // per chain, I + SDL
-
+  (* keep = "true" *) logic sp5 [NPIX][NG];       // pixel x seeds now: per group, I + SDL - 1
+  (* keep = "true" *) logic sp6 [NPIX][TMP];      // per chain, I + SDL
   always_ff @(posedge clk) begin
     bias_d2 <= bias_vec;
     bias_d3 <= bias_d2;
@@ -719,25 +759,115 @@ module cv8_engine
     for (int g = 0; g < NG; g++) begin
       par4[g]   <= ctl_d[SRD + 3].par;
       sb4[g]    <= ctl_d[SRD + 3].sbias;
-      sp5[0][g] <= ctl_d[SRD + 4].v && ctl_d[SRD + 4].sp0;
-      sp5[1][g] <= ctl_d[SRD + 4].v && ctl_d[SRD + 4].sp1;
+      for (int x = 0; x < NPIX; x++) sp5[x][g] <= ctl_d[SRD + 4].v && ctl_d[SRD + 4].sp[x];
     end
-    for (int m = 0; m < TM; m++) begin
-      if (sb4[m / GW])       sw5[m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
-      else if (par4[m / GW]) sw5[m] <= acc_rd[1][m * ACW +: ACW];
-      else                   sw5[m] <= acc_rd[0][m * ACW +: ACW];
-      sw6[m] <= sw5[m];
+    for (int x = 0; x < NPIX; x++)
+      for (int c = 0; c < TMP; c++) sp6[x][c] <= sp5[x][c / GWP];
+  end
+
+  // the drain's buffer: three cycles after its address
+  logic [2:0] dpar_d;
+  always_ff @(posedge clk) dpar_d <= {dpar_d[1:0], d_par};
+
+  logic unused_ren;
+  assign unused_ren = d_ren;
+
+  if (!PBANK) begin : g_one
+    logic [TM*ACW-1:0] acc_rd [2];
+    logic [11:0]      a_ra [2];
+    logic [11:0]      aaddr1;                        // I + SRD + 1
+
+    always_ff @(posedge clk) begin
+      aaddr1 <= ctl_d[SRD].w0;
+      for (int x = 1; x < NPIX; x++)
+        if (ctl_d[SRD].sp[x] && ctl_d[SRD].vp[x]) aaddr1 <= ctl_d[SRD].wp[x];
+      for (int b = 0; b < 2; b++)
+        a_ra[b] <= (own[b] == B_DRAIN) ? d_addr[0] : aaddr1;
     end
-    for (int c = 0; c < TMP; c++) begin
-      sp6[0][c] <= sp5[0][c / GWP];
-      sp6[1][c] <= sp5[1][c / GWP];
+
+    for (genvar b = 0; b < 2; b++) begin : g_acc
+      (* ram_style = "ultra" *) logic [TM*ACW-1:0] mem [AWORDS];
+      logic [TM*ACW-1:0] r1, r2;
+      always_ff @(posedge clk) begin
+        if (wq2_we[b][0]) mem[wq2_addr[b][0]] <= wq2_data[b][0];
+        r1 <= mem[a_ra[b]];
+        r2 <= r1;
+      end
+      assign acc_rd[b] = r2;
     end
+    assign d_rdata[0] = acc_rd[dpar_d[2]];
+
+    // Seeds.  I + SRD + 4: the accumulator word (both buffers); + 5: the
+    // chunk's buffer's word or the bias (one copy, one LUT per bit; the lanes
+    // of channels >= out_ch are not masked: never emitted); + 6 = I + SDL:
+    // again, near the columns, on the accumulating DSPs' C ports, whose
+    // register's reset zeroes it unless the pixel seeds now (pixel x at its
+    // position x).
+    logic [ACW-1:0] sw5 [TM];                     // I + SRD + 5
+    logic [ACW-1:0] sw6 [TM];                     // I + SDL
+    always_ff @(posedge clk) begin
+      for (int m = 0; m < TM; m++) begin
+        if (sb4[m / GW])       sw5[m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
+        else if (par4[m / GW]) sw5[m] <= acc_rd[1][m * ACW +: ACW];
+        else                   sw5[m] <= acc_rd[0][m * ACW +: ACW];
+        sw6[m] <= sw5[m];
+      end
+    end
+    always_comb
+      for (int x = 0; x < NPIX; x++)
+        for (int m = 0; m < TM; m++) swc[x][m] = sw6[m];
+
+  end else begin : g_bank
+    // A bank per pixel and buffer: pixel x's words in bank x, each the
+    // buffer's whole address space (one UltraRAM deep).  Every pixel's seed
+    // is read at once, at its own word.
+    logic [TM*ACW-1:0] acc_rd [2][NPIX];
+    logic [11:0]      a_ra [2][NPIX];
+    logic [11:0]      aaddr1 [NPIX];                 // I + SRD + 1
+
+    always_ff @(posedge clk) begin
+      aaddr1[0] <= ctl_d[SRD].w0;
+      for (int x = 1; x < NPIX; x++) aaddr1[x] <= ctl_d[SRD].wp[x];
+      for (int b = 0; b < 2; b++)
+        for (int x = 0; x < NPIX; x++)
+          a_ra[b][x] <= (own[b] == B_DRAIN) ? d_addr[x] : aaddr1[x];
+    end
+
+    for (genvar b = 0; b < 2; b++) begin : g_acc
+      for (genvar x = 0; x < NPIX; x++) begin : g_x
+        (* ram_style = "ultra" *) logic [TM*ACW-1:0] mem [AWORDS];
+        logic [TM*ACW-1:0] r1, r2;
+        always_ff @(posedge clk) begin
+          if (wq2_we[b][x]) mem[wq2_addr[b][x]] <= wq2_data[b][x];
+          r1 <= mem[a_ra[b][x]];
+          r2 <= r1;
+        end
+        assign acc_rd[b][x] = r2;
+      end
+    end
+    always_comb for (int x = 0; x < NPIX; x++) d_rdata[x] = acc_rd[dpar_d[2]][x];
+
+    // Seeds: as with one buffer, each pixel from its own bank's word.
+    logic [ACW-1:0] sw5 [NPIX][TM];               // I + SRD + 5
+    logic [ACW-1:0] sw6 [NPIX][TM];               // I + SDL
+    always_ff @(posedge clk) begin
+      for (int x = 0; x < NPIX; x++)
+        for (int m = 0; m < TM; m++) begin
+          if (sb4[m / GW])       sw5[x][m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
+          else if (par4[m / GW]) sw5[x][m] <= acc_rd[1][x][m * ACW +: ACW];
+          else                   sw5[x][m] <= acc_rd[0][x][m * ACW +: ACW];
+          sw6[x][m] <= sw5[x][m];
+        end
+    end
+    always_comb
+      for (int x = 0; x < NPIX; x++)
+        for (int m = 0; m < TM; m++) swc[x][m] = sw6[x][m];
   end
 
   // ===========================================================================
   // Skew and the grid.  Lane l of every operand is delayed l cycles past E.
   // ===========================================================================
-  logic [LN-1:0][XW-1:0]   a_sk [PIX2][TMP];   // patch lanes, per chain pair
+  logic [LN-1:0][XW-1:0]   a_sk [NPIX][TMP];   // patch lanes, per chain pair
   logic [LN-1:0][WLW-1:0]  b_sk [TM];          // weight lanes, per channel
 
   // Lane l of a pixel's patch reaches the DSPs of all TMP columns at E + TL
@@ -745,7 +875,7 @@ module cv8_engine
   // through a tree: one register at E + TL - 2 (TL <= 2: the root chain;
   // else a shift register from pd[D_E] — a register in front of the SRL and
   // one after it), NG copies at E + TL - 1, one per column at E + TL.
-  for (genvar x = 0; x < PIX2; x++) begin : g_ask
+  for (genvar x = 0; x < NPIX; x++) begin : g_ask
     for (genvar l = 0; l < LN; l++) begin : g_l
       localparam int TL = (l < LH) ? l : l - LH - 1;
       logic [XW-1:0] lv0;
@@ -771,7 +901,7 @@ module cv8_engine
     end
   end
 
-  // A weight lane drives the two pixels' chains of its channel pair: lane l
+  // A weight lane drives the NPIX pixels' chains of its channel pair: lane l
   // at E + (l mod LH) - 1 (cv8_mac_chain: A2 and D, then AD; chain B's without
   // AD).  Lane l = h LH + 4k + r of group k's word (at E - 1 + 4k; chain h's
   // half) through r registers.
@@ -812,18 +942,18 @@ module cv8_engine
     hi1 <= jq_pop2 && !s_pos[0];
     hi2 <= hi1;
   end
-  logic [SCW-1:0] cdl [PIX2][SHT - 5];            // cdl[x][k] at I + 3 + k
+  logic [SCW-1:0] cdl [NPIX][SHT - 5];            // cdl[x][k] at I + 3 + k
   logic [2*WCW-1:0] cwd [TM][CWD];                // cwd[m][k] at I + 6 + WSK + k
-  (* keep = "true" *) logic [SCW-1:0] cc1  [PIX2][NG];   // x's code, I + SHT - 2
-  (* keep = "true" *) logic [SCW-1:0] cch1 [PIX2][NG];   // field 1's (paired: + 8)
-  (* keep = "true" *) logic [SCW-1:0] csum [PIX2][TMP][2][2];   // [x][c][h][k], I + SHT - 1
-  (* keep = "true" *) logic [SHW-1:0] sh2  [PIX2][TMP][2][2];   // the one-hot, I + SHT
+  (* keep = "true" *) logic [SCW-1:0] cc1  [NPIX][NG];   // x's code, I + SHT - 2
+  (* keep = "true" *) logic [SCW-1:0] cch1 [NPIX][NG];   // field 1's (paired: + 8)
+  (* keep = "true" *) logic [SCW-1:0] csum [NPIX][TMP][2][2];   // [x][c][h][k], I + SHT - 1
+  (* keep = "true" *) logic [SHW-1:0] sh2  [NPIX][TMP][2][2];   // the one-hot, I + SHT
   always_ff @(posedge clk) begin
     for (int m = 0; m < TM; m++) begin
       cwd[m][0] <= wcw_q[m];
       for (int k = 1; k < CWD; k++) cwd[m][k] <= cwd[m][k - 1];
     end
-    for (int x = 0; x < PIX2; x++) begin
+    for (int x = 0; x < NPIX; x++) begin
       cdl[x][0] <= pd[2][x * WW + LN * XW +: SCW] | {hi2, 3'b0};
       for (int k = 1; k < SHT - 5; k++) cdl[x][k] <= cdl[x][k - 1];
       for (int g = 0; g < NG; g++) begin
@@ -844,21 +974,21 @@ module cv8_engine
   // register at I + SWF - 2, NG copies at I + SWF - 1, one per chain at I + SWF
   logic wfb0;
   (* keep = "true" *) logic wfb1 [NG];
-  (* keep = "true" *) logic wfb2 [PIX2][TMP];
+  (* keep = "true" *) logic wfb2 [NPIX][TMP];
   always_ff @(posedge clk) begin
     wfb0 <= !(ctl_d[SWF - 3].v && ctl_d[SWF - 3].first);
     for (int g = 0; g < NG; g++) wfb1[g] <= wfb0;
-    for (int x = 0; x < PIX2; x++)
+    for (int x = 0; x < NPIX; x++)
       for (int c = 0; c < TMP; c++) wfb2[x][c] <= wfb1[c / GWP];
   end
 
-  logic [ACW-1:0] psum [PIX2][TM];
-  for (genvar x = 0; x < PIX2; x++) begin : g_px
+  logic [ACW-1:0] psum [NPIX][TM];
+  for (genvar x = 0; x < NPIX; x++) begin : g_px
     for (genvar c = 0; c < TMP; c++) begin : g_col
       cv8_mac_chain u_chain (
         .clk, .a (a_sk[x][c]), .b0 (b_sk[2 * c]), .b1 (b_sk[2 * c + 1]),
         .sha (sh2[x][c][0][0]), .shha (sh2[x][c][0][1]), .shb (sh2[x][c][1][0]), .shhb (sh2[x][c][1][1]),
-        .c0 (sw6[2 * c]), .c1 (sw6[2 * c + 1]), .crst (!sp6[x][c]), .wfb (wfb2[x][c]),
+        .c0 (swc[x][2 * c]), .c1 (swc[x][2 * c + 1]), .crst (!sp6[x][c]), .wfb (wfb2[x][c]),
         .p0 (psum[x][2 * c]), .p1 (psum[x][2 * c + 1])
       );
     end
@@ -866,63 +996,113 @@ module cv8_engine
 
   // ===========================================================================
   // Write-back.  The window's sums leave the chains at I_last + LAT; the
-  // first register (next to the chains) takes pixel 0's word, the cycle after
-  // pixel 1's (held a cycle); then a middle register and a copy per buffer
-  // next to its UltraRAMs.  Stores at I_last + LAT + WBS and one cycle later.
+  // first register (next to the chains) takes pixel 0's word, then pixel x's
+  // x cycles later (held in a shift chain: loaded at the window's last
+  // instant, shifted after); then a middle register and a copy per buffer
+  // next to its UltraRAMs.  Stores at I_last + LAT + WBS + x.
   // Paired, the middle register adds each column's high field to its low one
   // (lane 2m + 1 into lane 2m, 40 bits, wrapping) and zeroes lane 2m + 1.
   // ===========================================================================
   ctl_t             wbc;
+  logic             hold_any;              // a pixel's store still to come
   assign wbc = ctl_d[LAT];
 
-  (* keep = "true" *) logic sel_g [NG];   // the instant at I + LAT is a window's last: per group, I + LAT - 1
-  (* keep = "true" *) logic sel_c [TM];   // per column, I + LAT
-  logic [ACW-1:0]   h1 [TM];              // pixel 1's word, a cycle later
-  logic [TM*ACW-1:0] wq1_data, wqm_data;
-  logic             wq1_we [2], wqm_we [2];
-  logic [11:0]      wq1_addr, wqm_addr;
-  logic             hold_en, hold_par;
-  logic [11:0]      hold_addr;
+  logic wb_sel;
+  assign wb_sel = wbc.v && wbc.last;
 
-  always_ff @(posedge clk) begin
-    for (int g = 0; g < NG; g++) sel_g[g] <= ctl_d[LAT - 2].v && ctl_d[LAT - 2].last;
-    for (int m = 0; m < TM; m++) begin
-      sel_c[m] <= sel_g[m / GW];
-      h1[m]    <= psum[1][m];
-      wq1_data[m * ACW +: ACW] <= sel_c[m] ? psum[0][m] : h1[m];
+  if (!PBANK) begin : g_one_wb
+    (* keep = "true" *) logic sel_g [NG];   // the instant at I + LAT is a window's last: per group, I + LAT - 1
+    (* keep = "true" *) logic sel_c [TM];   // per column, I + LAT
+    // pixel x's word, address, enable and buffer, x - 1 cycles from the head of
+    // the chain (entry x: pixels 1..NPIX - 1; the last is loaded every cycle)
+    logic [ACW-1:0]   h [1:NPIX-1][TM];
+    logic [11:0]      hold_addr [1:NPIX-1];
+    logic             hold_en [1:NPIX];      // (entry NPIX: a constant 0)
+    logic             hold_par [1:NPIX-1];
+    logic [TM*ACW-1:0] wq1_data, wqm_data;
+    logic             wq1_we [2], wqm_we [2];
+    logic [11:0]      wq1_addr, wqm_addr;
+
+    always_ff @(posedge clk) begin
+      for (int g = 0; g < NG; g++) sel_g[g] <= ctl_d[LAT - 2].v && ctl_d[LAT - 2].last;
+      for (int m = 0; m < TM; m++) begin
+        sel_c[m] <= sel_g[m / GW];
+        h[NPIX - 1][m] <= psum[NPIX - 1][m];
+        for (int x = 1; x < NPIX - 1; x++) h[x][m] <= sel_c[m] ? psum[x][m] : h[x + 1][m];
+        wq1_data[m * ACW +: ACW] <= sel_c[m] ? psum[0][m] : h[1][m];
+      end
+      hold_par[NPIX - 1]  <= wbc.par;
+      hold_addr[NPIX - 1] <= wbc.wp[NPIX - 1];
+      for (int x = 1; x < NPIX - 1; x++) begin
+        hold_par[x]  <= wb_sel ? wbc.par : hold_par[x + 1];
+        hold_addr[x] <= wb_sel ? wbc.wp[x] : hold_addr[x + 1];
+      end
+      if (wb_sel) wq1_addr <= wbc.w0;
+      else        wq1_addr <= hold_addr[1];
+      hold_en[NPIX] <= 1'b0;
+      if (rst) begin
+        for (int x = 1; x < NPIX; x++) hold_en[x] <= 1'b0;
+        wq1_we[0] <= 1'b0;
+        wq1_we[1] <= 1'b0;
+      end else begin
+        for (int x = 1; x < NPIX; x++) hold_en[x] <= wb_sel ? wbc.vp[x] : hold_en[x + 1];
+        for (int b = 0; b < 2; b++)
+          wq1_we[b] <= wb_sel ? (wbc.vp[0] && wbc.par == 1'(b))
+                              : (hold_en[1] && hold_par[1] == 1'(b));
+      end
+      for (int b = 0; b < 2; b++) begin
+        wqm_we[b]   <= wq1_we[b] && !rst;
+        wq2_we[b][0]   <= wqm_we[b] && !rst;
+        wq2_addr[b][0] <= wqm_addr;
+        wq2_data[b][0] <= wqm_data;
+      end
+      wqm_addr <= wq1_addr;
+      for (int c = 0; c < TMP; c++) begin
+        wqm_data[2 * c * ACW +: ACW]       <= wq1_data[2 * c * ACW +: ACW] +
+                                              (jq_pr ? wq1_data[(2 * c + 1) * ACW +: ACW] : '0);
+        wqm_data[(2 * c + 1) * ACW +: ACW] <= jq_pr ? '0 : wq1_data[(2 * c + 1) * ACW +: ACW];
+      end
     end
-    hold_par  <= wbc.par;
-    hold_addr <= wbc.w1;
-    if (wbc.v && wbc.last) wq1_addr <= wbc.w0;
-    else                   wq1_addr <= hold_addr;
-    if (rst) begin
-      hold_en   <= 1'b0;
-      wq1_we[0] <= 1'b0;
-      wq1_we[1] <= 1'b0;
-    end else begin
-      hold_en <= wbc.v && wbc.last && wbc.v1;
+    always_comb begin
+      hold_any = 1'b0;
+      for (int x = 1; x < NPIX; x++) if (hold_en[x]) hold_any = 1'b1;
+    end
+
+  end else begin : g_bank_wb
+    // a bank per pixel: every pixel's word is taken at I_last + LAT and stored
+    // WBS cycles later, all in the same cycle
+    logic [TM*ACW-1:0] wq1_data [NPIX], wqm_data [NPIX];
+    logic             wq1_we [2][NPIX], wqm_we [2][NPIX];
+    logic [11:0]      wq1_addr [NPIX], wqm_addr [NPIX];
+    always_ff @(posedge clk) begin
+      for (int x = 0; x < NPIX; x++)
+        for (int m = 0; m < TM; m++) wq1_data[x][m * ACW +: ACW] <= psum[x][m];
+      wq1_addr[0] <= wbc.w0;
+      for (int x = 1; x < NPIX; x++) wq1_addr[x] <= wbc.wp[x];
       for (int b = 0; b < 2; b++)
-        wq1_we[b] <= (wbc.v && wbc.last) ? (wbc.v0 && wbc.par == 1'(b))
-                                         : (hold_en && hold_par == 1'(b));
+        for (int x = 0; x < NPIX; x++) begin
+          wq1_we[b][x]   <= !rst && wb_sel && wbc.vp[x] && wbc.par == 1'(b);
+          wqm_we[b][x]   <= wq1_we[b][x] && !rst;
+          wq2_we[b][x]   <= wqm_we[b][x] && !rst;
+          wq2_addr[b][x] <= wqm_addr[x];
+          wq2_data[b][x] <= wqm_data[x];
+        end
+      for (int x = 0; x < NPIX; x++) begin
+        wqm_addr[x] <= wq1_addr[x];
+        for (int c = 0; c < TMP; c++) begin
+          wqm_data[x][2 * c * ACW +: ACW]       <= wq1_data[x][2 * c * ACW +: ACW] +
+                                                   (jq_pr ? wq1_data[x][(2 * c + 1) * ACW +: ACW] : '0);
+          wqm_data[x][(2 * c + 1) * ACW +: ACW] <= jq_pr ? '0 : wq1_data[x][(2 * c + 1) * ACW +: ACW];
+        end
+      end
     end
-    for (int b = 0; b < 2; b++) begin
-      wqm_we[b]   <= wq1_we[b] && !rst;
-      wq2_we[b]   <= wqm_we[b] && !rst;
-      wq2_addr[b] <= wqm_addr;
-      wq2_data[b] <= wqm_data;
-    end
-    wqm_addr <= wq1_addr;
-    for (int c = 0; c < TMP; c++) begin
-      wqm_data[2 * c * ACW +: ACW]       <= wq1_data[2 * c * ACW +: ACW] +
-                                            (jq_pr ? wq1_data[(2 * c + 1) * ACW +: ACW] : '0);
-      wqm_data[(2 * c + 1) * ACW +: ACW] <= jq_pr ? '0 : wq1_data[(2 * c + 1) * ACW +: ACW];
-    end
+    assign hold_any = 1'b0;
   end
 
   // ===========================================================================
   // Finished chunks: the request is queued when the chunk's last sweep
   // starts and released once its last store is done (the cycle of the
-  // store of the chunk's last instant's pixel 1).
+  // store of the chunk's last instant's pixel NPIX - 1).
   // ===========================================================================
   dreq_t pend_in;
   logic  pend_valid, pend_ready, pend_in_ready;
@@ -945,9 +1125,9 @@ module cv8_engine
     else     c_ready <= c_ready + 3'(c_done) - 3'(pend_ready);
   end
 
-  assign idle = !f_act && !s_act && pipe_empty && !hold_en && !pend_valid && !wf_valid;
+  assign idle = !f_act && !s_act && pipe_empty && !hold_any && !pend_valid && !(|wf_valid);
 
   logic unused;
-  assign unused = ^pend_n ^ ^sd ^ ^j ^ f_t[2] ^ s_g[2] ^ pend_in_ready ^ ^wf_n;
+  assign unused = ^pend_n ^ ^sd ^ ^j ^ s_g[2] ^ pend_in_ready;
 
 endmodule

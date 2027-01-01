@@ -7,11 +7,15 @@
 // The parameters and ports of the Vitis-HLS ConvKernel export (as in ConvKernel).
 // ---------------------------------------------------------------------------
 module ConvKernel8 #(
+  parameter XB = 16,
+  parameter NPIX = 2,
+  parameter PBANK = 0,
+  parameter CBAL = 0,
   parameter C_S_AXI_CTRL_DATA_WIDTH = 32,
   parameter C_S_AXI_CTRL_ADDR_WIDTH = 9,
   parameter C_M_AXI_GMEM0_ID_WIDTH = 1,
   parameter C_M_AXI_GMEM0_ADDR_WIDTH = 64,
-  parameter C_M_AXI_GMEM0_DATA_WIDTH = 128,
+  parameter C_M_AXI_GMEM0_DATA_WIDTH = 8 * XB,
   parameter C_M_AXI_GMEM0_AWUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM0_ARUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM0_WUSER_WIDTH = 1,
@@ -22,7 +26,7 @@ module ConvKernel8 #(
   parameter C_M_AXI_GMEM0_CACHE_VALUE = 3,
   parameter C_M_AXI_GMEM1_ID_WIDTH = 1,
   parameter C_M_AXI_GMEM1_ADDR_WIDTH = 64,
-  parameter C_M_AXI_GMEM1_DATA_WIDTH = 128,
+  parameter C_M_AXI_GMEM1_DATA_WIDTH = 8 * XB,
   parameter C_M_AXI_GMEM1_AWUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM1_ARUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM1_WUSER_WIDTH = 1,
@@ -44,7 +48,7 @@ module ConvKernel8 #(
   parameter C_M_AXI_GMEM2_CACHE_VALUE = 3,
   parameter C_M_AXI_GMEM3_ID_WIDTH = 1,
   parameter C_M_AXI_GMEM3_ADDR_WIDTH = 64,
-  parameter C_M_AXI_GMEM3_DATA_WIDTH = 128,
+  parameter C_M_AXI_GMEM3_DATA_WIDTH = 8 * XB,
   parameter C_M_AXI_GMEM3_AWUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM3_ARUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM3_WUSER_WIDTH = 1,
@@ -257,6 +261,10 @@ module ConvKernel8 #(
 );
 
   cv8_core #(
+    .XB(XB),
+    .NPIX(NPIX),
+    .PBANK(PBANK),
+    .CBAL(CBAL),
     .C_S_AXI_CTRL_DATA_WIDTH(C_S_AXI_CTRL_DATA_WIDTH),
     .C_S_AXI_CTRL_ADDR_WIDTH(C_S_AXI_CTRL_ADDR_WIDTH),
     .C_M_AXI_GMEM0_ID_WIDTH(C_M_AXI_GMEM0_ID_WIDTH),

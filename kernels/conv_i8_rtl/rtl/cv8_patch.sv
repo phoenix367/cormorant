@@ -6,15 +6,15 @@
 // input_patch_producer).
 //
 // Line buffer: LN / 2 banks of two lanes (c, c + LH), LBR rows x LBC columns
-// (block RAM, row ih mod LBR, column iw mod LBC), two copies per bank so that loads and
-// window reads never share a port: each copy is written through its port A
-// (one column of all channels per cycle from the x loader) and read through
-// its port B (copy 0 for pixel 0 of a pair, copy 1 for pixel 1).
+// (block RAM, row ih mod LBR, column iw mod LBC), a copy per pixel of a group
+// (NPIX), so that loads and window reads never share a port: each copy is
+// written through its port A (one column of all channels per cycle from the x
+// loader) and read through its port B (copy x for pixel x of the group).
 //
 // Two sequencers walk the sweep's output rows.  The writer loads, per
 // output row, the input rows the window still lacks (a loading sweep only);
-// the emitter reads, per pixel pair and window position, one beat of the two
-// pixels' LN-lane columns, once the writer has finished that output row.
+// the emitter reads, per pixel group and window position, one beat of the
+// NPIX pixels' LN-lane columns, once the writer has finished that output row.
 // The writer may run one output row ahead of the emitter when the rows it
 // then writes cannot alias the rows the emitter reads (stride_h + reach_h
 // < LBR: the loads of output row e + 1 overlap the emission of row e —
@@ -30,11 +30,14 @@
 // the ow-tile are zero.
 //
 // The x stream (j.xs, the GEMV geometry: every column used once) bypasses the
-// line buffer: the x loader makes the beats, a pixel pair's a cycle, and the
+// line buffer: the x loader makes the beats, a pixel group's each, and the
 // patch FIFO takes them in place of the emitter's; the sweeps pass through.
 // ---------------------------------------------------------------------------
 module cv8_patch
   import cv8_pkg::*;
+#(
+  parameter int NPIX = 2                   // output pixels per beat (a power of two)
+)
 (
   input  logic          clk,
   input  logic          rst,
@@ -50,15 +53,17 @@ module cv8_patch
 
   input  logic          bt_valid,          // the x stream's beats (j.xs)
   output logic          bt_ready,
-  input  logic [PATCH_W-1:0] bt_data,
+  input  logic [NPIX*PXW-1:0] bt_data,
 
   output logic          pt_valid,
   input  logic          pt_ready,
-  output logic [PATCH_W-1:0] pt_data,
+  output logic [NPIX*PXW-1:0] pt_data,
 
   output logic          idle
 );
   localparam int PD = 64;                  // patch FIFO depth
+  localparam int PATCH_W = NPIX * PXW;     // a beat: the group's NPIX columns
+  localparam int LPX = $clog2(NPIX);
 
   typedef enum logic [1:0] {W_IDLE, W_ROW, W_LOAD} wst_t;
   typedef enum logic [1:0] {E_IDLE, E_ROW, E_EMIT} est_t;
@@ -92,10 +97,13 @@ module cv8_patch
   // emitter
   logic [12:0] e_oh;
   logic [31:0] e_ihmin;
-  logic [12:0] e_pair, e_owa;
+  logic [12:0] e_grp, e_owa;
   logic [2:0]  e_khi, e_kwi;
-  logic [31:0] e_ih, e_iwb, e_iw0;        // pixel 0's: pair base, current column
-  logic [31:0] e_iwb1, e_iw1;              // pixel 1's (+ stride_w)
+  logic [31:0] e_ih;
+  logic [31:0] e_iwb [NPIX];               // pixel x's: the group's column (+ x stride_w), current column
+  logic [31:0] e_iw  [NPIX];
+  logic [31:0] swx   [NPIX];               // x * stride_w (from pixel 2 on: registered)
+  always_ff @(posedge clk) for (int x = 0; x < NPIX; x++) swx[x] <= 32'(x) * j.sw;
 
   assign pq_ready = jxs || ((ws == W_IDLE) && (es == E_IDLE));   // the x stream: no line buffer
 
@@ -125,7 +133,7 @@ module cv8_patch
 
   logic e_last_beat;
   assign e_last_beat = (e_kwi == j.kw - 3'd1) && (e_khi == j.kh - 3'd1) &&
-                       (e_pair + 13'd1 == sd.n_pairs);
+                       (e_grp + 13'd1 == sd.n_grps);
 
   logic accept;
   assign accept = pq_valid && !jxs && (ws == W_IDLE) && (es == E_IDLE);
@@ -207,38 +215,36 @@ module cv8_patch
           es      <= E_ROW;
         end
         E_ROW: begin
-          e_pair <= '0;
-          e_owa  <= sd.pair_base;
+          e_grp  <= '0;
+          e_owa  <= sd.grp_base;
           e_khi  <= '0;
           e_kwi  <= '0;
           e_ih   <= e_ihmin;
-          e_iwb  <= sd.iwb0;
-          e_iw0  <= sd.iwb0;
-          e_iwb1 <= sd.iwb0 + j.sw;
-          e_iw1  <= sd.iwb0 + j.sw;
+          for (int x = 0; x < NPIX; x++) begin
+            e_iwb[x] <= sd.iwb0 + ((x == 0) ? 32'd0 : (x == 1) ? j.sw : swx[x]);
+            e_iw[x]  <= sd.iwb0 + ((x == 0) ? 32'd0 : (x == 1) ? j.sw : swx[x]);
+          end
           if (w_done > e_oh) es <= E_EMIT;
         end
         E_EMIT: if (e_go) begin
           if (e_kwi != j.kw - 3'd1) begin
             e_kwi <= e_kwi + 3'd1;
-            e_iw0 <= e_iw0 + j.dw;
-            e_iw1 <= e_iw1 + j.dw;
+            for (int x = 0; x < NPIX; x++) e_iw[x] <= e_iw[x] + j.dw;
           end else begin
             e_kwi <= '0;
             if (e_khi != j.kh - 3'd1) begin
               e_khi <= e_khi + 3'd1;
               e_ih  <= e_ih + j.dh;
-              e_iw0 <= e_iwb;
-              e_iw1 <= e_iwb1;
+              for (int x = 0; x < NPIX; x++) e_iw[x] <= e_iwb[x];
             end else begin
               e_khi  <= '0;
               e_ih   <= e_ihmin;
-              e_pair <= e_pair + 13'd1;
-              e_owa  <= e_owa + 13'd2;
-              e_iwb  <= e_iwb + {j.sw[30:0], 1'b0};
-              e_iw0  <= e_iwb + {j.sw[30:0], 1'b0};
-              e_iwb1 <= e_iwb1 + {j.sw[30:0], 1'b0};
-              e_iw1  <= e_iwb1 + {j.sw[30:0], 1'b0};
+              e_grp  <= e_grp + 13'd1;
+              e_owa  <= e_owa + 13'(NPIX);
+              for (int x = 0; x < NPIX; x++) begin
+                e_iwb[x] <= e_iwb[x] + (j.sw << LPX);
+                e_iw[x]  <= e_iwb[x] + (j.sw << LPX);
+              end
             end
           end
           if (e_last_beat) begin
@@ -253,35 +259,37 @@ module cv8_patch
   end
 
   // ---- the read: addresses and masks of this beat --------------------------------
-  logic        ih_ok, in0, in1, ok0, ok1;
-  assign ih_ok = !e_ih[31] && (e_ih < j.in_h);
-  assign in0   = (e_owa >= sd.ow_start);            // the pixel is the ow-tile's
-  assign in1   = (e_owa + 13'd1 < sd.ow_end);
-  assign ok0   = ih_ok && in0 && !e_iw0[31] && (e_iw0 < j.in_w);
-  assign ok1   = ih_ok && in1 && !e_iw1[31] && (e_iw1 < j.in_w);
-
-  logic [9:0] w_addr, a_addr, b_addr;
+  // pixel x is the ow-tile's: past its start (the group's last pixel always is,
+  // the group starting at most NPIX - 1 columns before it) and before its end
+  // (pixel 0 always is)
+  logic            ih_ok;
+  logic [NPIX-1:0] in_t, ok;
+  logic [9:0]      w_addr;
+  logic [9:0]      r_addr [NPIX];
+  assign ih_ok  = !e_ih[31] && (e_ih < j.in_h);
   assign w_addr = {w_ih[3:0], w_col};
-  assign a_addr = {e_ih[3:0], e_iw0[5:0]};
-  assign b_addr = {e_ih[3:0], e_iw1[5:0]};
+  for (genvar x = 0; x < NPIX; x++) begin : g_msk
+    assign in_t[x]   = ((x == NPIX - 1) || (e_owa + 13'(x) >= sd.ow_start)) &&
+                       ((x == 0) || (e_owa + 13'(x) < sd.ow_end));
+    assign ok[x]     = ih_ok && in_t[x] && !e_iw[x][31] && (e_iw[x] < j.in_w);
+    assign r_addr[x] = {e_ih[3:0], e_iw[x][5:0]};
+  end
 
   // The banks are spread over several block-RAM columns: their ports take a
-  // register stage (the write address, enable and the two read addresses a
-  // copy per LBG banks — each copy drives both copies of its banks), the
+  // register stage (the write address, enable and the NPIX read addresses a
+  // copy per LBG banks — each copy drives the NPIX copies of its banks), the
   // reads the RAM's output register — a beat is pushed three cycles after
   // its e_go, a column written one cycle after its l_go (writes and reads
   // keep their order: the emitter starts a row only after its writes went in).
   localparam int LBG = 2;
   (* keep = "true" *) logic [9:0] pw_addr [TIC / LBG];
-  (* keep = "true" *) logic [9:0] pa_addr [TIC / LBG];
-  (* keep = "true" *) logic [9:0] pb_addr [TIC / LBG];
+  (* keep = "true" *) logic [9:0] pr_addr [NPIX][TIC / LBG];
   (* keep = "true" *) logic       pw_we   [TIC / LBG];
   logic [COLW-1:0] pw_wd;
   always_ff @(posedge clk) begin
     for (int g = 0; g < TIC / LBG; g++) begin
       pw_addr[g] <= w_addr;
-      pa_addr[g] <= a_addr;
-      pb_addr[g] <= b_addr;
+      for (int x = 0; x < NPIX; x++) pr_addr[x][g] <= r_addr[x];
       pw_we[g]   <= l_go && !rst;
     end
     pw_wd <= col_data;
@@ -295,9 +303,9 @@ module cv8_patch
   // Bank c holds lanes c and c + LH (18 bits: a RAMB18); bank 0 also the
   // column's δ (21 bits).
   localparam int NBK = LN / 2;
-  logic [LN*XW-1:0]  rd_a, rd_b;
-  logic [2:0]        dl_a, dl_b;           // the columns' δ (0 when zeroed)
-  (* keep = "true" *) logic [NBK-1:0] rz_a, rz_b;
+  logic [LN*XW-1:0]  rd [NPIX];
+  logic [2:0]        dl [NPIX];            // the columns' δ (0 when zeroed)
+  (* keep = "true" *) logic [NBK-1:0] rz [NPIX];
   for (genvar c = 0; c < NBK; c++) begin : g_lb
     localparam int G  = c / LBG;
     localparam int LW = (c == 0) ? 2 * XW + 3 : 2 * XW;
@@ -307,82 +315,66 @@ module cv8_patch
     end else begin : g_x
       assign wd = {pw_wd[(c + LH) * XW +: XW], pw_wd[c * XW +: XW]};
     end
-    (* ram_style = "block" *) logic [LW-1:0] mem0 [LBR * LBC];   // read by pixel 0
-    (* ram_style = "block" *) logic [LW-1:0] mem1 [LBR * LBC];   // read by pixel 1
-    logic [LW-1:0] ra0, rb0, ra1, rb1;
-    always_ff @(posedge clk) begin
-      if (pw_we[G]) mem0[pw_addr[G]] <= wd;
-      ra0 <= mem0[pa_addr[G]];
-    end
-    always_ff @(posedge clk) begin
-      if (pw_we[G]) mem1[pw_addr[G]] <= wd;
-      rb0 <= mem1[pb_addr[G]];
-    end
-    always_ff @(posedge clk) begin           // the RAMs' output registers
-      if (rz_a[c]) ra1 <= '0;
-      else         ra1 <= ra0;
-      if (rz_b[c]) rb1 <= '0;
-      else         rb1 <= rb0;
-    end
-    assign rd_a[c * XW +: XW]        = ra1[XW-1:0];
-    assign rd_a[(c + LH) * XW +: XW] = ra1[XW +: XW];
-    assign rd_b[c * XW +: XW]        = rb1[XW-1:0];
-    assign rd_b[(c + LH) * XW +: XW] = rb1[XW +: XW];
-    if (c == 0) begin : g_dl
-      assign dl_a = ra1[2 * XW +: 3];
-      assign dl_b = rb1[2 * XW +: 3];
+    for (genvar x = 0; x < NPIX; x++) begin : g_px
+      (* ram_style = "block" *) logic [LW-1:0] mem [LBR * LBC];   // read by pixel x
+      logic [LW-1:0] r0, r1;
+      always_ff @(posedge clk) begin
+        if (pw_we[G]) mem[pw_addr[G]] <= wd;
+        r0 <= mem[pr_addr[x][G]];
+      end
+      always_ff @(posedge clk) begin         // the RAM's output register
+        if (rz[x][c]) r1 <= '0;
+        else          r1 <= r0;
+      end
+      assign rd[x][c * XW +: XW]        = r1[XW-1:0];
+      assign rd[x][(c + LH) * XW +: XW] = r1[XW +: XW];
+      if (c == 0) begin : g_dl
+        assign dl[x] = r1[2 * XW +: 3];
+      end
     end
   end
 
   // masks travel with the read: registered as the output registers' resets at
   // the second cycle, applied with the RAM word at the third; the beat is pushed
-  logic        r_v1, r_v2, r_v, r_ok0, r_ok1, r_pd0, r_pd1;
+  logic        r_v1, r_v2, r_v;
+  logic [NPIX-1:0] r_ok, r_pd;
   logic        r_lo1, r_lo2, r_lo;         // the beat's sweep takes an int16 x's low bytes
   logic [5:0]  r_chv1;
-  logic [LN-1:0]  rp_a, rp_b;             // lanes that take xpad: the second cycle ...
-  logic [LN-1:0]  rq_a, rq_b;             // ... and the third, with the RAM word
+  logic [LN-1:0]  rp [NPIX];              // lanes that take xpad: the second cycle ...
+  logic [LN-1:0]  rq [NPIX];              // ... and the third, with the RAM word
   always_ff @(posedge clk) begin
     if (rst) {r_v1, r_v2, r_v} <= '0;
     else     {r_v1, r_v2, r_v} <= {e_go, r_v1, r_v2};
     r_lo1  <= sd.lo;
     r_lo2  <= r_lo1;
     r_lo   <= r_lo2;
-    r_ok0  <= ok0;
-    r_ok1  <= ok1;
-    r_pd0  <= in0 && !ok0;                 // a tap of the pixel outside the input
-    r_pd1  <= in1 && !ok1;
+    r_ok   <= ok;
+    r_pd   <= in_t & ~ok;                  // a tap of the pixel outside the input
     r_chv1 <= sd.ch_valid;
-    for (int c = 0; c < NBK; c++) begin
-      rz_a[c] <= !r_ok0;
-      rz_b[c] <= !r_ok1;
+    for (int x = 0; x < NPIX; x++) begin
+      for (int c = 0; c < NBK; c++) rz[x][c] <= !r_ok[x];
+      for (int c = 0; c < LN; c++)  rp[x][c] <= (6'(c) < r_chv1) && r_pd[x];
+      rq[x] <= rp[x];
     end
-    for (int c = 0; c < LN; c++) begin
-      rp_a[c] <= (6'(c) < r_chv1) && r_pd0;
-      rp_b[c] <= (6'(c) < r_chv1) && r_pd1;
-    end
-    rq_a <= rp_a;
-    rq_b <= rp_b;
   end
   assign inflight = 2'(r_v1) + 2'(r_v2) + 2'(r_v);
 
   // the beat's padding lane, registered beside r_lo (from r_lo2), one copy per pixel of
-  // the pair: it fans out to every lane of the patch FIFO's write data (INT8_PLAN §11.12)
-  (* keep = "true" *) logic [XW-1:0] xp_a, xp_b;
+  // the group: it fans out to every lane of the patch FIFO's write data (INT8_PLAN §11.12)
+  (* keep = "true" *) logic [XW-1:0] xp [NPIX];
   always_ff @(posedge clk) begin
-    xp_a <= !jx16 ? xp8 : (r_lo2 ? xpl : xph);
-    xp_b <= !jx16 ? xp8 : (r_lo2 ? xpl : xph);
+    for (int x = 0; x < NPIX; x++) xp[x] <= !jx16 ? xp8 : (r_lo2 ? xpl : xph);
   end
   logic [SCW-1:0] scode;                   // an int16 x's code: 8 (high bytes) or 0
   assign scode = r_lo ? SCW'(0) : SCW'(8);
 
   logic [PATCH_W-1:0] beat;
   always_comb begin
-    for (int c = 0; c < LN; c++) begin
-      beat[c * XW +: XW]       = rq_a[c] ? xp_a : rd_a[c * XW +: XW];
-      beat[PXW + c * XW +: XW] = rq_b[c] ? xp_b : rd_b[c * XW +: XW];
+    for (int x = 0; x < NPIX; x++) begin
+      for (int c = 0; c < LN; c++)
+        beat[x * PXW + c * XW +: XW] = rq[x][c] ? xp[x] : rd[x][c * XW +: XW];
+      beat[x * PXW + LN * XW +: SCW] = jx16 ? scode : SCW'(3'd7 - dl[x]);
     end
-    beat[LN * XW +: SCW]       = jx16 ? scode : SCW'(3'd7 - dl_a);
-    beat[PXW + LN * XW +: SCW] = jx16 ? scode : SCW'(3'd7 - dl_b);
   end
 
   // the FIFO takes the emitter's beats, or the x stream's (j.xs: the emitter is

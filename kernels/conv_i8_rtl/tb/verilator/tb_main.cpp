@@ -136,14 +136,22 @@ static bool in_contract(const Case& t) {
                                                             // int8 x, standard, <= 16 taps
 }
 
+// The kernel's data words on gmem0, gmem1 and gmem3: its XB (16 on the KV260;
+// the wide configuration's 32 or 64, doc/plans/CONV8_WIDE_PLAN.md), from the
+// ports' width.
+static uint32_t g_xb = 16;
+
 // The kernel's own paths (cv8_core, for the coverage line): the x stream — the
-// GEMV geometry past the line buffer — and the paired planes of int16 weights.
+// GEMV geometry past the line buffer, its rows (XB > 16: and x, the δ plane) on
+// XB-byte boundaries; at XB 16 one m-tile or two (int8 or paired weights, kw > 1),
+// at XB > 16 up to one m-group (MPG 4 tiles) — and the paired planes of int16 weights.
 static bool xs_path(const Case& t) {
   const uint32_t mt = (t.oc + 15) / 16;
   return in_contract(t) && !t.dwm && t.kh == 1 && (t.kw == 1 || t.kw == 2 || t.kw == 4) && t.sw == t.kw &&
-         (t.kw == 1 || t.dw == 1) && t.pt == 0 && t.pl == 0 && t.sh == 1 && t.w % 16 == 0 &&
+         (t.kw == 1 || t.dw == 1) && t.pt == 0 && t.pl == 0 && t.sh == 1 && t.w % g_xb == 0 &&
+         (g_xb == 16 || (t.x % g_xb == 0 && (cv8_xfmt(t) != 1 || t.d % g_xb == 0))) &&
          (uint64_t)t.ow * t.kw <= t.w && t.oh <= t.h && cv8_xfmt(t) != 2 &&
-         (mt == 1 || (mt == 2 && t.kw != 1 && !(cv8_w16(t) && !cv8_wbr(t))));
+         (mt == 1 || (mt == 2 && t.kw != 1 && !(cv8_w16(t) && !cv8_wbr(t))) || (g_xb > 16 && mt <= 4));
 }
 static bool pr_path(const Case& t) { return in_contract(t) && cv8_w16(t) && !cv8_wbr(t) && t.oc <= 8; }
 static bool wb_path(const Case& t) { return in_contract(t) && cv8_wblk(t) && !cv8_wbr(t); }
@@ -178,7 +186,8 @@ struct Tb {
       &T->m_axi_##port##_ARLEN, &T->m_axi_##port##_ARSIZE, &T->m_axi_##port##_ARBURST,          \
       &T->m_axi_##port##_ARID, &T->m_axi_##port##_ARADDR, &T->m_axi_##port##_RVALID,            \
       &T->m_axi_##port##_RREADY, &T->m_axi_##port##_RLAST, &T->m_axi_##port##_RRESP,            \
-      &T->m_axi_##port##_RID, &T->m_axi_##port##_RDATA, &mem, &tim, &rng}
+      &T->m_axi_##port##_RID, T->m_axi_##port##_RDATA.data(), &mem, &tim, &rng,             \
+      (int)sizeof(T->m_axi_##port##_RDATA)}
     rx = RD(gmem0, "gmem0");
     rw = RD(gmem1, "gmem1");
     rb = RD(gmem2, "gmem2");
@@ -186,9 +195,9 @@ struct Tb {
     wy = {"gmem3", &T->m_axi_gmem3_AWVALID, &T->m_axi_gmem3_AWREADY, &T->m_axi_gmem3_AWLEN,
           &T->m_axi_gmem3_AWSIZE, &T->m_axi_gmem3_AWBURST, &T->m_axi_gmem3_AWADDR,
           &T->m_axi_gmem3_WVALID, &T->m_axi_gmem3_WREADY, &T->m_axi_gmem3_WLAST,
-          &T->m_axi_gmem3_WSTRB, &T->m_axi_gmem3_WDATA, &T->m_axi_gmem3_BVALID,
+          &T->m_axi_gmem3_WSTRB, T->m_axi_gmem3_WDATA.data(), &T->m_axi_gmem3_BVALID,
           &T->m_axi_gmem3_BREADY, &T->m_axi_gmem3_BRESP, &T->m_axi_gmem3_BID,
-          &mem, &tim, &rng};
+          &mem, &tim, &rng, (int)sizeof(T->m_axi_gmem3_WDATA)};
     // the outstanding bursts the IP declares (cv8_pkg *_OUTS, package_ip.tcl;
     // fact rtl.axi_masters)
     rx.outs_limit = 16;  rw.outs_limit = 16;  rb.outs_limit = 2;  wy.outs_limit = 8;
@@ -523,6 +532,13 @@ static void place(Case& t, std::mt19937& rng) {
   };
   t.x  = next(words_of(std::max<uint64_t>(x_bytes(t), t.xv.size())) + 1);
   t.d  = next(words_of(std::max<uint64_t>(d_bytes(t), t.dv.size())) + 1);
+  // wider ports: half the time x and the δ plane on XB-byte boundaries, where
+  // the kernel streams a GEMV's x in XB-byte words (the regions' gaps are
+  // 64 KiB)
+  if (g_xb > 16 && rng() % 2) {
+    t.x = (t.x + g_xb - 1) & ~(uint64_t)(g_xb - 1);
+    t.d = (t.d + g_xb - 1) & ~(uint64_t)(g_xb - 1);
+  }
   t.wt = next(words_of(std::max<uint64_t>(w_bytes(t), t.wv.size())) + 1);
   t.b  = next(words_of(std::max<uint64_t>(b_bytes(t), t.bv.size())) + 1);
   t.y  = next(words_of(y_span(t)) + 1);
@@ -570,6 +586,11 @@ static Case random_case(std::mt19937& rng) {
       const uint32_t q = (t.kw == 3) ? 1 : 16 / t.kw;
       const uint32_t v = U(0, 9);
       t.ow = (v == 0) ? U(1, 70) : (v == 1) ? q * U(9, 20) : q * U(1, 8);
+      // wider ports: half the time rows of whole XB-byte words
+      if (g_xb > 16 && t.kw != 3 && U(0, 1) == 0) {
+        const uint32_t qx = g_xb / t.kw;
+        t.ow = (t.ow + qx - 1) / qx * qx;
+      }
       t.w  = t.kw * t.ow + ((U(0, 7) == 0) ? 16 * U(1, 2) : 0);
       t.h  = (v == 1) ? U(1, 3) : U(1, 20);
       t.oh = (U(0, 7) == 0) ? U(1, t.h) : t.h;
@@ -775,6 +796,7 @@ int main(int argc, char** argv) {
   }
 
   Tb tb(argc, argv);
+  g_xb = (uint32_t)tb.rx.nb;
   tb.rng.seed(seed);
   tb.max_cycles = max_cycles;
   tb.quiet = quiet;

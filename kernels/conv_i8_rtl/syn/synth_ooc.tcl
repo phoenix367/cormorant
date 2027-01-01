@@ -6,7 +6,11 @@
 # 8-bit ConvKernel (ConvKernel8) on the KV260 part, for utilisation and
 # timing reports.
 #
-#   vivado -mode batch -source syn/synth_ooc.tcl -tclargs <kernel dir> [period_ns] [part]
+#   vivado -mode batch -source syn/synth_ooc.tcl -tclargs <kernel dir> [period_ns] [part] [NAME=VALUE ...]
+#
+# NAME=VALUE sets a parameter of ConvKernel8 (the card's configuration: XB=64
+# NPIX=4 PBANK=1, doc/plans/CONV8_WIDE_PLAN.md); SLR=n places the kernel in
+# that SLR of a multi-SLR part (a pblock), as the card's block design does.
 #
 # Reports land in the current directory (make synth_conv_rtl ->
 # <build>/kernels/conv_rtl/synth/).
@@ -14,14 +18,24 @@
 set root   [file normalize [lindex $argv 0]]
 set period [expr {[llength $argv] > 1 ? [lindex $argv 1] : 3.333}]
 set part   [expr {[llength $argv] > 2 ? [lindex $argv 2] : "xck26-sfvc784-2LV-c"}]
+set gen    {}
+set slr    ""
+foreach a [lrange $argv 3 end] {
+    if {[regexp {^SLR=(\d+)$} $a -> n]} { set slr $n } else { lappend gen -generic $a }
+}
 
 source $root/syn/rtl_files.tcl
 read_verilog -sv $rtl_files
 
 synth_design -top ConvKernel8 -part $part -mode out_of_context \
-             -flatten_hierarchy rebuilt -directive PerformanceOptimized
+             -flatten_hierarchy rebuilt -directive PerformanceOptimized {*}$gen
 
 create_clock -name ap_clk -period $period [get_ports ap_clk]
+if {$slr ne ""} {
+    create_pblock pb_kernel
+    resize_pblock pb_kernel -add SLR$slr
+    add_cells_to_pblock pb_kernel -top
+}
 
 report_utilization -file utilization_synth.rpt
 report_utilization -hierarchical -hierarchical_depth 3 -file utilization_synth_hier.rpt

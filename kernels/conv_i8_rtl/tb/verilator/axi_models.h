@@ -9,14 +9,16 @@
 // Every model has drive() (set the DUT inputs for this cycle, from state) and
 // sample() (observe the handshakes that happen at the coming rising edge).
 // All slaves randomise their READY / VALID timing and read latency, and check
-// the DUT's side of the protocol (stable VALID payloads, INCR bursts of
-// 16-byte beats, no 4 KiB crossings, correct WLAST).
+// the DUT's side of the protocol (stable VALID payloads, INCR bursts of full
+// beats — 16 bytes, or the port's width nb: ConvKernel8's XB —, no 4 KiB
+// crossings, correct WLAST).
 // ---------------------------------------------------------------------------
 #pragma once
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <random>
@@ -75,7 +77,7 @@ struct Timing {
 };
 
 // ---------------------------------------------------------------------------
-// Read slave for one 128-bit port.
+// Read slave for one port of nb bytes.
 // ---------------------------------------------------------------------------
 struct AxiReadSlave {
   const char* name;
@@ -83,11 +85,12 @@ struct AxiReadSlave {
   CData *arvalid, *arready, *arlen, *arsize, *arburst, *arid;
   QData *araddr;
   CData *rvalid, *rready, *rlast, *rresp, *rid;
-  VlWide<4>* rdata;
+  WData* rdata;                 // the port's RDATA words
 
   Memory*      mem;
   Timing*      t;
   std::mt19937* rng;
+  int          nb = 16;         // bytes a beat
 
   struct Req { uint64_t addr; int beats; uint64_t ready_at; };
   std::deque<Req> q;
@@ -110,11 +113,11 @@ struct AxiReadSlave {
     *rid    = 0;
     if (rv) {
       const Req& r = q.front();
-      uint64_t a = r.addr + 16ull * beat;
-      for (int w = 0; w < 4; w++) {
+      uint64_t a = r.addr + (uint64_t)nb * beat;
+      for (int w = 0; w < nb / 4; w++) {
         uint32_t v = 0;
         for (int b = 0; b < 4; b++) v |= (uint32_t)mem->rd8(a + 4 * w + b) << (8 * b);
-        (*rdata)[w] = v;
+        rdata[w] = v;
       }
       *rlast = (beat == r.beats - 1);
     } else {
@@ -132,10 +135,10 @@ struct AxiReadSlave {
     if (*arvalid && *arready) {
       uint64_t a = *araddr;
       int beats = *arlen + 1;
-      if (*arsize != 4)  tb_fatal("%s: ARSIZE %d", name, *arsize);
+      if ((1 << *arsize) != nb) tb_fatal("%s: ARSIZE %d", name, *arsize);
       if (*arburst != 1) tb_fatal("%s: ARBURST %d", name, *arburst);
-      if (a & 15)        tb_fatal("%s: unaligned ARADDR %llx", name, (unsigned long long)a);
-      if ((a >> 12) != ((a + 16ull * beats - 1) >> 12))
+      if (a & (nb - 1))  tb_fatal("%s: unaligned ARADDR %llx", name, (unsigned long long)a);
+      if ((a >> 12) != ((a + (uint64_t)nb * beats - 1) >> 12))
         tb_fatal("%s: burst crosses 4 KiB: %llx + %d", name, (unsigned long long)a, beats);
       int lat = std::uniform_int_distribution<int>(t->lat_min, t->lat_max)(*rng);
       q.push_back({a, beats, g_cycle + (uint64_t)lat});
@@ -157,20 +160,21 @@ struct AxiReadSlave {
 };
 
 // ---------------------------------------------------------------------------
-// Write slave for the 128-bit C port.
+// Write slave for the y port (nb bytes a beat).
 // ---------------------------------------------------------------------------
 struct AxiWriteSlave {
   const char* name;
   CData *awvalid, *awready, *awlen, *awsize, *awburst;
   QData *awaddr;
   CData *wvalid, *wready, *wlast;
-  SData *wstrb;
-  VlWide<4>* wdata;
+  void*  wstrb;                  // the port's WSTRB: SData, IData or QData (nb bits)
+  WData* wdata;
   CData *bvalid, *bready, *bresp, *bid;
 
   Memory*       mem;
   Timing*       t;
   std::mt19937* rng;
+  int           nb = 16;         // bytes a beat
 
   struct Burst { uint64_t addr; int beats; };
   std::deque<Burst>    aw;
@@ -202,10 +206,10 @@ struct AxiWriteSlave {
     if (*awvalid && *awready) {
       uint64_t a = *awaddr;
       int beats = *awlen + 1;
-      if (*awsize != 4)  tb_fatal("%s: AWSIZE %d", name, *awsize);
+      if ((1 << *awsize) != nb) tb_fatal("%s: AWSIZE %d", name, *awsize);
       if (*awburst != 1) tb_fatal("%s: AWBURST %d", name, *awburst);
-      if (a & 15)        tb_fatal("%s: unaligned AWADDR %llx", name, (unsigned long long)a);
-      if ((a >> 12) != ((a + 16ull * beats - 1) >> 12))
+      if (a & (nb - 1))  tb_fatal("%s: unaligned AWADDR %llx", name, (unsigned long long)a);
+      if ((a >> 12) != ((a + (uint64_t)nb * beats - 1) >> 12))
         tb_fatal("%s: burst crosses 4 KiB", name);
       aw.push_back({a, beats});
       bursts_total++;
@@ -219,12 +223,13 @@ struct AxiWriteSlave {
     }
     if (*wvalid && *wready) {
       const Burst& bu = aw.front();
-      uint64_t a = bu.addr + 16ull * wbeat;
-      uint16_t s = *wstrb;
-      if (s != 0xFFFF) partial_beats++;
-      for (int i = 0; i < 16; i++) {
-        if (s & (1u << i)) {
-          uint8_t v = (uint8_t)((*wdata)[i / 4] >> (8 * (i % 4)));
+      uint64_t a = bu.addr + (uint64_t)nb * wbeat;
+      uint64_t s = 0;
+      std::memcpy(&s, wstrb, (size_t)nb / 8);
+      if (s != (nb == 64 ? ~0ull : (1ull << nb) - 1)) partial_beats++;
+      for (int i = 0; i < nb; i++) {
+        if (s & (1ull << i)) {
+          uint8_t v = (uint8_t)(wdata[i / 4] >> (8 * (i % 4)));
           mem->wr8(a + i, v);
           mem->mark(a + i);
         }

@@ -60,7 +60,11 @@ bitstream `88c703d97c53`).
 
 ```bash
 make TestConvI8Rtl            # Verilator testbench (build/kernels/conv_i8_rtl/vl/Vtb)
+make TestConvI8RtlWide        # the same of the wide configuration C8_RTL_WIDE (vlw/Vtb,
+                              # default -GXB=64 -GNPIX=4 -GPBANK=1 -GCBAL=1: the BCU-1525's,
+                              # see Configurations)
 ctest -R ConvI8               # TestConvI8Rtl: 86 fixtures + 200 random jobs (~30 s);
+                              # TestConvI8RtlWide: the same jobs, the wide configuration;
                               # ConvI8RtlFixtures: the fixtures are int8_spec's;
                               # ConvI8RtlDsp: cv8_mac_chain against Vivado's DSP48E2 model;
                               # ConvI8RtlDriver: the driver's register table vs the RTL
@@ -240,6 +244,59 @@ image x) a blocked A is a weight blocked like an activation.
   - its value: `int8_spec.matmul_ablk(A, e_A, d_A, B, f_w)` then `requant` at each
     column's g − f_out — the kernel's accumulator is that one's times 2^(7 − δ_j).
 
+## Configurations
+
+Four parameters of `ConvKernel8` (and `cv8_core`), [CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md):
+
+| Parameter | Meaning | KV260 (default) | BCU-1525 |
+|---|---|---|---|
+| `XB` | bytes a beat on gmem0, gmem1 and gmem3 (16, 32 or 64; gmem2 stays 16) | 16 | 64 |
+| `NPIX` | output pixels a grid instant (a power of two, 2 to `XB / 4`) | 2 | 4 |
+| `PBANK` | an accumulator bank per pixel (1) or one shared bank (0) | 0 | 1 |
+| `CBAL` | chunks of equal height (1) or the largest first (0) | 0 | 1 |
+
+`NV = XB / 16` follows from `XB`: the weight loaders and the engine's fill streams.
+
+- **`NPIX`.**  The grid is `NPIX` pixels × 16 output channels × 32 lanes (`NPIX · 512`
+  MAC a cycle; `NPIX · 288` DSPs).  A sweep's pixels go in groups of `NPIX` (its
+  `grp_base` / `n_grps`; an ow-tile of at least `NPIX` pixels is a multiple of it); the
+  line buffer has a copy per pixel; the x stream's beat is `NPIX` columns of one
+  16-byte part of a word (`NPIX · kw ≤ 16`).
+- **`PBANK`.**  With one bank (0) the engine seeds pixel x at window position x and
+  stores it x cycles after pixel 0, so a window is at least `NPIX` instants: 1 × 1 convs
+  and kw 1 GEMVs take `NPIX` instants a tap.  With a bank per pixel (1) each pixel has
+  its own pair of accumulator buffers (`NPIX` × the UltraRAMs): every pixel seeds at the
+  window's first instant and all store in the same cycle, so a window is `n_pos`
+  instants (twice that for unpaired int16 weights).  The words keep their addresses
+  (column c's in bank c mod `NPIX`: a sweep's pixel groups start at multiples of
+  `NPIX`); the drain follows the column of each pixel it reads (`d_bank`).  A window of
+  one instant reads the replay file the cycle its beat is written: the engine takes it
+  from the write.
+- **`XB`.**  The registers, the DDR layouts and the 16-byte alignment contract do not
+  change.
+  - **x (gmem0):** the x loader reads `XB`-byte beats.  The x stream reads `XB`-byte
+    words where x, its rows (`in_w`) and a blocked x's δ plane are on `XB`-byte
+    boundaries, and at `XB` > 16 takes up to one m-group (4 m-tiles, where `XB` 16 takes
+    one, or two with int8 weights and kw > 1); otherwise the line buffer reads the job.
+    A line buffer run is the beats that cover it, its first column at the run's byte
+    offset in the first beat (`h_shift`, `LXB` bits); the emitter's position is {beat,
+    16-byte part, byte}.
+  - **Weights (gmem1):** `NV` weight loaders, each with a fill stream in the engine.
+    Output channel m1 is loader (m1 / 2) mod `NV`'s (paired int16 weights: m1 mod `NV`),
+    so weight-cache column c is written by fill stream (c / 2) mod `NV` alone; a slab is
+    filled when every stream is done.  `cv8_rdn` puts the loaders' 16-byte-word bursts
+    (the covering beats) and the x stream's odd-channel beats on one AR channel, round
+    robin, and hands each loader its words from a FIFO of 32 beats, one a cycle: the
+    loaders together take a beat a cycle.
+  - **y (gmem3):** the drain reads `min(NPIX, XB / 16)` pixels a cycle (with `PBANK`;
+    one without), its transposer has `XB` byte banks and its emitter hands the y writer
+    `XB`-byte words, which it writes with byte strobes on the run's lanes.
+- **`CBAL`.**  A job whose output rows take several chunks and whose output channels take
+  more than one m-group splits them into chunks of equal height, `ceil(out_h /
+  ceil(out_h / per))` rows (`per` the largest chunk the accumulators hold; two divisions,
+  state `T_BAL`).  Otherwise the last chunk is the remainder; the other m-groups then
+  re-read x for a short chunk at the full chunk's cost.
+
 ## Architecture
 
 The int16 kernel's structure ([CONV_RTL_KERNEL](CONV_RTL_KERNEL.md) §2), with these
@@ -299,7 +356,8 @@ differences:
     that order).  Tile 0 takes the tap's patch beat at 2p and pops it at 2p + 1; the
     replay file is written at both, so tiles 1..G−1 read it as before.  The high instant
     ORs 8 into the pixels' codes (an int8 x's code is ≤ 7) at I + 3.  Pixel 1 still seeds
-    at position 1, and the window's sums are stored once: no accumulator round trip.
+    at position 1 (`PBANK`: every pixel at 0), and the window's sums are stored once: no
+    accumulator round trip.
   - **Blocked weights:** the fill writes a cache word's codes beside its lanes, chain A's
     from the first tile's vector (kept in the holding buffer), chain B's from the
     second's (a lone tile: 0); they are 6 bits in the last group's RAM of the column
@@ -314,7 +372,9 @@ differences:
     B's accumulating DSPs at E + 17, chain A's at E + 18.
   - Seeds are the sign-extended bias or the stored sums, read 19 cycles after the issue
     from the control delay line so that they reach chain B's accumulating DSPs' C ports
-    at E + 19.  The accumulator buffers are 640 bits (16 × 40) a word.
+    at E + 19.  The accumulator buffers are 640 bits (16 × 40) a word; with `PBANK` a
+    pair per pixel, read at once (each pixel's word on its own C ports) and written in
+    the same cycle.
 - **MAC chain (`cv8_mac_chain`): the packed pair,** two chains of it per pixel and
   output pair since §11.10 step 2 ([32 input lanes](#32-input-lanes)).
   - 16 DSPs a chain: the patch lane on B, `w0` on A and `w1 · 2^19` on D, the pre-adder's
@@ -435,6 +495,8 @@ from the job's registers:
   kw > 1.  Where a beat serves more instants (more m-tiles, unpaired int16 weights) the
   line buffer keeps up, and the weight slabs would share gmem1 with x for nothing
   (measured: up to 0.7 % slower).  Any other job runs as before, cycle for cycle.
+  With ports of `XB` > 16 (Configurations) it takes up to one m-group: the line buffer's
+  column a cycle is below a wider grid's `NPIX` pixels.
 - **The ow-tile** is the output row, or 256 bytes of the input row (64 / 128 / 256 pixels
   at kw 4 / 2 / 1); `owpt` is 9 bits.
 - **The ring:** the row buffer's 17 banks of 32 words, one ring.  A sweep's rows are one
@@ -1033,8 +1095,9 @@ accumulators take 2 more URAM.
 
 `kernels/conv_i8_rtl/`:
 - `rtl/`: `cv8_pkg`, `cv8_core`, `cv8_ctrl_s_axi`, `cv8_xload`, `cv8_patch`, `cv8_wload`,
-  `cv8_bias`, `cv8_engine`, `cv8_mac_chain`, `cv8_drain`, `cv8_ywriter`, `cv8_fifo`,
-  `cv8_lutram`, `cv8_div`, and `ConvKernel8.v`, generated by
+  `cv8_bias`, `cv8_engine`, `cv8_mac_chain`, `cv8_drain`, `cv8_ywriter`, `cv8_rdn`
+  (gmem1's router, `XB` > 16), `cv8_fifo`, `cv8_lutram`, `cv8_div`, and
+  `ConvKernel8.v`, generated by
   `scripts/gen_top_wrapper.py`.
 - `tb/verilator/`: `tb_main.cpp`, `cv8_ref.h`, `axi_models.h`, `dsp_check.{sv,cpp}`.
 - `scripts/`: `gen_fixtures.py`, `gen_driver.py`, `gen_top_wrapper.py`, `vl_unisim.py`,
@@ -1053,7 +1116,13 @@ accumulators take 2 more URAM.
 - **The transposer:** the fill's and the emitter's bank formulas must change together,
   with the emitter's rotation `off − e` (off = m1 for int8, 2 (m1 mod 8) for int16).
 - **The x loader:** a δ run is the row's last run (`i_c = TIC`), counted with the row's
-  words.
+  words.  A run's beats, the emitter's positions and the 4 KiB split are in `XB`-byte
+  beats (`h_shift` holds the first column's byte in the first beat).
+- **The fill streams (`NV` > 1):** the loader's channel order (`cv8_wload`'s `own0` and
+  steps: from 2K, steps of 1 and 2NV − 1 alternately; paired from K, steps of NV) and the engine's
+  column ownership (`g_wc`: column m's stream (m / 2) mod `NV`; stream k's channel walk)
+  change together.  A stream with no channel in the slab's last m-tile finishes at its
+  start.
 - **int16 weights:** the fill's cache position and the issue's are both the window
   index `2p + plane` (the high plane even); a tap's patch beat is popped at its odd
   instant only, and the replay file is written at both instants; the high flag joins the
@@ -1063,8 +1132,9 @@ accumulators take 2 more URAM.
   low plane to column 2 m1, at position p; the high field's one-hot is `sh` shifted by 8
   (an int8 x's code is at most 7); `cv8_bias`'s bias lane 2m, the write-back's combine
   into lane 2m and the drain's read of lane 2m change together.
-- **The x stream:** the pixel pair's columns lie in one word (2·kw divides 16 and every
-  run starts on a word: `in_w` a multiple of 16, x and d word addresses).  The emitter
+- **The x stream:** the pixel group's columns lie in one 16-byte part of a word (`NPIX`·kw
+  divides 16 and every run starts on a word: `in_w` a multiple of `XB`, x and d on
+  `XB`-byte boundaries — `cv8_core`'s rule and the testbench's `xs_path` change together).  The emitter
   reads word f only once f is below the readable count (every beat of its piece written
   on both ports: the per-port counts take a beat the cycle after its write); a word is
   free once a later word's beat is taken into stage A, or the sweep's last.  A piece is

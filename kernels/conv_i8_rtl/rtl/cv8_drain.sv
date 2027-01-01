@@ -6,21 +6,23 @@
 // while the engine computes the next chunk in the other accumulator buffer.
 //
 // Per (m-tile, 256-pixel segment): the fill reads the segment's accumulator
-// words (one per pixel, TM channels of 40 bits), requantizes them eight
-// channels a cycle — rne by each channel's shift, saturated to int8 or int16
-// (int8_spec.requant; the bias is already in the accumulator: the engine
-// seeded it) — so a tile with more than 8 valid channels takes two cycles per
-// pixel, and scatters the bytes into one of two transposer buffers; the
-// emitter reads the other buffer as runs of 16 consecutive bytes of one
-// channel (16 int8 or 8 int16 pixels), one output word per cycle, rotated
-// onto the run's byte alignment in y, and hands the writer one run per
-// (channel, segment).
+// words (one per pixel, TM channels of 40 bits) — a group of up to RP
+// consecutive pixels of one output row a read (RP = 1; with a bank per pixel,
+// PBANK, min(NPIX, XB / 16): the pixels' words are in distinct banks) —,
+// requantizes them eight channels of each pixel a cycle — rne by each
+// channel's shift, saturated to int8 or int16 (int8_spec.requant; the bias is
+// already in the accumulator: the engine seeded it) — so a tile with more than
+// 8 valid channels takes two cycles per group, and scatters the bytes into one
+// of two transposer buffers; the emitter reads the other buffer as runs of NB
+// = XB consecutive bytes of one channel (NB int8 or NB / 2 int16 pixels), one
+// output word per cycle, rotated onto the run's byte alignment in y, and hands
+// the writer one run per (channel, segment).
 //
-// The transposer: 16 byte banks at {buffer, channel m1, word}.  Byte b of
-// channel m1's run lives in bank (m1 + b) mod 16 (int8) or
-// (2 (m1 mod 8) + b) mod 16 (int16), at word b / 16 — the fill's eight
-// channels of a pixel and the emitter's 16 bytes are each spread over the
-// 16 banks.
+// The transposer: NB byte banks at {buffer, channel m1, word}.  Byte b of
+// channel m1's run lives in bank (RP m1 + b) mod NB (int8) or
+// (2 RP (m1 mod 8) + b) mod NB (int16), at word b / NB — the fill's eight
+// channels of RP pixels and the emitter's NB bytes are each spread over the
+// NB banks.
 //
 // Blocked along pixels (j.yblk; INT8_PLAN §10.3 step 2): every 32 pixels of a
 // channel share a shift d (int8_spec.requant_blocked: the largest d in [0, 7]
@@ -49,6 +51,11 @@
 // ---------------------------------------------------------------------------
 module cv8_drain
   import cv8_pkg::*;
+#(
+  parameter int NPIX  = 2,                 // the engine's pixels per instant
+  parameter bit PBANK = 1'b0,              // its accumulators: a bank per pixel (E1)
+  parameter int XB    = 16                 // bytes an output word (gmem3's beat)
+)
 (
   input  logic          clk,
   input  logic          rst,
@@ -60,8 +67,8 @@ module cv8_drain
 
   output logic          d_ren,             // accumulator reads (latency 3)
   output logic          d_par,
-  output logic [11:0]   d_addr,
-  input  logic [TM*ACW-1:0] d_rdata,
+  output logic [(PBANK ? NPIX : 1)-1:0][11:0] d_addr,         // per accumulator bank
+  input  logic [(PBANK ? NPIX : 1)-1:0][TM*ACW-1:0] d_rdata,  // three cycles later
   output logic          d_free,            // the chunk's buffer is read to the end
   output logic          d_free_par,
 
@@ -73,14 +80,25 @@ module cv8_drain
   output logic [31:0]   run_e,             // byte offset in y
   output logic [9:0]    run_len,           // bytes, 1 .. 2 DSEG
   output logic          run_dl,            // a δ run (the dy plane)
-  output logic          yw_valid,          // its words, ceil(len / 16) of them
+  output logic          yw_valid,          // its words, ceil(len / XB) of them
   input  logic          yw_ready,
-  output logic [BW-1:0] yw_data,
+  output logic [8*XB-1:0] yw_data,
 
   output logic          idle
 );
-  localparam int NB = EB;                  // transposer banks (bytes)
-  localparam int TW = 2 * DSEG / EB;       // words per (channel, segment) at int16: 32
+  localparam int NB  = XB;                 // transposer banks (bytes): the output word
+  localparam int LNB = $clog2(NB);
+  localparam int TW  = 2 * DSEG / NB;      // words per (channel, segment) at int16: 32 at NB 16
+  localparam int LTW = $clog2(TW);
+  localparam int NBK = PBANK ? NPIX : 1;   // the engine's accumulator banks
+  localparam int RP  = !PBANK ? 1 : (NPIX < XB / 16) ? NPIX : XB / 16;   // pixels a read
+  localparam int LPX = $clog2(NPIX);
+  localparam int LMX = $clog2(NPIX + 1);   // an index 0 .. NPIX
+  localparam int LRP = $clog2(RP);        // 0 .. 2
+  localparam int LPM = 8 - LNB;            // a pm lane's word bits (pixels / NB of a segment)
+  if (NB != 16 && NB != 32 && NB != 64 || 16 * RP > NB) begin : g_nb_check
+    $error("cv8_drain: XB = %0d: 16, 32 or 64, at least 16 bytes a read pixel", XB);
+  end
 
   // ---- segment descriptors between the fill and the emitter ----------------------
   typedef struct packed {
@@ -145,15 +163,26 @@ module cv8_drain
     return CHB'(j.out_ch) - CHB'({t, 4'b0});
   endfunction
 
-  // one accumulator read per pixel, every cycle (mv <= 8) or every other; a
+  // one accumulator read per group of f_g pixels (1; with RP > 1 up to RP, to
+  // the row's and the segment's end), every cycle (mv <= 8) or every other; a
   // channel-blocked y's scan only into a free pm bank
+  logic [3:0]  f_g;
+  logic [2:0]  f_c0;                       // the group's first column mod NPIX (PBANK)
+  logic [11:0] mtx [NPIX + 1];             // k * m_tiles: the word of pixel k of the group
+  always_comb for (int k = 0; k <= NPIX; k++) mtx[k] = 12'(k * 32'(j.m_tiles));
   assign f_issue = f_act && (f_p != f_len) && !full[f_buf] && !f_half && (f_wait == '0) &&
                    !(jyc && !f_pass && pm_busy[f_pmb]);
   assign d_ren   = f_issue;
   assign d_par   = f_par;
-  assign d_addr  = f_word;
+  if (PBANK) begin : g_baddr
+    // bank b holds column f_c0 + ((b - f_c0) mod NPIX): the group's pixel (b - f_c0) mod NPIX
+    always_comb
+      for (int b = 0; b < NPIX; b++) d_addr[b] = f_word + mtx[LMX'(LPX'(32'(b) - 32'(f_c0)))];
+  end else begin : g_addr1
+    assign d_addr[0] = f_word;
+  end
 
-  assign f_seg_last_rd   = f_issue && (f_p + 9'd1 == f_len);      // any phase
+  assign f_seg_last_rd   = f_issue && (f_p + 9'(f_g) == f_len);   // any phase
   assign f_out_last_rd   = f_seg_last_rd && f_pass;               // an output pass
   assign f_last_ph       = f_pass && ({1'b0, f_k} + 2'd1 == f_gn); // the segment's last phase
   assign f_chunk_last_rd = f_seg_last_rd && f_last_ph && ({1'b0, f_gt} + {6'b0, f_gn} >= {1'b0, j.m_tiles}) &&
@@ -199,8 +228,8 @@ module cv8_drain
       end else begin
         if (f_wait != '0) f_wait <= f_wait - 4'd1;
         if (f_issue) begin
-          f_p    <= f_p + 9'd1;
-          f_word <= f_word + {5'b0, j.m_tiles};
+          f_p    <= f_p + 9'(f_g);
+          f_word <= f_word + mtx[LMX'(f_g)];
           f_half <= f_two;
         end else if (f_half) begin
           f_half <= 1'b0;
@@ -268,6 +297,50 @@ module cv8_drain
     end
   end
 
+  // PBANK: the column of pixel f_p (the run is coh rows of out_w pixels), and
+  // of the segment's first; the engine stored column c's words in bank c mod
+  // NPIX.  The same transitions as f_word's above.  A group ends at the row's
+  // end (its columns consecutive: distinct banks), at the segment's and at a
+  // blocked y's 32-pixel block's (one block shift a group).
+  if (PBANK) begin : g_col
+    logic [12:0] f_col, f_scol, f_coln, f_rrem;
+    logic [8:0]  f_srem;
+    assign f_rrem = j.out_w[12:0] - f_col;
+    assign f_srem = f_len - f_p;
+    logic [5:0]  f_brem;                   // pixels to the 32-pixel block's end (a blocked y)
+    assign f_brem = 6'd32 - {1'b0, f_p[4:0]};
+    always_comb begin
+      f_g = 4'(RP);
+      if (f_rrem < 13'(RP) && 4'(f_rrem) < f_g) f_g = 4'(f_rrem);
+      if (f_srem < 9'(RP) && 4'(f_srem) < f_g) f_g = 4'(f_srem);
+      if (jyb && f_brem < 6'(RP) && 4'(f_brem) < f_g) f_g = 4'(f_brem);
+    end
+    assign f_c0   = 3'(f_col[LPX-1:0]);
+    assign f_coln = (f_col + 13'(f_g) == j.out_w[12:0]) ? '0 : f_col + 13'(f_g);
+    always_ff @(posedge clk) begin
+      if (!f_act) begin
+        f_col  <= '0;
+        f_scol <= '0;
+      end else begin
+        if (f_issue) f_col <= f_coln;
+        if (f_seg_last_rd) begin
+          if (({1'b0, f_k} + 2'd1 != f_gn) || !f_pass) begin
+            f_col <= f_scol;                 // the segment again: the next tile or pass
+          end else if (f_seg0 + 13'(DSEG) < f_runlen) begin
+            f_col  <= f_coln;                // the next segment
+            f_scol <= f_coln;
+          end else begin
+            f_col  <= '0;                    // the next group of tiles
+            f_scol <= '0;
+          end
+        end
+      end
+    end
+  end else begin : g_col1
+    assign f_g  = 4'd1;
+    assign f_c0 = 3'd0;
+  end
+
   logic [3:0] f_chunk_last_rd_d;
   logic [3:0] f_par_d;
   assign d_free     = f_chunk_last_rd_d[3];
@@ -292,7 +365,9 @@ module cv8_drain
     logic [31:0] dyo;
     logic        two;
     logic        buf_i;
-    logic [8:0]  p;
+    logic [8:0]  p;                        // the group's first pixel
+    logic [3:0]  g;                        // its pixels
+    logic [2:0]  c0;                       // the bank of its first (PBANK)
     logic        seg_last;
     logic [4:0]  mv;
     logic [8:0]  len;
@@ -300,7 +375,7 @@ module cv8_drain
   } fr_t;
   fr_t fr0, fr_d [1:4];
   assign fr0 = '{v: f_issue, pass: f_pass, k: f_k, pmb: f_pmb, dl: jyc && f_last_ph,
-                 dyo: f_dyb + {19'b0, f_seg0}, two: f_two, buf_i: f_buf, p: f_p,
+                 dyo: f_dyb + {19'b0, f_seg0}, two: f_two, buf_i: f_buf, p: f_p, g: f_g, c0: f_c0,
                  seg_last: f_seg_last_rd, mv: f_mv, len: f_len,
                  e0: f_mbase + (f_k ? j.y_cs16 : 32'd0) + {19'b0, f_seg0}};
   (* shreg_extract = "no" *) logic [TM*6-1:0] sh_d [2:4];
@@ -316,27 +391,35 @@ module cv8_drain
     sh_d[4] <= sh_d[3];
   end
 
-  logic [TM*ACW-1:0] d_rq, d_hold;
+  // pixel r of a group: its word from bank (c0 + r) mod NPIX (PBANK; else the one)
+  logic [RP-1:0][TM*ACW-1:0] d_rq, d_hold;
   logic [TM*6-1:0]   sh_hold;
   fr_t               fr_hold;
-  logic              hi_pend;              // the held word's channels 8-15 are next
+  logic              hi_pend;              // the held words' channels 8-15 are next
   // a blocked y's block shifts of the request: looked up at stage 3, so the
-  // requantizer takes them from a register (bd4: channels 0-7 and 8-15)
-  logic [TM-1:0][2:0] bd4, bd_hold;
-  logic [2:0]         pmd3;                // a channel-blocked y: the pixel's d (pm, below)
+  // requantizer takes them from a register (bd4: channels 0-7 and 8-15; a
+  // group's pixels share the block, a channel-blocked y's have their own d)
+  logic [RP-1:0][TM-1:0][2:0] bd4, bd_hold;
+  logic [RP-1:0][2:0]         pmd3;        // a channel-blocked y: the pixels' d (pm, below)
   always_ff @(posedge clk) begin
-    for (int m = 0; m < TM; m++) bd4[m] <= jyc ? pmd3 : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
+    for (int r = 0; r < RP; r++)
+      for (int m = 0; m < TM; m++) bd4[r][m] <= jyc ? pmd3[r] : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
     if (fr_d[4].v) bd_hold <= bd4;
   end
-  // d_hold's enable: fr_d[4].v, a copy per two channels (it reaches TM x ACW
-  // flip-flops; INT8_PLAN §11.12)
-  (* keep = "true" *) logic hv [TM / 2];
+  // d_hold's enable: fr_d[4].v, a copy per two channels of a pixel (it reaches
+  // TM x ACW flip-flops; INT8_PLAN §11.12)
+  (* keep = "true" *) logic hv [RP][TM / 2];
   always_ff @(posedge clk)
-    for (int k = 0; k < TM / 2; k++) hv[k] <= !rst && fr_d[3].v;
+    for (int r = 0; r < RP; r++)
+      for (int k = 0; k < TM / 2; k++) hv[r][k] <= !rst && fr_d[3].v;
   always_ff @(posedge clk) begin
-    for (int m = 0; m < TM; m++) begin
-      d_rq[m * ACW +: ACW] <= (jpr && m < TM / 2) ? d_rdata[2 * m * ACW +: ACW] : d_rdata[m * ACW +: ACW];
-      if (hv[m / 2]) d_hold[m * ACW +: ACW] <= d_rq[m * ACW +: ACW];
+    for (int r = 0; r < RP; r++) begin
+      logic [TM*ACW-1:0] w;
+      w = d_rdata[(32'(fr_d[3].c0) + r) % NBK];
+      for (int m = 0; m < TM; m++) begin
+        d_rq[r][m * ACW +: ACW] <= (jpr && m < TM / 2) ? w[2 * m * ACW +: ACW] : w[m * ACW +: ACW];
+        if (hv[r][m / 2]) d_hold[r][m * ACW +: ACW] <= d_rq[r][m * ACW +: ACW];
+      end
     end
     if (fr_d[4].v) begin
       sh_hold <= sh_d[4];
@@ -356,35 +439,40 @@ module cv8_drain
     logic [31:0] dyo;
     logic        h;
     logic        buf_i;
-    logic [8:0]  p;
+    logic [8:0]  p;                        // the group's first pixel
+    logic [3:0]  g;                        // its pixels
     logic        last;                     // the segment's last group
     logic [4:0]  mv;
     logic [8:0]  len;
     logic [31:0] e0;
   } grp_t;
   grp_t g5;
-  logic [7:0][ACW-1:0] ga5;
-  logic [7:0][5:0]     gs5;
-  logic [7:0][2:0]     bd5;                // output pass of a blocked y: the block's d, per lane
+  logic [RP-1:0][7:0][ACW-1:0] ga5;
+  logic [7:0][5:0]             gs5;
+  logic [RP-1:0][7:0][2:0]     bd5;        // output pass of a blocked y: the block's d, per lane
   always_comb begin
     if (hi_pend) begin
       g5 = '{v: 1'b1, pass: fr_hold.pass, k: fr_hold.k, pmb: fr_hold.pmb, dl: fr_hold.dl, dyo: fr_hold.dyo,
-             h: 1'b1, buf_i: fr_hold.buf_i, p: fr_hold.p, last: fr_hold.seg_last,
+             h: 1'b1, buf_i: fr_hold.buf_i, p: fr_hold.p, g: fr_hold.g, last: fr_hold.seg_last,
              mv: fr_hold.mv, len: fr_hold.len, e0: fr_hold.e0};
       for (int c = 0; c < 8; c++) begin
-        ga5[c] = d_hold[(8 + c) * ACW +: ACW];
         gs5[c] = sh_hold[(8 + c) * 6 +: 6];
-        bd5[c] = bd_hold[8 + c];
+        for (int r = 0; r < RP; r++) begin
+          ga5[r][c] = d_hold[r][(8 + c) * ACW +: ACW];
+          bd5[r][c] = bd_hold[r][8 + c];
+        end
       end
     end else begin
       g5 = '{v: fr_d[4].v, pass: fr_d[4].pass, k: fr_d[4].k, pmb: fr_d[4].pmb, dl: fr_d[4].dl,
-             dyo: fr_d[4].dyo, h: 1'b0, buf_i: fr_d[4].buf_i, p: fr_d[4].p,
+             dyo: fr_d[4].dyo, h: 1'b0, buf_i: fr_d[4].buf_i, p: fr_d[4].p, g: fr_d[4].g,
              last: fr_d[4].seg_last && !fr_d[4].two, mv: fr_d[4].mv, len: fr_d[4].len,
              e0: fr_d[4].e0};
       for (int c = 0; c < 8; c++) begin
-        ga5[c] = d_rq[c * ACW +: ACW];
         gs5[c] = sh_d[4][c * 6 +: 6];
-        bd5[c] = bd4[c];
+        for (int r = 0; r < RP; r++) begin
+          ga5[r][c] = d_rq[r][c * ACW +: ACW];
+          bd5[r][c] = bd4[r][c];
+        end
       end
     end
   end
@@ -403,17 +491,18 @@ module cv8_drain
   //       increment past the top saturates to it); the scan's fits from u and
   //       10-bit windows of q
   localparam int QW = ACW + 2;
-  grp_t                gp, g6, g7, g8, g9;
-  logic [7:0][QW-1:0]  ap, a6, a7;
-  logic [7:0][6:0]     tz6;                // a's trailing zeros (QW: a = 0)
-  logic [7:0]          gd6, gd7, gd8, st7, st8;   // the guard and sticky bits
-  logic [7:0][15:0]    q8;                 // q's low 16 bits
-  logic [7:0][6:0]     u8;                 // L(b) + s
-  logic [7:0]          sg8;                // q's sign
-  logic [7:0][5:0]     sp;
-  logic [7:0][5:0]     s6, s7;
-  logic [7:0][15:0]    o9;                 // int16, or int8 in the low byte
-  logic [7:0][6:0]     fm9;                // scan pass: bit d - 1 = the element fits at d (1 .. 7)
+  // (RP pixels of eight lanes each)
+  grp_t                        gp, g6, g7, g8, g9;
+  logic [RP-1:0][7:0][QW-1:0]  ap, a6, a7;
+  logic [RP-1:0][7:0][6:0]     tz6;        // a's trailing zeros (QW: a = 0)
+  logic [RP-1:0][7:0]          gd6, gd7, gd8, st7, st8;   // the guard and sticky bits
+  logic [RP-1:0][7:0][15:0]    q8;         // q's low 16 bits
+  logic [RP-1:0][7:0][6:0]     u8;         // L(b) + s
+  logic [RP-1:0][7:0]          sg8;        // q's sign
+  logic [RP-1:0][7:0][5:0]     sp;
+  logic [RP-1:0][7:0][5:0]     s6, s7;
+  logic [RP-1:0][7:0][15:0]    o9;         // int16, or int8 in the low byte
+  logic [RP-1:0][7:0][6:0]     fm9;        // scan pass: bit d - 1 = the element fits at d (1 .. 7)
 
   // the trailing zeros of a QW-bit value (QW for 0)
   function automatic logic [6:0] tz_count(input logic [QW-1:0] b);
@@ -438,56 +527,58 @@ module cv8_drain
     end else begin
       gp.v <= g5.v; g6.v <= gp.v; g7.v <= g6.v; g8.v <= g7.v; g9.v <= g8.v;
     end
-    {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0} <=
-      {g5.pass, g5.k, g5.pmb, g5.dl, g5.dyo, g5.h, g5.buf_i, g5.p, g5.last, g5.mv, g5.len, g5.e0};
-    {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0} <=
-      {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.last, gp.mv, gp.len, gp.e0};
-    {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0} <=
-      {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.last, g6.mv, g6.len, g6.e0};
-    {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0} <=
-      {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.last, g7.mv, g7.len, g7.e0};
-    {g9.pass, g9.k, g9.pmb, g9.dl, g9.dyo, g9.h, g9.buf_i, g9.p, g9.last, g9.mv, g9.len, g9.e0} <=
-      {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.last, g8.mv, g8.len, g8.e0};
-    for (int c = 0; c < 8; c++) begin
-      logic [5:0] sc;
-      // RP — the scan: the floor shift s - 8; blocked output: s - d; else s
-      sc      = !g5.pass ? ((gs5[c] < 6'd8) ? 6'd0 : gs5[c] - 6'd8)
-              : (jyb || jyc) ? gs5[c] - {3'b0, bd5[c]} : gs5[c];
-      sp[c]   <= (sc > 6'd40) ? 6'd40 : sc;
-      ap[c]   <= QW'(signed'(ga5[c]));
-      // R0
-      a6[c]   <= ap[c];
-      s6[c]   <= sp[c];
-      gd6[c]  <= (sp[c] != 6'd0) && gp.pass && ap[c][sp[c] - 6'd1];
-      tz6[c]  <= tz_count(ap[c]);
-      // R1
-      a7[c]   <= a6[c];
-      s7[c]   <= s6[c];
-      gd7[c]  <= gd6[c];
-      st7[c]  <= (s6[c] > 6'd1) && (tz6[c] < 7'(s6[c] - 6'd1));
-      // R2
-      q8[c]   <= 16'(signed'(a7[c]) >>> s7[c]);
-      u8[c]   <= lsb_count(a7[c]) + {1'b0, s7[c]};
-      sg8[c]  <= a7[c][QW-1];
-      gd8[c]  <= gd7[c];
-      st8[c]  <= st7[c];
-      begin
-        logic signed [9:0] x;
-        logic              r;
-        // the round bit; q (floor) fits int16 / int8: its bits QW-1 .. 15 / 7 all
-        // equal — then q + r, the top + 1 saturating to the top
-        r = gd8[c] && (st8[c] || q8[c][0]);
-        if (jy16) o9[c] <= (u8[c] < 7'(QW - 15)) ? (sg8[c] ? 16'h8000 : 16'h7FFF)
-                         : (q8[c] == 16'h7FFF) ? 16'h7FFF : q8[c] + 16'(r);
-        else      o9[c] <= {8'h00, (u8[c] < 7'(QW - 7)) ? (sg8[c] ? 8'h80 : 8'h7F)
-                         : (q8[c][7:0] == 8'h7F) ? 8'h7F : q8[c][7:0] + 8'(r)};
-        // the scan: t = floor(acc / 2^(s - 8)) fits at d when
-        // -257 * 2^(7 - d) <= t <= 255 * 2^(7 - d) - 1 (rne at s - d into int8), i.e.
-        // t >>> k in [-257, 254] (k = 7 - d): its bits above 9 all equal (t's from
-        // 9 + k up) and its low 10 bits in range
-        for (int d = 1; d < 8; d++) begin
-          x = signed'(q8[c][(16 - d) -: 10]);
-          fm9[c][d - 1] <= (u8[c] >= 7'(QW - 16 + d)) && (x >= -10'sd257) && (x <= 10'sd254);
+    {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.g, gp.last, gp.mv, gp.len, gp.e0} <=
+      {g5.pass, g5.k, g5.pmb, g5.dl, g5.dyo, g5.h, g5.buf_i, g5.p, g5.g, g5.last, g5.mv, g5.len, g5.e0};
+    {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.g, g6.last, g6.mv, g6.len, g6.e0} <=
+      {gp.pass, gp.k, gp.pmb, gp.dl, gp.dyo, gp.h, gp.buf_i, gp.p, gp.g, gp.last, gp.mv, gp.len, gp.e0};
+    {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.g, g7.last, g7.mv, g7.len, g7.e0} <=
+      {g6.pass, g6.k, g6.pmb, g6.dl, g6.dyo, g6.h, g6.buf_i, g6.p, g6.g, g6.last, g6.mv, g6.len, g6.e0};
+    {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.g, g8.last, g8.mv, g8.len, g8.e0} <=
+      {g7.pass, g7.k, g7.pmb, g7.dl, g7.dyo, g7.h, g7.buf_i, g7.p, g7.g, g7.last, g7.mv, g7.len, g7.e0};
+    {g9.pass, g9.k, g9.pmb, g9.dl, g9.dyo, g9.h, g9.buf_i, g9.p, g9.g, g9.last, g9.mv, g9.len, g9.e0} <=
+      {g8.pass, g8.k, g8.pmb, g8.dl, g8.dyo, g8.h, g8.buf_i, g8.p, g8.g, g8.last, g8.mv, g8.len, g8.e0};
+    for (int r = 0; r < RP; r++) begin
+      for (int c = 0; c < 8; c++) begin
+        logic [5:0] sc;
+        // RP — the scan: the floor shift s - 8; blocked output: s - d; else s
+        sc         = !g5.pass ? ((gs5[c] < 6'd8) ? 6'd0 : gs5[c] - 6'd8)
+                   : (jyb || jyc) ? gs5[c] - {3'b0, bd5[r][c]} : gs5[c];
+        sp[r][c]   <= (sc > 6'd40) ? 6'd40 : sc;
+        ap[r][c]   <= QW'(signed'(ga5[r][c]));
+        // R0
+        a6[r][c]   <= ap[r][c];
+        s6[r][c]   <= sp[r][c];
+        gd6[r][c]  <= (sp[r][c] != 6'd0) && gp.pass && ap[r][c][sp[r][c] - 6'd1];
+        tz6[r][c]  <= tz_count(ap[r][c]);
+        // R1
+        a7[r][c]   <= a6[r][c];
+        s7[r][c]   <= s6[r][c];
+        gd7[r][c]  <= gd6[r][c];
+        st7[r][c]  <= (s6[r][c] > 6'd1) && (tz6[r][c] < 7'(s6[r][c] - 6'd1));
+        // R2
+        q8[r][c]   <= 16'(signed'(a7[r][c]) >>> s7[r][c]);
+        u8[r][c]   <= lsb_count(a7[r][c]) + {1'b0, s7[r][c]};
+        sg8[r][c]  <= a7[r][c][QW-1];
+        gd8[r][c]  <= gd7[r][c];
+        st8[r][c]  <= st7[r][c];
+        begin
+          logic signed [9:0] x;
+          logic              rb;
+          // the round bit; q (floor) fits int16 / int8: its bits QW-1 .. 15 / 7 all
+          // equal — then q + r, the top + 1 saturating to the top
+          rb = gd8[r][c] && (st8[r][c] || q8[r][c][0]);
+          if (jy16) o9[r][c] <= (u8[r][c] < 7'(QW - 15)) ? (sg8[r][c] ? 16'h8000 : 16'h7FFF)
+                              : (q8[r][c] == 16'h7FFF) ? 16'h7FFF : q8[r][c] + 16'(rb);
+          else      o9[r][c] <= {8'h00, (u8[r][c] < 7'(QW - 7)) ? (sg8[r][c] ? 8'h80 : 8'h7F)
+                              : (q8[r][c][7:0] == 8'h7F) ? 8'h7F : q8[r][c][7:0] + 8'(rb)};
+          // the scan: t = floor(acc / 2^(s - 8)) fits at d when
+          // -257 * 2^(7 - d) <= t <= 255 * 2^(7 - d) - 1 (rne at s - d into int8), i.e.
+          // t >>> k in [-257, 254] (k = 7 - d): its bits above 9 all equal (t's from
+          // 9 + k up) and its low 10 bits in range
+          for (int d = 1; d < 8; d++) begin
+            x = signed'(q8[r][c][(16 - d) -: 10]);
+            fm9[r][c][d - 1] <= (u8[r][c] >= 7'(QW - 16 + d)) && (x >= -10'sd257) && (x <= 10'sd254);
+          end
         end
       end
     end
@@ -506,14 +597,17 @@ module cv8_drain
   endfunction
 
   logic [TM-1:0][6:0]         rmsk;
+  logic [8:0]                 g9_pl;       // the group's last pixel (the group is inside a block)
+  assign g9_pl = g9.p + 9'(g9.g) - 9'd1;
   always_ff @(posedge clk) begin
     if (rst) begin
       for (int m = 0; m < TM; m++) rmsk[m] <= 7'h7F;
     end else if (g9.v && !g9.pass && jyb) begin
       for (int c = 0; c < 8; c++) begin
         logic [6:0] mk;
-        mk = rmsk[8 * g9.h + c] & fm9[c];
-        if (g9.p[4:0] == 5'd31 || g9.p + 9'd1 == g9.len) begin
+        mk = rmsk[8 * g9.h + c];
+        for (int r = 0; r < RP; r++) if (4'(r) < g9.g) mk = mk & fm9[r][c];
+        if (g9_pl[4:0] == 5'd31 || g9_pl + 9'd1 == g9.len) begin
           bkd[g9.buf_i][8 * g9.h + c][g9.p[7:5]] <= top_d(mk);
           rmsk[8 * g9.h + c] <= 7'h7F;
         end else begin
@@ -532,33 +626,63 @@ module cv8_drain
   // own read-modify-write (the pixel's first group — tile 0, channels 0-7 —
   // starts it); the output passes read it at stage 3, the emitter a whole word
   // (16 pixels) per δ word.
-  logic [15:0][6:0] pm_rd3, pm_rde;
-  logic [15:0][2:0] pm_d;                  // the emitter's pixels' d, before the rotation
-  logic [4:0]       pm_ae;                 // the emitter's address {bank, word}
-  logic             pw_v, pw_first;        // stage 10: the write of a scan group
-  logic [3:0]       pw_l;
-  logic [4:0]       pw_a;
-  logic [6:0]       pw_m;
+  logic [NB-1:0][6:0] pm_rd3, pm_rde;
+  logic [NB-1:0][2:0] pm_d;                // the emitter's pixels' d, before the rotation
+  logic [LPM:0]       pm_ae;               // the emitter's address {bank, word}
+  logic               pw_v, pw_first;      // stage 10: the write of a scan group
+  logic               pw_pmb;
+  logic [8:0]         pw_p;                // the group's first pixel
+  logic [3:0]         pw_g;                // its pixels
+  logic [RP-1:0][6:0] pw_m;
   always_ff @(posedge clk) begin
-    logic [6:0] m;
-    m = 7'h7F;
-    for (int c = 0; c < 8; c++)
-      if (5'({g9.h, 3'(c)}) < g9.mv) m = m & fm9[c];
+    for (int r = 0; r < RP; r++) begin
+      logic [6:0] m;
+      m = 7'h7F;
+      for (int c = 0; c < 8; c++)
+        if (5'({g9.h, 3'(c)}) < g9.mv) m = m & fm9[r][c];
+      pw_m[r] <= m;
+    end
     pw_v     <= g9.v && !g9.pass && jyc && !rst;
     pw_first <= !g9.k && !g9.h;
-    pw_l     <= g9.p[3:0];
-    pw_a     <= {g9.pmb, g9.p[7:4]};
-    pw_m     <= m;
+    pw_pmb   <= g9.pmb;
+    pw_p     <= g9.p;
+    pw_g     <= g9.g;
   end
-  for (genvar q = 0; q < 16; q++) begin : g_pm
-    (* ram_style = "distributed" *) logic [6:0] mem [32];
+  // lane q holds pixel p at {bank, p / NB} for p mod NB = q; a group's pixels
+  // are in distinct lanes (RP <= NB)
+  for (genvar q = 0; q < NB; q++) begin : g_pm
+    (* ram_style = "distributed" *) logic [6:0] mem [2 << LPM];
+    logic [LPM:0] wa, ra;
+    logic         we;
+    logic [6:0]   wm;
+    if (RP == 1) begin : g_one
+      assign we = pw_v && (pw_p[LNB-1:0] == LNB'(q));
+      assign wa = {pw_pmb, pw_p[7:LNB]};
+      assign wm = pw_m[0];
+      assign ra = {fr_d[3].pmb, fr_d[3].p[7:LNB]};
+    end else begin : g_grp
+      logic [LNB-1:0] wr, rr;              // the group's pixel in this lane, (q - p) mod NB
+      logic [8:0]     wp, rp;
+      assign wr = LNB'(q) - pw_p[LNB-1:0];
+      assign wp = pw_p + 9'(wr);
+      assign we = pw_v && (9'(wr) < 9'(pw_g));
+      assign wa = {pw_pmb, wp[7:LNB]};
+      assign wm = pw_m[32'(wr) % RP];
+      assign rr = LNB'(q) - fr_d[3].p[LNB-1:0];
+      assign rp = fr_d[3].p + 9'(rr);
+      assign ra = {fr_d[3].pmb, rp[7:LNB]};
+    end
     always_ff @(posedge clk)
-      if (pw_v && pw_l == 4'(q)) mem[pw_a] <= (pw_first ? 7'h7F : mem[pw_a]) & pw_m;
-    assign pm_rd3[q] = mem[{fr_d[3].pmb, fr_d[3].p[7:4]}];
+      if (we) mem[wa] <= (pw_first ? 7'h7F : mem[wa]) & wm;
+    assign pm_rd3[q] = mem[ra];
     assign pm_rde[q] = mem[pm_ae];
   end
-  assign pmd3 = top_d(pm_rd3[fr_d[3].p[3:0]]);
-  always_comb for (int q = 0; q < 16; q++) pm_d[q] = top_d(pm_rde[q]);
+  always_comb for (int r = 0; r < RP; r++) pmd3[r] = top_d(pm_rd3[LNB'(32'(fr_d[3].p) + r)]);
+  if (RP == 1) begin : g_pw1
+    logic unused_pwg;                      // one pixel a group
+    assign unused_pwg = ^pw_g;
+  end
+  always_comb for (int q = 0; q < NB; q++) pm_d[q] = top_d(pm_rde[q]);
 
   // ---- scatter (stage 9 -> the banks' write registers) -----------------------------
   logic seg_done;                          // a segment's last scatter
@@ -580,33 +704,83 @@ module cv8_drain
   // address too (a copy per bank), and the read has the RAM's output
   // register — the data of the address given with e_go arrives with rd_v3.
   // A segment's last write lands the cycle after its seg_done; the emitter
-  // reads it three cycles later at the earliest.
-  //   int8:  bank k takes channel 8h + c with c = (k - 8h - p) mod 16 < 8, at word p / 16
-  //   int16: bank k takes byte i of channel 8h + c with 2c + i = (k - 2p) mod 16, at word p / 8
-  logic [NB*8-1:0] t_rdata;
-  logic [9:0]      t_raddr;
+  // reads it three cycles later at the earliest.  Pixel p + r of a group,
+  // channel 8h + c:
+  //   int8:  in bank (RP (8h + c) + p + r) mod NB, at word (p + r) / NB
+  //   int16: byte i in bank (2 RP c + 2 (p + r) + i) mod NB, at word (p + r) / (NB / 2)
+  localparam int TA = 14 - LNB;            // a bank's address bits: {buffer, channel, word}
+  logic [NB*8-1:0]       t_rdata;
+  logic [TA-1:0]         t_raddr;
+  logic [NB-1:0]         tw_v;             // stage 9: each bank's write
+  logic [NB-1:0][TA-1:0] tw_a;
+  logic [NB-1:0][7:0]    tw_b;
+  if (RP == 1) begin : g_sc1
+    always_comb
+      for (int k = 0; k < NB; k++) begin
+        logic [LNB-1:0] r8, r16;
+        logic [2:0]     c8, c16;
+        r8  = LNB'(k) - LNB'({g9.h, 3'b0}) - g9.p[LNB-1:0];
+        c8  = r8[2:0];
+        r16 = LNB'(k) - {g9.p[LNB-2:0], 1'b0};
+        c16 = r16[3:1];
+        if (jy16) begin
+          tw_v[k] = g9.v && g9.pass && (32'(r16) < 16);
+          tw_a[k] = {g9.buf_i, g9.h, c16, g9.p[7:LNB-1]};
+          tw_b[k] = r16[0] ? o9[0][c16][15:8] : o9[0][c16][7:0];
+        end else begin
+          tw_v[k] = g9.v && g9.pass && (32'(r8) < 8);
+          tw_a[k] = {g9.buf_i, g9.h, c8, 1'b0, g9.p[7:LNB]};
+          tw_b[k] = o9[0][c8][7:0];
+        end
+      end
+  end else begin : g_scr
+    // the group's bytes in order t (int8: t = RP c + r; int16: t = 2 RP c + 2 r
+    // + i), rotated onto the banks: bank (t + sh) mod NB
+    logic [NB-1:0][7:0]  wv;
+    logic [NB-1:0]       wm;
+    logic [LNB-1:0]      sh;
+    logic [2*NB*8-1:0]   dv;
+    logic [2*NB-1:0]     dm;
+    always_comb begin
+      for (int t = 0; t < NB; t++) begin
+        wv[t] = '0;
+        wm[t] = 1'b0;
+        if (jy16) begin
+          if (t < 16 * RP) begin
+            wv[t] = (t % 2 == 1) ? o9[(t / 2) % RP][t / (2 * RP)][15:8] : o9[(t / 2) % RP][t / (2 * RP)][7:0];
+            wm[t] = 4'((t / 2) % RP) < g9.g;
+          end
+        end else if (t < 8 * RP) begin
+          wv[t] = o9[t % RP][t / RP][7:0];
+          wm[t] = 4'(t % RP) < g9.g;
+        end
+      end
+      sh = jy16 ? LNB'({g9.p, 1'b0}) : LNB'(32'(RP) * 32'({g9.h, 3'b0}) + 32'(g9.p));
+      dv = {wv, wv} << (8 * sh);
+      dm = {wm, wm} << sh;
+      for (int k = 0; k < NB; k++) begin
+        logic [LNB-1:0] t;
+        logic [2:0]     c;
+        logic [8:0]     pk;                // the byte's pixel
+        t  = LNB'(k) - sh;
+        c  = jy16 ? 3'(t >> (LRP + 1)) : 3'(t >> LRP);
+        pk = g9.p + 9'(jy16 ? (32'(t) >> 1) % RP : 32'(t) % RP);
+        tw_v[k] = g9.v && g9.pass && dm[NB + k];
+        tw_b[k] = dv[(NB + k) * 8 +: 8];
+        tw_a[k] = jy16 ? TA'({g9.buf_i, g9.h, c, pk[7:LNB-1]}) : TA'({g9.buf_i, g9.h, c, 1'b0, pk[7:LNB]});
+      end
+    end
+  end
   for (genvar k = 0; k < NB; k++) begin : g_tb
     (* ram_style = "block" *) logic [7:0] mem [2 * TM * TW];
-    logic        tw_we;
-    logic [9:0]  tw_addr;
-    (* keep = "true" *) logic [9:0] tr_addr;
-    logic [7:0]  tw_data, rd;
-    logic [3:0]  r8, r16;
-    logic [2:0]  c8, c16;
-    assign r8  = 4'(k) - {g9.h, 3'b0} - g9.p[3:0];
-    assign c8  = r8[2:0];
-    assign r16 = 4'(k) - {g9.p[2:0], 1'b0};
-    assign c16 = r16[3:1];
+    logic          tw_we;
+    logic [TA-1:0] tw_addr;
+    (* keep = "true" *) logic [TA-1:0] tr_addr;
+    logic [7:0]    tw_data, rd;
     always_ff @(posedge clk) begin
-      if (jy16) begin
-        tw_we   <= g9.v && g9.pass && !rst;
-        tw_addr <= {g9.buf_i, g9.h, c16, g9.p[7:3]};
-        tw_data <= r16[0] ? o9[c16][15:8] : o9[c16][7:0];
-      end else begin
-        tw_we   <= g9.v && g9.pass && !r8[3] && !rst;
-        tw_addr <= {g9.buf_i, g9.h, c8, 1'b0, g9.p[7:4]};
-        tw_data <= o9[c8][7:0];
-      end
+      tw_we   <= tw_v[k] && !rst;
+      tw_addr <= tw_a[k];
+      tw_data <= tw_b[k];
     end
     always_ff @(posedge clk) begin
       tr_addr <= t_raddr;
@@ -625,8 +799,12 @@ module cv8_drain
   logic        e_go, e_runpush, e_dl;     // e_dl: this step is the channel's δ word
   logic        e_dc;                       // a channel-blocked y: the segment's δ run (after its channels)
   logic        rd_v1, rd_v2, rd_v3, rd_dl1, rd_dl2, rd_dl3;
-  logic [BW-1:0] dlw1, dlw2, dlw3;         // the δ word, rotated, beside the RAM read
-  logic [3:0]  rd_rot1, rd_rot2, rd_rot3;
+  logic [8*NB-1:0] dlw1, dlw2, dlw3;       // the δ word, rotated, beside the RAM read
+  logic [LNB-1:0]  rd_rot1, rd_rot2, rd_rot3;
+  // y's and the δ plane's byte address mod NB (the words' lanes are absolute)
+  logic [LNB-1:0]  y_lo, dy_lo;
+  assign y_lo  = LNB'({j.y_w, 4'b0});
+  assign dy_lo = LNB'({j.dy_w, 4'b0});
   logic        yq_in_ready, rq_in_ready;
   logic [5:0]  yq_n;
   logic [2:0]  rq_n;
@@ -639,11 +817,11 @@ module cv8_drain
                     ((e_j != 0 && !e_dl) || rq_in_ready);
   assign e_runpush = e_go && (e_j == 6'd0 || e_dl);
   assign e_dc_done = e_go && e_dc && (e_j + 6'd1 == e_nw);
-  assign pm_ae     = {es.pmb, e_j[3:0]};
-  // int16 channels 0-7 / 8-15 use words 0..31 of their row; int8 channels the
-  // even half-rows {m1[3], m1[2:0], 0}: (m1 >> 3, m1 mod 8, word bit 4 = 0)
-  assign t_raddr  = jy16 ? {es.buf_i, e_m1[3], e_m1[2:0], e_j[4:0]}
-                         : {es.buf_i, e_m1[3], e_m1[2:0], 1'b0, e_j[3:0]};
+  assign pm_ae     = {es.pmb, e_j[LPM-1:0]};
+  // int16 channels 0-7 / 8-15 use words 0 .. TW - 1 of their row; int8 channels the
+  // even half-rows {m1[3], m1[2:0], 0}: (m1 >> 3, m1 mod 8, the word's top bit 0)
+  assign t_raddr  = jy16 ? TA'({es.buf_i, e_m1[3:0], e_j[LTW-1:0]})
+                         : TA'({es.buf_i, e_m1[3:0], 1'b0, e_j[LTW-2:0]});
   assign sq_pop   = !e_act && sq_valid;
 
   always_ff @(posedge clk) begin
@@ -660,7 +838,8 @@ module cv8_drain
         es    <= sq;
         e_m1  <= '0;
         e_j   <= '0;
-        e_nw  <= jy16 ? 6'((sq.len + 9'd7) >> 3) : 6'((sq.len + 9'd15) >> 4);
+        e_nw  <= jy16 ? 6'((10'(sq.len) + 10'(NB / 2 - 1)) >> (LNB - 1))
+                      : 6'((10'(sq.len) + 10'(NB - 1)) >> LNB);
         e_e   <= sq.e0;
         e_dc  <= 1'b0;
       end else if (e_go) begin
@@ -697,32 +876,33 @@ module cv8_drain
     rd_dl1 <= e_dl || e_dc;
     rd_dl2 <= rd_dl1;
     rd_dl3 <= rd_dl2;
-    // the δ word: block q's byte in lane (q + e / 32) mod 16 (its run's alignment);
-    // a channel-blocked y's: pixel 16 j + q's in lane (q + dyo) mod 16
+    // the δ word: block q's byte in lane (q + a) mod NB, a = the run's byte
+    // address (e / 32 of the δ plane); a channel-blocked y's: pixel NB j + q's
+    // in lane (q + a) mod NB, a = dyo of the δ plane
     for (int l = 0; l < NB; l++) begin
-      logic [3:0] q, qp;
-      q  = 4'(l) - e_e[8:5];
-      qp = 4'(l) - es.dyo[3:0];
+      logic [LNB-1:0] q, qp;
+      q  = LNB'(l) - LNB'(e_e >> 5) - dy_lo;
+      qp = LNB'(l) - LNB'(es.dyo) - dy_lo;
       if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, pm_d[qp]};
-      else      dlw1[l * 8 +: 8] <= (q < 4'd8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
+      else      dlw1[l * 8 +: 8] <= (32'(q) < 8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
     end
     dlw2 <= dlw1;
     dlw3 <= dlw2;
-    // byte q of the word is in bank (q + off) mod 16, off = m1 (int8) or
-    // 2 (m1 mod 8) (int16), and goes to lane (q + e) mod 16 — the run's own
-    // byte alignment in y — so the y writer only picks each lane from this
-    // word or the previous one
-    rd_rot1 <= (jy16 ? {e_m1[2:0], 1'b0} : e_m1[3:0]) - e_b[3:0];
+    // byte q of the word is in bank (q + off) mod NB, off = RP m1 (int8) or
+    // 2 RP (m1 mod 8) (int16), and goes to lane (q + a) mod NB — the run's own
+    // byte alignment, a = its byte address — so the y writer only picks each
+    // lane from this word or the previous one
+    rd_rot1 <= LNB'(jy16 ? 32'(2 * RP) * 32'(e_m1[2:0]) : 32'(RP) * 32'(e_m1[3:0])) - LNB'(e_b) - y_lo;
     rd_rot2 <= rd_rot1;
     rd_rot3 <= rd_rot2;
   end
 
-  logic [BW-1:0] yw_in;
+  logic [8*NB-1:0] yw_in;
   always_comb
     for (int l = 0; l < NB; l++)
-      yw_in[l * 8 +: 8] = rd_dl3 ? dlw3[l * 8 +: 8] : t_rdata[4'(rd_rot3 + 4'(l)) * 8 +: 8];
+      yw_in[l * 8 +: 8] = rd_dl3 ? dlw3[l * 8 +: 8] : t_rdata[LNB'(rd_rot3 + LNB'(l)) * 8 +: 8];
 
-  cv8_fifo #(.W(BW), .D(32), .BRAM(1'b0)) u_yq (
+  cv8_fifo #(.W(8 * NB), .D(32), .BRAM(1'b0)) u_yq (
     .clk, .rst, .in_valid (rd_v3), .in_ready (yq_in_ready), .in_data (yw_in),
     .out_valid (yw_valid), .out_ready (yw_ready), .out_data (yw_data), .count (yq_n)
   );

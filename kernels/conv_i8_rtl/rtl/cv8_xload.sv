@@ -26,13 +26,22 @@
 // through the core's arbiter, the δ run on either by turns) in pieces of up
 // to XS_PIECE words a channel — one burst a channel, across rows where the
 // tile is the whole input row — as soon as the ring has room, and the emitter
-// hands the patch FIFO one beat a cycle: the pixel pair's two columns (2p kw
-// + t and that + kw, in one word: 2 kw divides 16) of every channel and their
-// δ, past the line buffer.  A piece can be read once both ports have written
-// all its words; a word is free again once the emitter has moved past it.
+// hands the patch FIFO one beat a cycle: the pixel group's NPIX columns
+// (NPIX p kw + t + x kw for pixel x, in one 16-byte part of a word: NPIX kw
+// divides 16) of every channel and their δ, past the line buffer.  The x
+// stream's words are the ports' beats, XB bytes (doc/plans/CONV8_WIDE_PLAN.md
+// §4 R3: its rows of whole XB-byte words, at XB-byte addresses); so are the
+// line buffer's runs (§5 E2): a run is the beats that cover it, its first
+// column at the run's byte offset in the first.  A piece can be read once both
+// ports have written all its words; a word is free again once the emitter has
+// moved past it.
 // ---------------------------------------------------------------------------
 module cv8_xload
   import cv8_pkg::*;
+#(
+  parameter int NPIX = 2,                  // output pixels per beat (a power of two)
+  parameter int XB   = 16                  // bytes of the ports' beats (the x stream's words)
+)
 (
   input  logic          clk,
   input  logic          rst,
@@ -48,7 +57,7 @@ module cv8_xload
   output logic [7:0]    arlen,
   input  logic          rvalid,
   output logic          rready,
-  input  logic [BW-1:0] rdata,
+  input  logic [8*XB-1:0] rdata,          // a 16-byte word in bits 127:0, or the x stream's beat
   input  logic          rlast,
 
   // the x stream's second port (gmem1 through the core's arbiter)
@@ -57,7 +66,7 @@ module cv8_xload
   output logic [63:0]   araddr1,
   output logic [7:0]    arlen1,
   input  logic          rvalid1,
-  input  logic [BW-1:0] rdata1,
+  input  logic [8*XB-1:0] rdata1,
   input  logic          rlast1,
 
   output logic          col_valid,         // one input column: channel c in lane c
@@ -66,17 +75,22 @@ module cv8_xload
 
   output logic          bt_valid,          // the x stream's beats: a pixel pair's columns
   input  logic          bt_ready,
-  output logic [PATCH_W-1:0] bt_data,
+  output logic [NPIX*PXW-1:0] bt_data,
 
   output logic          idle
 );
-  localparam int OW = $clog2(X_OUTS) + 1;
+  localparam int OW  = $clog2(X_OUTS) + 1;
+  localparam int XBW = 8 * XB;             // the x stream's word
+  localparam int LXB = $clog2(XB);
+  localparam int LW  = LXB - 4;            // log2 of its 16-byte parts
 
   // the job's formats, registered here (j is stable from a cycle before the
   // unit's reset): they reach every lane of the emitter
   logic jx16, jblk, jxs;
   logic [1:0]  jkwl;                       // the x stream: log2(kw)
   logic [3:0]  jkw;
+  logic [4:0]  jkwg;                       // (NPIX - 1) kw: a group's last column to the next's first, - 1
+  logic [3:0]  jkwx [NPIX];                // x kw: pixel x's column past pixel 0's (x >= 2)
   logic [27:0] jrs, jcs;                   // words from an input row to the next, a channel's plane to the next
   always_ff @(posedge clk) begin
     jx16 <= j.x16;
@@ -84,6 +98,8 @@ module cv8_xload
     jxs  <= j.xs;
     jkwl <= j.kwl;
     jkw  <= 4'd1 << j.kwl;
+    jkwg <= 5'((NPIX - 1) << j.kwl);
+    for (int x = 2; x < NPIX; x++) jkwx[x] <= 4'(x << j.kwl);
     jrs  <= j.in_w[31:4];
     jcs  <= j.in_hw[31:4];
   end
@@ -195,12 +211,12 @@ module cv8_xload
   logic [5:0]  i_c;                        // channel 0..ch_valid-1, then LN: the δ run
   logic        i_second;                   // the run's second burst (4 KiB split) is next
   logic [OW-1:0] outs;
-  logic [WA-1:0] i_waddr;
-  logic [3:0]  i_nw;                       // words of the current run
+  logic [WA-1:0] i_waddr;                  // the run's first beat, in 16-byte words (a multiple of XB / 16)
+  logic [3:0]  i_nw;                       // beats of the current run
 
   // per-half row info for the emitter: the byte offset of each run in its
-  // first word (channels, then the δ run)
-  logic [LN:0][3:0] h_shift [2];
+  // first beat (channels, then the δ run)
+  logic [LN:0][LXB-1:0] h_shift [2];
   logic [5:0]  h_chv [2];
   logic        h_lo [2];
   logic [6:0]  h_cnt [2];
@@ -220,11 +236,11 @@ module cv8_xload
 
   assign rq_pop = !i_act && rq_valid && !h_busy[i_half];
 
-  logic [8:0]  to4k;
+  logic [8:0]  to4k;                       // beats to the next 4 KiB page
   logic [3:0]  b_len;
   logic        b_last;
   always_comb begin
-    to4k = 9'd256 - {1'b0, i_waddr[7:0]};
+    to4k = (9'd256 - {1'b0, i_waddr[7:0]}) >> LW;
     if (!i_second) begin
       b_len  = (9'(i_nw) > to4k) ? to4k[3:0] : i_nw;
       b_last = (9'(i_nw) <= to4k);
@@ -247,12 +263,21 @@ module cv8_xload
   // int16: twice it) or the δ plane (bytes)
   logic        i_dl;                       // the δ run
   logic [31:0] i_boff, i_rbytes, nw_sum;
+  logic [WA-1:0] i_wa16;                   // the run's first 16-byte word
+  logic [LXB-1:0] i_sh;                    // its first byte in its first beat
   assign i_dl     = i_c[5];                // i_c == LN (channels are 0..LN-1)
   assign i_boff   = i_dl ? i_doff : (jx16 ? {i_runoff[30:0], 1'b0} : i_runoff);
   assign i_rbytes = (jx16 && !i_dl) ? {24'b0, ir.iw_cnt, 1'b0} : {25'b0, ir.iw_cnt};
-  assign nw_sum   = {28'b0, i_boff[3:0]} + i_rbytes + 32'd15;
-  assign i_waddr  = (i_dl ? j.d_w : j.x_w) + WA'(i_boff[31:4]);
-  assign i_nw     = nw_sum[7:4];
+  assign i_wa16   = (i_dl ? j.d_w : j.x_w) + WA'(i_boff[31:4]);
+  if (XB > 16) begin : g_iw
+    assign i_sh    = {i_wa16[LW-1:0], i_boff[3:0]};
+    assign i_waddr = {i_wa16[WA-1:LW], {LW{1'b0}}};
+  end else begin : g_iw16
+    assign i_sh    = i_boff[3:0];
+    assign i_waddr = i_wa16;
+  end
+  assign nw_sum   = 32'(i_sh) + i_rbytes + 32'(XB - 1);
+  assign i_nw     = 4'(nw_sum >> LXB);
 
   // A run split at 4 KiB: its second burst starts at the next page,
   // i_waddr + to4k = {i_waddr[WA-1:8] + 1, 8'd0}, from i_waddr registered (INT8_PLAN
@@ -315,7 +340,7 @@ module cv8_xload
       outs <= outs + ((issue || xs_iss0) ? OW'(1) : '0) - ((rvalid && rlast) ? OW'(1) : '0);
     end
     for (int c = 0; c <= LN; c++)
-      if (issue && !i_second && i_c == 6'(c)) h_shift[i_half][c] <= i_boff[3:0];
+      if (issue && !i_second && i_c == 6'(c)) h_shift[i_half][c] <= i_sh;
   end
 
   // ih * in_w for the row base: i_prod is valid 5 cycles after the pop (the
@@ -359,7 +384,7 @@ module cv8_xload
   } xpc_t;
   typedef struct packed {
     logic [15:0] base;                     // the sweep's first ring word (running count)
-    logic [12:0] coh, np;                  // its rows, pixel pairs a row
+    logic [12:0] coh, np;                  // its rows, pixel groups a row
     logic [4:0]  nw;                       // words a row
     logic [5:0]  chv;                      // channels
   } xem_t;
@@ -430,7 +455,7 @@ module cv8_xload
   assign xb_dl   = xi_c[5];                // xi_c == LN (channels are 0..LN-1)
   assign xb_p1   = xb_dl ? xi_dp : xi_c[0];
   assign xb_a0   = xb_dl ? xi_pd : xi_ba;
-  assign xb_to4k = 9'd256 - {1'b0, xb_a0[7:0]};
+  assign xb_to4k = (9'd256 - {1'b0, xb_a0[7:0]}) >> LW;   // words to the 4 KiB page's end
   always_comb begin
     if (!xi_second) begin
       xb_len  = (9'(xi_s) > xb_to4k) ? xb_to4k[4:0] : xi_s;
@@ -439,7 +464,7 @@ module cv8_xload
       xb_len  = xi_s - xb_to4k[4:0];
       xb_last = 1'b1;
     end
-    xs_baddr = xi_second ? xb_a0 + WA'(xb_to4k) : xb_a0;
+    xs_baddr = xi_second ? xb_a0 + (WA'(xb_to4k) << LW) : xb_a0;
     xs_blen  = 4'(xb_len - 5'd1);
   end
   assign xb_go0  = (!arvalid || arready) && (outs != OW'(X_OUTS)) && (xi_second || xr0_in_ready);
@@ -459,7 +484,7 @@ module cv8_xload
   assign xp_in   = '{e: xi_iw + {11'b0, xi_sp}, t0: xi_o0 + {7'b0, xi_b0}, t1: xi_o1 + {7'b0, xi_b1}};
   always_ff @(posedge clk) xp_wr <= !rst && xp_push;   // the entry: xi_iw, xi_o0, xi_o1 a cycle later
   assign xe_push = (xi == XI_SU) && (xi_su == 3'd6);
-  assign xe_in   = '{base: xi_iw, coh: xd.coh, np: xd.n_pairs, nw: xi_nw, chv: xd.ch_valid};
+  assign xe_in   = '{base: xi_iw, coh: xd.coh, np: xd.n_grps, nw: xi_nw, chv: xd.ch_valid};
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -494,7 +519,7 @@ module cv8_xload
               xi_td <= xd.d_cbase + ({19'b0, xd.ow_start} << jkwl);
             end
             3'd1: begin
-              xi_nw   <= 5'((xi_n + 10'd15) >> 4);
+              xi_nw   <= 5'((xi_n + 10'(XB - 1)) >> LXB);
               xi_flat <= ({22'b0, xi_n} == j.in_w);
               xi_n0   <= 5'((xd.ch_valid + 6'd1) >> 1);
               xi_n1   <= 5'(xd.ch_valid >> 1);
@@ -552,8 +577,8 @@ module cv8_xload
               if (xi_wl != 18'(xi_s)) begin
                 xi_wl    <= xi_wl - 18'(xi_s);
                 xi_sp    <= piece(xi_wl - 18'(xi_s), xi_c4);
-                xi_pa    <= xi_pa + WA'(xi_s);
-                xi_pd    <= xi_pd + WA'(xi_s);
+                xi_pa    <= xi_pa + (WA'(xi_s) << LW);
+                xi_pd    <= xi_pd + (WA'(xi_s) << LW);
                 xi       <= XI_PC;
               end else begin
                 xi_wl    <= {13'b0, xi_nw};
@@ -645,13 +670,13 @@ module cv8_xload
   // byte.  They wait only while gmem0 writes a δ beat — a run of at most
   // XS_PIECE at a time, gmem0's channel runs between its δ runs (they alternate
   // by piece) — so 16 entries suffice; the testbench stops on an overflow.
-  localparam int DSW = 3 * EB;
+  localparam int DSW = 3 * XB;
   logic           x1d_push, x1d_v, x1d_pop, x1d_in_ready;
   logic [4:0]     x1d_a;
   logic [DSW-1:0] x1d_d, x1d_in;
   logic [4:0]     x1d_n;
   always_comb
-    for (int b = 0; b < EB; b++) x1d_in[3 * b +: 3] = rdata1[8 * b +: 3];
+    for (int b = 0; b < XB; b++) x1d_in[3 * b +: 3] = rdata1[8 * b +: 3];
   assign x1d_push = rvalid1 && xr1_v && (xr1.c == 6'(LN));
   assign x1d_pop  = x1d_v && !xw0[LN];
   cv8_fifo #(.W(5 + DSW), .D(16), .BRAM(1'b0)) u_x1d (
@@ -662,10 +687,10 @@ module cv8_xload
   always_ff @(posedge clk)
     if (sim_rst_seen && !rst && x1d_push && !x1d_in_ready) $fatal(1, "cv8_xload: the gmem1 δ FIFO overflows");
 `endif
-  logic [BW-1:0] x1d_w;                    // its word: the δ bytes
+  logic [XBW-1:0] x1d_w;                   // its word: the δ bytes
   always_comb begin
     x1d_w = '0;
-    for (int b = 0; b < EB; b++) x1d_w[8 * b +: 3] = x1d_d[3 * b +: 3];
+    for (int b = 0; b < XB; b++) x1d_w[8 * b +: 3] = x1d_d[3 * b +: 3];
   end
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -688,13 +713,13 @@ module cv8_xload
   localparam int RBG = 4;
   logic [LN:0]     rbw_we, rw0_we;
   (* keep = "true" *) logic [4:0]    rbw_addr [LN + 1];
-  (* keep = "true" *) logic [BW-1:0] rbw_data [LN / RBG + 1];
-  (* keep = "true" *) logic [BW-1:0] rbw_data1 [LN / RBG];
+  (* keep = "true" *) logic [XBW-1:0] rbw_data [LN / RBG + 1];
+  (* keep = "true" *) logic [XBW-1:0] rbw_data1 [LN / RBG];
   logic             rbw_v, rbw_h, rbw_x0, rbw_x1, rbw_x1d;
   logic             rw0_v, rw0_h, rw0_x0, rw0_x1, rw0_x1d;
   logic [4:0]       rw0_ae, rw0_ao, rw0_ad;            // even banks, odd banks, the δ bank
-  logic [BW-1:0]    rw0_data, rw0_datad, rw0_data1;
-  logic [BW-1:0]    rd_odd;
+  logic [XBW-1:0]   rw0_data, rw0_datad, rw0_data1;
+  logic [XBW-1:0]   rd_odd;
   assign rd_odd = jxs ? rdata1 : rdata;
   always_ff @(posedge clk) begin
     rw0_we  <= rst ? '0 : (rb_we | xw0 | xw1 | {x1d_pop, {LN{1'b0}}});
@@ -758,12 +783,14 @@ module cv8_xload
   // ---- emitter: one column of all channels per cycle ------------------------------
   // Two registered stages, which stall together: A takes the column's raw
   // values (LN int16 lanes, or LN bytes and the column's δ), B (the output
-  // register) the 9-bit lanes.  The x stream's beat is two columns: pixel 0's
-  // bytes in the low half of A's lanes, pixel 1's in the high half.
+  // register) the 9-bit lanes.  The x stream's beat is NPIX columns: pixel x's
+  // bytes in byte x of A's lanes.
   logic [6:0]  e_i;
-  logic [BW-1:0] rb_rd [LN + 1];
-  logic [LN-1:0][15:0] e_raw;             // int16 lanes / int8 bytes (low half; the x stream: pixel 1 high)
-  logic [2:0]  e_dl, e_dl1;                // the column's δ (0 unless blocked); the x stream's pixel 1's
+  logic [XBW-1:0] rb_rd [LN + 1];          // the row buffer's word
+  logic [BW-1:0]  rb_rs [LN + 1];          // its 16-byte part the column is in
+  logic [LN-1:0][8*NPIX-1:0] e_raw;       // int16 lanes (bytes 0, 1) / int8 bytes (byte 0; the x stream: byte x pixel x's)
+  logic [2:0]  e_dl;                       // the column's δ (0 unless blocked)
+  logic [2:0]  e_dlx [1:NPIX-1];           // the x stream's pixel x's
 
   // The column's byte in each run, registered: computed every cycle for the
   // next cycle's column (e_i / e_half after this cycle's e_go: both
@@ -774,8 +801,8 @@ module cv8_xload
   logic       e_half_n;
   assign e_half_n = (e_go && e_done) ? !e_half : e_half;
 
-  // The x stream's walk (j.xs): per sweep its rows, pixel pairs and taps t;
-  // the beat's columns are 2 p kw + t and that + kw of the row, in ring word
+  // The x stream's walk (j.xs): per sweep its rows, pixel groups and taps t;
+  // the beat's columns are NPIX p kw + t and that + x kw of the row, in ring word
   // x_f (x_rw: the row's first word).  The beat goes once its word is in
   // (x_f < xav); words before it are then done with (xe_free), and at the
   // sweep's last beat all of them.  x_*_n: the walk after this cycle, whose
@@ -796,8 +823,10 @@ module cv8_xload
   assign x_ld  = xe_v && (!x_act || x_end);              // the next sweep's walk
   assign xe_pop = x_ld;
   always_comb begin
-    logic [4:0] lo;
-    lo      = {1'b0, x_col[3:0]} + {1'b0, jkw} + 5'd1;  // the next pair's byte, its word's carry
+    logic [4:0]   step;                    // a group's last column to the next's first, - 1
+    logic [LXB:0] lo;
+    step    = (NPIX == 2) ? {1'b0, jkw} : jkwg;
+    lo      = {1'b0, x_col[LXB-1:0]} + (LXB+1)'(step) + (LXB+1)'(1);   // the next group's byte, its word's carry
     x_col_n = x_col;
     x_f_n   = x_f;
     if (x_ld) begin
@@ -807,8 +836,8 @@ module cv8_xload
       if (!x_lt) begin
         x_col_n = x_col + 9'd1;                          // the same group: the same word
       end else if (!x_lp) begin
-        x_col_n = x_col + {5'b0, jkw} + 9'd1;            // the next pair: 2 (p + 1) kw
-        x_f_n   = x_f + {15'b0, lo[4]};
+        x_col_n = x_col + {4'b0, step} + 9'd1;           // the next group: NPIX (p + 1) kw
+        x_f_n   = x_f + {15'b0, lo[LXB]};
       end else begin
         x_col_n = '0;                                    // the next row
         x_f_n   = x_rw + {11'b0, x_nw};
@@ -858,57 +887,86 @@ module cv8_xload
   logic e_last;
   assign e_last = (e_i + 7'd1 == h_cnt[e_half]);
 
+  localparam int EPW = LXB + 4;             // a column's position in its run's beats: beat, byte
+  logic [6:0] e_i1;
+  assign e_i1 = e_i + 7'd1;
   for (genvar c = 0; c <= LN; c++) begin : g_rb
-    // the read address drives the bank's 128-bit word (fanout 128): replicated
-    (* max_fanout = 32 *) logic [7:0] e_pos;   // the column's byte in the run (x stream: {ring word, byte})
+    // the read address drives the bank's word (fanout XBW): replicated
+    (* max_fanout = 32 *) logic [EPW-1:0] e_pos;   // the column's byte in the run's beats (x stream:
+                                                    // {ring word, byte of its 16-byte part})
     (* max_fanout = 32 *) logic       e_ra4;   // the read address's top bit: the half (x stream: the ring's)
-    logic [3:0] e_b1;                      // the x stream's pixel 1 byte
+    logic [3:0] e_b [1:NPIX-1];            // the x stream's pixel x bytes
+    logic [3:0] e_wa;                      // the bank's word: the run's beat (x stream: the ring word)
     // the next position without and with this cycle's e_go, computed beside it
     // (h_shift[e_half_n] + the next e_i, scaled for an int16 lane)
-    logic [7:0] pos_stay, pos_go;
+    logic [EPW-1:0] pos_stay, pos_go;
     if (c != LN) begin : g_pos
-      assign pos_stay = {4'b0, h_shift[e_half][c]} + (jx16 ? {e_i, 1'b0} : {1'b0, e_i});
-      assign pos_go   = e_last ? {4'b0, h_shift[!e_half][c]}
-                               : {4'b0, h_shift[e_half][c]} + (jx16 ? {e_i + 7'd1, 1'b0} : {1'b0, e_i + 7'd1});
+      assign pos_stay = EPW'(h_shift[e_half][c]) + (jx16 ? EPW'({e_i, 1'b0}) : EPW'(e_i));
+      assign pos_go   = e_last ? EPW'(h_shift[!e_half][c])
+                               : EPW'(h_shift[e_half][c]) + (jx16 ? EPW'({e_i1, 1'b0}) : EPW'(e_i1));
     end else begin : g_dpos
-      assign pos_stay = {4'b0, h_shift[e_half][c]} + {1'b0, e_i};
-      assign pos_go   = e_last ? {4'b0, h_shift[!e_half][c]} : {4'b0, h_shift[e_half][c]} + {1'b0, e_i + 7'd1};
+      assign pos_stay = EPW'(h_shift[e_half][c]) + EPW'(e_i);
+      assign pos_go   = e_last ? EPW'(h_shift[!e_half][c]) : EPW'(h_shift[e_half][c]) + EPW'(e_i1);
     end
     always_ff @(posedge clk) begin
       if (jxs) begin
-        e_pos <= {x_f_n[3:0], x_col_n[3:0]};
+        e_pos <= EPW'({x_f_n[3:0], x_col_n[3:0]});
         e_ra4 <= x_f_n[4];
       end else begin
         e_pos <= e_go ? pos_go : pos_stay;
         e_ra4 <= e_half_n;
       end
-      e_b1 <= x_col_n[3:0] + jkw;
+      for (int x = 1; x < NPIX; x++) e_b[x] <= x_col_n[3:0] + ((x == 1) ? jkw : jkwx[x]);
     end
-    cv8_lutram #(.W(BW), .D(32)) u_rb (
+    cv8_lutram #(.W(XBW), .D(32)) u_rb (
       .clk, .we (rbw_we[c]), .waddr (rbw_addr[c]),
       .wdata ((c < LN && c % 2 == 1) ? rbw_data1[c / RBG] : rbw_data[c / RBG]),
-      .raddr ({e_ra4, e_pos[7:4]}), .rdata (rb_rd[c])
+      .raddr ({e_ra4, e_wa}), .rdata (rb_rd[c])
     );
+    // the column's 16-byte part of the word: the x stream's walk's, or the run
+    // position's
+    if (XB > 16) begin : g_prt
+      (* max_fanout = 32 *) logic [LW-1:0] e_prt;
+      logic jxs_q;                         // the mode of e_pos (jxs is stable while a job runs)
+      always_ff @(posedge clk) begin
+        e_prt <= jxs ? x_col_n[LXB-1:4] : (e_go ? pos_go[LXB-1:4] : pos_stay[LXB-1:4]);
+        jxs_q <= jxs;
+      end
+      assign e_wa     = jxs_q ? e_pos[7:4] : 4'(e_pos[EPW-1:LXB]);
+      assign rb_rs[c] = rb_rd[c][e_prt * BW +: BW];
+    end else begin : g_prt16
+      assign e_wa     = e_pos[7:4];
+      assign rb_rs[c] = rb_rd[c];
+    end
     if (c < LN) begin : g_ch
       // the low byte: an int16 lane's (even byte) or the int8 column's; the high
-      // byte: the int16 lane's (odd byte) or the x stream's pixel 1 column's
+      // byte: the int16 lane's (odd byte) or the x stream's pixel 1 column's;
+      // bytes 2.. the x stream's pixel x columns'
       logic [3:0] lsel, hsel;
+      logic [8*NPIX-1:0] raw;
       assign lsel = jx16 ? {e_pos[3:1], 1'b0} : e_pos[3:0];
-      assign hsel = jx16 ? {e_pos[3:1], 1'b1} : e_b1;
-      assign e_raw[c] = (6'(c) >= chv_sel) ? 16'h0000
-                      : {(jx16 || jxs) ? rb_rd[c][hsel * 8 +: 8] : 8'h00, rb_rd[c][lsel * 8 +: 8]};
+      assign hsel = jx16 ? {e_pos[3:1], 1'b1} : e_b[1];
+      assign raw[7:0]  = rb_rs[c][lsel * 8 +: 8];
+      assign raw[15:8] = (jx16 || jxs) ? rb_rs[c][hsel * 8 +: 8] : 8'h00;
+      for (genvar x = 2; x < NPIX; x++) begin : g_bx
+        assign raw[8 * x +: 8] = rb_rs[c][e_b[x] * 8 +: 8];
+      end
+      assign e_raw[c] = (6'(c) >= chv_sel) ? '0 : raw;
     end else begin : g_d
-      assign e_dl  = jblk ? rb_rd[c][e_pos[3:0] * 8 +: 3] : 3'd0;
-      assign e_dl1 = jblk ? rb_rd[c][e_b1 * 8 +: 3] : 3'd0;
+      assign e_dl = jblk ? rb_rs[c][e_pos[3:0] * 8 +: 3] : 3'd0;
+      for (genvar x = 1; x < NPIX; x++) begin : g_dx
+        assign e_dlx[x] = jblk ? rb_rs[c][e_b[x] * 8 +: 3] : 3'd0;
+      end
     end
   end
 
   // a half is ready to emit once all its words are in
   logic h_full, a_v, o_v, a_lo;
-  logic [LN-1:0][15:0] a_raw;
-  logic [2:0]  a_dl, a_dl1, o_dl1;
+  logic [LN-1:0][8*NPIX-1:0] a_raw;
+  logic [2:0]  a_dl;
+  logic [2:0]  a_dlx [1:NPIX-1], o_dlx [1:NPIX-1];
   logic [COLW-1:0] o_d;
-  logic [LN*XW-1:0] o_d1;                 // the x stream's pixel 1 lanes
+  logic [LN*XW-1:0] o_dx [1:NPIX-1];      // the x stream's pixel x lanes
   assign h_full = h_busy[e_half] && !(i_act && i_half == e_half) &&
                   (h_got[e_half] == h_words[e_half]);
   assign adv       = !o_v || (jxs ? bt_ready : col_ready);
@@ -918,7 +976,10 @@ module cv8_xload
   assign e_done    = e_go && (e_i + 7'd1 == h_cnt[e_half]);
   // the beat: pixel x's lanes and its code 7 - δ (static x: 7)
   assign bt_valid  = o_v && jxs;
-  assign bt_data   = {SCW'(3'd7 - o_dl1), o_d1, SCW'(3'd7 - o_d[LN * XW +: 3]), o_d[0 +: LN * XW]};
+  always_comb begin
+    bt_data[0 +: PXW] = {SCW'(3'd7 - o_d[LN * XW +: 3]), o_d[0 +: LN * XW]};
+    for (int x = 1; x < NPIX; x++) bt_data[x * PXW +: PXW] = {SCW'(3'd7 - o_dlx[x]), o_dx[x]};
+  end
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -931,15 +992,15 @@ module cv8_xload
     if (adv) begin
       a_raw <= e_raw;
       a_dl  <= e_dl;
-      a_dl1 <= e_dl1;
+      for (int x = 1; x < NPIX; x++) a_dlx[x] <= e_dlx[x];
       a_lo  <= h_lo[e_half];
       for (int c = 0; c < LN; c++) begin
         if (!jx16 || a_lo) o_d[c * XW +: XW] <= {a_raw[c][7], a_raw[c][7:0]};
         else               o_d[c * XW +: XW] <= {a_raw[c][15], a_raw[c][15:8]} + XW'(a_raw[c][7]);
-        o_d1[c * XW +: XW] <= {a_raw[c][15], a_raw[c][15:8]};
+        for (int x = 1; x < NPIX; x++) o_dx[x][c * XW +: XW] <= {a_raw[c][8 * x + 7], a_raw[c][8 * x +: 8]};
       end
       o_d[LN * XW +: 3] <= a_dl;
-      o_dl1 <= a_dl1;
+      for (int x = 1; x < NPIX; x++) o_dlx[x] <= a_dlx[x];
     end
   end
 
