@@ -843,7 +843,9 @@ waits are recorded (the drivers write a shadow page) and flushed to the firmware
 host op and before the output sync; `rpu/rpu_host.c` is the gate (`make rpu_host`).
 
 Build knobs: `-DINFERENCE_TARGET=BARE_METAL|LINUX|LINUX_PCIE` (`LINUX_PCIE`: env `INFERENCE_PCIE_DEV`,
-`INFERENCE_PCIE_MEM`, `INFERENCE_SEQ=0` for host issue, `INFERENCE_SEQ_STATS=1`), `-DINFERENCE_BUF_CACHEABLE=ON|OFF`
+`INFERENCE_PCIE_MEM`, `INFERENCE_SEQ=0` for host issue, `INFERENCE_SEQ_STATS=1`; the wait on the
+sequencer: `INFERENCE_SEQ_EARLY_US` (1000, `off`), `INFERENCE_SEQ_SPIN_US` (100), `INFERENCE_SEQ_WAIT=poll`),
+`-DINFERENCE_BUF_CACHEABLE=ON|OFF`
 (env `INFERENCE_BUF_CACHEABLE`), `-DINFERENCE_HOST_THREADS=N` (env
 `INFERENCE_HOST_THREADS`, host ops only), `-DINFERENCE_PROFILING=ON`,
 `-DINFERENCE_WEIGHTS_DIR=...`, `-DINFERENCE_<KERNEL>_INSTANCE=...`.

@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include "inference_irq.h"
+#include "inference_rpu.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -150,9 +151,18 @@ int inference_irq_set_early_us(int us)
     return prev;
 }
 
+/* The recorder's backend takes the predictions too (inference_rpu.h): only the
+ * BCU-1525's command sequencer (inference_seq.c) defines it. */
+__attribute__((weak)) void inference_rpu_expect(unsigned k, unsigned us)
+{
+    (void)k;
+    (void)us;
+}
+
 void inference_irq_expect(unsigned k, unsigned us)
 {
     if (k < LANES) s_lane[k].expect_us = us;
+    inference_rpu_expect(k, us);
 }
 
 void inference_irq_start(unsigned k)

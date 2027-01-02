@@ -75,7 +75,8 @@ class TestFakeCard(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("ALL PASSED", r.stdout)
             for what in ("design checks", "allocator", "sequencer jobs == host registers",
-                         "error, then recovery"):
+                         "error, then recovery", "timed wait: sequencer jobs == host registers",
+                         "timed wait"):
                 self.assertIn(f"PASS {what}", r.stdout)
 
 

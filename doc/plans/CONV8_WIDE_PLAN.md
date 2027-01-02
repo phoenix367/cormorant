@@ -375,3 +375,82 @@ resources.
       zeroing it, and its last line is written partially.  This is not
       verified.
     - None in the 106 inferences after.
+- **2027-01-02, E4 (an LLM on the card):** SmolLM2-135M's 8-bit library (the
+  fine-tuned checkpoint and formats of the `kv260_i8` library, buckets 16 / 64 /
+  256, context 1024) regenerated for `bcu1525_i8` and built for `LINUX_PCIE` on
+  `5ae12b9564de`.
+  - **The project** is the `kv260_i8` one register for register and weight file
+    for weight file; only the predicted call times differ.  Pool 177.1 MiB; on
+    the card 177.25 MiB (+1 MiB for the sequencer's ring), all of it freed by
+    `llm_close`.  `generate_llm_project.py` added `llm_bench` and the library
+    only for `LINUX`; it now adds them for every `LINUX*` target (`MATCHES
+    "^LINUX"`), `LINUX_PCIE` included.
+  - **Bit-exact:** `test_inference` passes, every entry and the re-open, with the
+    sequencer and with `INFERENCE_SEQ=0`.  `llm_bench`'s 4 × 33 logits vectors
+    (the gate prompts, 32 greedy steps each) hash to SHA-256 `22d90590838a8a43…`
+    in every issue mode.  These are the same bytes as the KV260's and the host
+    emulation's, which match the simulation (33 / 33 on each prompt).  Decode
+    at positions 32, 256 and 1000 gives the same checksums in every mode.
+    `llm_lib_check.py`: chunked prefill, threads and re-open identical.
+  - **Speed** (decode: the mean over the 128 steps; prefill: the best of 3):
+
+    | | decode (ms/token) | prefill 16 / 64 / 256 (ms) | host CPU over the bench |
+    |---|---:|---:|---:|
+    | sequencer, the wait then (spin, then the interrupt) | 29.6 | 24.0 / 70.3 / 326.2 | 2.3 s |
+    | sequencer, `INFERENCE_SEQ_SPIN_US=1000` | 21.9 | 23.0 / 68.2 / 325.4 | 2.5 s |
+    | sequencer, `INFERENCE_SEQ_WAIT=poll` | **20.9** | **22.8 / 67.4 / 322.6** | 4.4 s |
+    | host issuing (`INFERENCE_SEQ=0`) | 21.3 | 26.1 / 70.5 / 325.7 | 4.9 s |
+    | KV260, `88c703d97c53` (A53) | 24.7 | 30 / 80 / 332 | |
+
+    - Polled, a token takes 15 % less time than on the KV260, at a 25 % lower
+      kernel clock (47.8 against 40.4 tokens/s).
+    - The wait of the time loses 8.7 ms a token.  It spins for 100 µs, then
+      sleeps on the interrupt, and the decode programs are short.  The likely cost is
+      the wake: the host's cores sleep down to C8, which takes 200 µs to leave,
+      under the `powersave` governor.  The bench ran 11 662 programs with
+      85 298 kernel calls; its waits slept 4 125 times.
+    - Host CPU is user + system time over a bench of about 5–6 s; the first and
+      last rows' benches also include the re-open.
+    - By position (32 / 256 / 1000): that wait 32.1 / 40.3 / 37.4 ms,
+      polled 19.7 / 23.1 / 33.5 ms, the host issuing 20.9 / 23.8 / 32.9 ms.
+  - **ECC:** 0 corrected errors on every channel before and after every run.
+  - **The timed wait (2027-01-02).**  The sequencer backend now times its wait
+    for a program from the generated code's predictions, as the KV260's A53
+    does for a kernel (RPU_PLAN §12.1).
+    - `INFERENCE_KERNEL_EXPECT` also reaches `inference_rpu_expect()` (a weak
+      no-op outside `inference_seq.c`).  The backend records each lane's
+      prediction where it changes in the program.  At the flush it replays the
+      program's STARTs and WAITs with them to get its length.
+    - The replay's length is scaled by what earlier programs of the same shape
+      measured against it (the sequence of their STARTs' and WAITs' lanes; a
+      running mean of the ratio).  BERT's 102 programs were predicted at
+      8.71 s and measured at 8.57 s.
+    - The host sleeps with the interrupt armed until `INFERENCE_SEQ_EARLY_US`
+      (1000) before that end, then spins on STATE until
+      `INFERENCE_SEQ_SPIN_US` (100) past it, then sleeps on the interrupt.  A
+      program shorter than the margin is spun through, as are most decode
+      programs.  An over-long prediction costs one wake on the interrupt.  A
+      program that ends during the sleep without its interrupt counts as a
+      missed interrupt, as in the old wait: after four, with none ever seen,
+      the host spins.
+    - Results on the card (decode: the mean over 128 steps; host CPU: user +
+      system over the bench, without the re-open; BERT: the mean of 50):
+
+      | wait | LLM decode (ms/token) | LLM host CPU | BERT (ms) | BERT host CPU |
+      |---|---:|---:|---:|---:|
+      | timed, margin 1000 µs (default) | 21.9–22.1 | 2.3 s | 171.1 | 0.26–0.28 s |
+      | timed, margin 300 µs | 23.0 | 1.8 s | | |
+      | timed, margin 5000 µs | | | 170.7 | 0.46 s |
+      | the old wait (`INFERENCE_SEQ_EARLY_US=off`) | 29.0–29.6 | 1.9 s | 171.2 | 0.23 s |
+      | polling (`INFERENCE_SEQ_WAIT=poll`) | 21.3–21.8 | 3.2 s | 168.8–169.0 | 8.7 s |
+      | host issuing (`INFERENCE_SEQ=0`) | 21.9 | 3.4 s | 171.8 | |
+
+    - The logits are the same bytes in every mode (LLM `22d90590838a8a43…`,
+      BERT `5e5c054d8072a86c…`), `test_inference` passes, ECC stays at 0.
+    - A 300 µs margin wakes most programs on time, but each sleep that ends
+      late costs about 200 µs (the C8 exit).  It saves 0.5 s of CPU for 1 ms a
+      token.
+    - BERT runs 1.2 % slower than polled with every wait that sleeps, the old
+      one and a 5000 µs margin included, so the wake is not the cost.  The
+      likely cause is the host's work between its two programs, which runs on
+      a core that was idle.  It saves 97 % of the host's CPU.

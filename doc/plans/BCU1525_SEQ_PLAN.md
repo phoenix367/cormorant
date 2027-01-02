@@ -283,9 +283,17 @@ with card buffers, BAR0 registers and the XDMA event files.
   sequencer backend to card memory.
 - **Mode 1, streamed (first; S2, §8.4):** each batch, between two flush
   points, ends with END and goes to a card buffer in one DMA; then
-  `CTRL.START`, a spin of `INFERENCE_SEQ_SPIN_US` (100) on STATE, then
-  `poll()` on `/dev/xdma0_events_5` (the DONE / ERROR interrupt) with a 10 ms
-  re-check of STATE.  This is the R5 protocol's shape on the card.  An ERROR
+  `CTRL.START` and a timed wait: the generated code's predictions
+  (`INFERENCE_KERNEL_EXPECT`, through `inference_rpu_expect()`) replayed over
+  the batch's STARTs and WAITs, scaled by what batches of the same shape
+  measured, give its end.  The host sleeps with the interrupt armed
+  (`/dev/xdma0_events_5`, DONE / ERROR) until `INFERENCE_SEQ_EARLY_US` (1000)
+  before it, spins on STATE until `INFERENCE_SEQ_SPIN_US` (100) past it, then
+  sleeps in `poll()` on the interrupt with a 10 ms re-check of STATE
+  (`INFERENCE_SEQ_WAIT=poll`: spin only).  The first design, the spin and
+  then the sleep, lost a third of SmolLM2-135M's decode speed to the host's
+  wake from its deep idle states (CONV8_WIDE_PLAN §6).  This is the R5
+  protocol's shape on the card.  An ERROR
   prints the code, the command and the lane's registers against what the
   host recorded, and the sequencer is reset.
 - **Mode 2, resident:**

@@ -17,11 +17,22 @@
  *
  * A flush (before a host op, before the output sync, or when the program
  * buffer is full) appends END, writes the program into card memory with one
- * DMA, starts the sequencer and waits for DONE: a spin of INFERENCE_SEQ_SPIN_US
- * (default 100) on STATE, then a sleep on its interrupt (usr_irq 5,
- * <dev>_events_5; INFERENCE_SEQ_WAIT=poll keeps spinning).  The libraries of
- * every process on the host take a file lock around a program: one runs at a
- * time.
+ * DMA, starts the sequencer and waits for DONE on its interrupt (usr_irq 5,
+ * <dev>_events_5; INFERENCE_SEQ_WAIT=poll spins on STATE instead).  The wait is
+ * timed: the generated code's predictions (INFERENCE_KERNEL_EXPECT, through
+ * inference_rpu_expect()) replayed over the program's STARTs and WAITs give its
+ * length, scaled by what programs of the same shape (the sequence of their
+ * STARTs' and WAITs' lanes) measured against their prediction.  The host
+ * sleeps with the interrupt armed until INFERENCE_SEQ_EARLY_US (default 1000;
+ * "off": no timed wait) before that end, then spins on STATE until
+ * INFERENCE_SEQ_SPIN_US (default 100) past it, then sleeps on the interrupt: a
+ * program shorter than the margin is spun through.  Without a prediction it
+ * spins INFERENCE_SEQ_SPIN_US first.  A wake on the interrupt costs about
+ * 200 µs on the card's host (its cores' deep idle states), and a decode token
+ * of SmolLM2-135M is tens of programs of ~0.2 ms: with the spin alone it ran
+ * a third slower than polling; timed, within 3 %, at 30 % less CPU
+ * (CONV8_WIDE_PLAN §6).  The libraries of every
+ * process on the host take a file lock around a program: one runs at a time.
  *
  * Who drives: the sequencer, every run (SEQ_PLAN §5: issuing from the host over
  * PCIe costs more at every size, so there is no per-entry policy like the
@@ -47,6 +58,11 @@
 #define DEFAULT_RING     (1u << 20)
 #define FLUSH_TIMEOUT_S  60.0               /* INFERENCE_SEQ_TIMEOUT_S */
 #define SPIN_US_DEFAULT  100u               /* INFERENCE_SEQ_SPIN_US */
+#define EARLY_US_DEFAULT 1000               /* INFERENCE_SEQ_EARLY_US: the timed sleep ends this long before
+                                             * the predicted end (the host's idle exit is 200 µs; 300 left
+                                             * SmolLM2-135M's decode 5 % slower than polling, 1000 none) */
+#define EXPECT_MARKS     8192u              /* prediction changes a program may carry */
+#define SHAPES           256u               /* program shapes whose measured / predicted ratio is kept */
 #define WATCHDOG_DEFAULT 0xFFFFFFFFu        /* cycles from a lane's START (~20 s at 214 MHz) */
 #define SEQ_IRQ          5u                 /* usr_irq bit 5: <dev>_events_5 */
 #define SEQ_MAGIC        0x53455131u        /* "SEQ1" */
@@ -102,6 +118,17 @@ static double    s_timeout_s = FLUSH_TIMEOUT_S;
 static uint32_t  s_watchdog = WATCHDOG_DEFAULT;
 static uint32_t  s_sleeps, s_missed;        /* waits that slept; sleeps that ended without the interrupt */
 static uint32_t  s_irqs;                    /* sleeps the interrupt ended */
+/* The predictions (inference_rpu_expect), by RPU lane: the latest, and as the
+ * recorded program began; a change within the program is a mark at the word
+ * where the lane's next call will be recorded. */
+static uint32_t  s_expect[RPU_LANES], s_expect0[RPU_LANES];
+static struct { uint32_t at, lane, us; } s_marks[EXPECT_MARKS];
+static uint32_t  s_n_marks;
+static int       s_marks_lost;              /* more changes than marks: no prediction for this program */
+static double    s_early_s = EARLY_US_DEFAULT * 1e-6;   /* < 0: no timed sleep */
+static uint32_t  s_timed, s_predicted;      /* timed sleeps; programs with a prediction */
+static double    s_pred_total_s, s_meas_total_s;        /* ... their predicted and measured lengths */
+static struct { uint32_t key; double ratio; } s_shape[SHAPES];   /* measured / predicted, by shape */
 
 static double now_s(void)
 {
@@ -163,6 +190,9 @@ static int attach_core(unsigned ring_bytes)
     s_ring_words = (uint32_t *)host;
     s_ring_bytes = ring_bytes - 4u;         /* the last word for END */
     s_words = 0u;
+    s_n_marks = 0u;                         /* a program left unflushed took its marks with it */
+    s_marks_lost = 0;
+    memcpy(s_expect0, s_expect, sizeof s_expect);
     s_error = 0;
     s_enabled = 0;
     s_lock_fd = inference_pcie_lock_file("seq");
@@ -170,6 +200,8 @@ static int attach_core(unsigned ring_bytes)
     s_events_fd = env && !strcmp(env, "poll") ? -1 : inference_pcie_events(SEQ_IRQ);
     env = getenv("INFERENCE_SEQ_SPIN_US");
     if (env) s_spin_s = 1e-6 * (double)strtoul(env, NULL, 10);
+    env = getenv("INFERENCE_SEQ_EARLY_US");
+    if (env) s_early_s = !strcmp(env, "off") ? -1.0 : 1e-6 * (double)strtol(env, NULL, 10);
     env = getenv("INFERENCE_SEQ_TIMEOUT_S");
     if (env && strtod(env, NULL) > 0.0) s_timeout_s = strtod(env, NULL);
     env = getenv("INFERENCE_SEQ_WATCHDOG");
@@ -225,10 +257,12 @@ void inference_rpu_detach(void)
     const char *env = getenv("INFERENCE_SEQ_STATS");
     if (!s_ctrl) return;
     if (env && strcmp(env, "0") != 0)
-        fprintf(stderr, "inference_seq: %u programs, %u words, %u kernel calls; waits: %u slept, "
-                        "%u woken by the interrupt%s\n",
-                s_flushes, s_words_total, s_calls, s_sleeps, s_irqs,
-                s_events_fd >= 0 ? "" : " (no interrupt: the host polls)");
+        fprintf(stderr, "inference_seq: %u programs, %u words, %u kernel calls; waits: %u timed sleeps, "
+                        "%u slept, %u woken by the interrupt%s; %u programs predicted at %.1f ms, "
+                        "measured %.1f ms\n",
+                s_flushes, s_words_total, s_calls, s_timed, s_sleeps, s_irqs,
+                s_events_fd >= 0 ? "" : " (no interrupt: the host polls)",
+                s_predicted, 1e3 * s_pred_total_s, 1e3 * s_meas_total_s);
     enable(0);
     s_ctrl = NULL;
     s_mode = INFERENCE_RPU_MODE_A53;
@@ -317,14 +351,82 @@ static void dump_program(uint32_t pos, uint32_t lane)
     }
 }
 
+void inference_rpu_expect(unsigned k, unsigned us)
+{
+    unsigned lane;
+    if (k >= s_n_kernels) return;           /* the project's kernel k, as inference_rpu_start() takes it */
+    lane = s_kernels[k].lane;               /* the predictions are kept by the program's lanes */
+    if (lane >= RPU_LANES || s_expect[lane] == us) return;
+    s_expect[lane] = us;
+    if (s_words == 0u) {                    /* before the program's first command */
+        s_expect0[lane] = us;
+    } else if (s_n_marks < EXPECT_MARKS) {
+        s_marks[s_n_marks].at = s_words;
+        s_marks[s_n_marks].lane = lane;
+        s_marks[s_n_marks].us = us;
+        s_n_marks++;
+    } else {
+        s_marks_lost = 1;
+    }
+}
+
+/* The recorded program's predicted length in seconds (0: unknown): its
+ * STARTs and WAITs replayed with each lane's predicted call length.  A START
+ * runs its lane from the sequencer's time (or the lane's last end, if later);
+ * a WAIT moves the sequencer's time to its lane's end.  *key: the program's
+ * shape, a hash of its STARTs' and WAITs' lanes in order. */
+static double predict_s(uint32_t *key)
+{
+    double t = 0.0, end[RPU_LANES] = {0.0}, cur[RPU_LANES];
+    uint32_t i = 0u, m = 0u, k, priced = 0u, h32 = 2166136261u;
+    if (s_marks_lost) return 0.0;
+    for (k = 0u; k < RPU_LANES; k++) cur[k] = 1e-6 * (double)s_expect0[k];
+    while (i < s_words) {
+        const uint32_t h = s_ring_words[i], op = RPU_CMD_OP(h), lane = RPU_CMD_LANE(h);
+        for (; m < s_n_marks && s_marks[m].at <= i; m++) cur[s_marks[m].lane] = 1e-6 * (double)s_marks[m].us;
+        if (lane < RPU_LANES && op == RPU_OP_START) {
+            end[lane] = (t > end[lane] ? t : end[lane]) + cur[lane];
+            priced += cur[lane] > 0.0;
+            h32 = (h32 ^ (op << 8 | lane)) * 16777619u;
+        } else if (lane < RPU_LANES && op == RPU_OP_WAIT) {
+            if (end[lane] > t) t = end[lane];
+            h32 = (h32 ^ (op << 8 | lane)) * 16777619u;
+        }
+        i += 1u + (op == RPU_OP_REGS ? RPU_CMD_N(h) : op == RPU_OP_REGSO ? 1u + RPU_CMD_N(h) : 0u);
+    }
+    for (k = 0u; k < RPU_LANES; k++) if (end[k] > t) t = end[k];
+    *key = h32;
+    return priced ? t : 0.0;
+}
+
+/* A program finished without its interrupt: after a few with none ever seen, spin. */
+static void irq_missed(void)
+{
+    if (++s_missed >= 4u && s_irqs == 0u) {
+        fprintf(stderr, "inference_seq: the sequencer's interrupt (usr_irq %u) does not arrive: "
+                        "the host spins on its state (INFERENCE_SEQ_WAIT=poll)\n", SEQ_IRQ);
+        s_events_fd = -1;
+    }
+}
+
 /* Run the recorded program: END, one DMA into card memory, START, wait. */
 void inference_rpu_flush(void)
 {
     volatile uint32_t *q = s_ctrl;
     uint32_t st;
-    double t0;
+    double t0, raw, pred, wake, spin_end;
+    uint32_t key = 0u, slot;
+    int unseen = 0;                         /* it ended while the host slept, unannounced */
     if (!q || s_words == 0u) return;
     s_ring_words[s_words++] = RPU_CMD_WORD(SEQ_OP_END, 0u, 0u);
+    /* the timed wait: asleep with the interrupt armed until s_early_s before the
+     * predicted end (the replay, scaled by the shape's measured ratio), then a
+     * spin to s_spin_s past it; without a prediction the spin runs from the start */
+    raw = s_events_fd >= 0 && s_early_s >= 0.0 ? predict_s(&key) : 0.0;
+    slot = key % SHAPES;
+    pred = raw * (s_shape[slot].key == key && s_shape[slot].ratio > 0.0 ? s_shape[slot].ratio : 1.0);
+    wake = raw > 0.0 && pred > s_early_s ? pred - s_early_s : 0.0;   /* raw > 0: s_early_s >= 0 */
+    spin_end = (raw > 0.0 ? pred : 0.0) + s_spin_s;
     if (s_lock_fd >= 0) flock(s_lock_fd, LOCK_EX);
     /* from IDLE: a STATE read after the START write then shows RUN, DONE or ERROR,
      * never the last program's DONE (the card's AXI-Lite may order the two either
@@ -374,7 +476,23 @@ void inference_rpu_flush(void)
             st = state_wait(ST_DONE, ST_ERROR, 1.0);
             break;
         }
-        if (s_events_fd >= 0 && t > s_spin_s) {
+        if (s_events_fd >= 0 && t < wake) {
+            struct pollfd pfd = {s_events_fd, POLLIN, 0};
+            const double d = wake - t < 1.0 ? wake - t : 1.0;
+            struct timespec ts;
+            uint32_t ev;
+            ts.tv_sec = (time_t)d;
+            ts.tv_nsec = (long)((d - (double)ts.tv_sec) * 1e9);
+            s_timed++;
+            if (ppoll(&pfd, 1, &ts, NULL) > 0 && (pfd.revents & POLLIN)) {
+                (void)!read(s_events_fd, &ev, sizeof ev);   /* ended sooner than predicted */
+                s_irqs++;
+            } else if (((st = q[S_STATE] & 7u)) == ST_DONE || st == ST_ERROR) {
+                unseen = 1;
+                irq_missed();
+                break;
+            }
+        } else if (s_events_fd >= 0 && t > spin_end) {
             struct pollfd pfd = {s_events_fd, POLLIN, 0};
             uint32_t ev;
             s_sleeps++;
@@ -382,12 +500,7 @@ void inference_rpu_flush(void)
                 (void)!read(s_events_fd, &ev, sizeof ev);
                 s_irqs++;
             } else if (((st = q[S_STATE] & 7u)) == ST_DONE || st == ST_ERROR) {
-                /* finished without its interrupt: after a few with none ever seen, spin */
-                if (++s_missed >= 4u && s_irqs == 0u) {
-                    fprintf(stderr, "inference_seq: the sequencer's interrupt (usr_irq %u) does not arrive: "
-                                    "the host spins on its state (INFERENCE_SEQ_WAIT=poll)\n", SEQ_IRQ);
-                    s_events_fd = -1;
-                }
+                irq_missed();
                 break;
             }
         }
@@ -403,6 +516,23 @@ void inference_rpu_flush(void)
         s_error = code ? (int)code : -1;
     } else if (st == ST_DONE) {
         s_calls += q[S_CALLS];
+        if (raw > 0.0 && !unseen) {         /* the shape's ratio: a wake on the interrupt adds its
+                                             * latency, less than the margin, so the next wait is
+                                             * still early enough; an end found after a sleep
+                                             * without the interrupt has no time */
+            const double meas = now_s() - t0;
+            double r = meas / raw;
+            r = r < 0.0625 ? 0.0625 : r > 16.0 ? 16.0 : r;   /* the card's BERT: 0.2 of the cost model */
+            if (s_shape[slot].key == key && s_shape[slot].ratio > 0.0) {
+                s_shape[slot].ratio = 0.75 * s_shape[slot].ratio + 0.25 * r;
+            } else {
+                s_shape[slot].key = key;
+                s_shape[slot].ratio = r;
+            }
+            s_predicted++;
+            s_pred_total_s += pred;
+            s_meas_total_s += meas;
+        }
     } else {
         s_error = -1;
     }
@@ -413,6 +543,9 @@ out:
     s_flushes++;
     s_words_total += s_words;
     s_words = 0u;
+    memcpy(s_expect0, s_expect, sizeof s_expect);   /* the next program starts from the latest */
+    s_n_marks = 0u;
+    s_marks_lost = 0;
 }
 
 static void room(uint32_t words)

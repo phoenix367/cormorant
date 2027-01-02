@@ -88,6 +88,12 @@ int  inference_rpu_error(void);
 /* Record a Start / a wait of kernel k (kernel_id_t). */
 void inference_rpu_start(unsigned k);
 void inference_rpu_wait(unsigned k);
+/* The predicted length of kernel k's calls from here on, in microseconds (0:
+ * unknown), from inference_irq_expect() — the generated code's
+ * INFERENCE_KERNEL_EXPECT.  The BCU-1525's command sequencer backend
+ * (inference_seq.c) times its wait for a program from them; elsewhere a weak
+ * no-op (inference_irq.c). */
+void inference_rpu_expect(unsigned k, unsigned us);
 
 typedef struct {
     uint32_t batches, calls, waits;   /* since the firmware started (every library) */

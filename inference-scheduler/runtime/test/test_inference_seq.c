@@ -18,19 +18,25 @@
  *     an error program and the return to host issue.
  *
  * Also the card-memory allocator: first fit, reuse after free, ranges of a
- * process that is gone, a full region; and the design-ID checks of
- * inference_pcie_open().
+ * process that is gone, a full region; the design-ID checks of
+ * inference_pcie_open(); and the timed wait (the fake kernels take
+ * E_call_us a call, the events file is a FIFO the fake card writes at DONE):
+ * a lost interrupt makes the host spin, the host sleeps through most of a
+ * program it predicts, the interrupt ends a sleep that was predicted too long.
  *
  * usage: test_inference_seq DIR      (prints PASS / FAIL lines; exit 0 = all passed)
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "inference_pcie.h"
@@ -57,6 +63,18 @@ typedef struct { unsigned lane; uint32_t regs[64]; } job_t;
 static job_t E_jobs[MAX_JOBS];
 static volatile unsigned E_n_jobs;
 static unsigned E_programs;
+static volatile unsigned E_call_us;          /* how long a fake kernel call takes */
+static volatile int E_irq_on;                /* the fake card raises usr_irq 5 */
+static int E_irq_fd = -1;                    /* its events file, a FIFO the card side holds open */
+
+/* DONE / ERROR, as IRQ_STATUS bit b: the interrupt where IRQ_ENABLE has it */
+static void seq_irq(volatile uint32_t *q, uint32_t b)
+{
+    const uint32_t ev = 1u;
+    q[0x10 / 4] |= b;
+    if (E_irq_on && E_irq_fd >= 0 && (q[0x14 / 4] & b))
+        if (write(E_irq_fd, &ev, sizeof ev) != (ssize_t)sizeof ev) perror("fake interrupt");
+}
 
 static void seq_error(volatile uint32_t *q, uint32_t code, uint32_t info, uint32_t pc)
 {
@@ -64,7 +82,7 @@ static void seq_error(volatile uint32_t *q, uint32_t code, uint32_t info, uint32
     q[0x30 / 4] = info;
     q[0x24 / 4] = pc;
     q[0x0C / 4] = 4u;                        /* ERROR */
-    q[0x10 / 4] |= 4u;
+    seq_irq(q, 4u);
 }
 
 static void run_program(volatile uint32_t *q)
@@ -90,7 +108,7 @@ static void run_program(volatile uint32_t *q)
         if (op == 6u) {                      /* END */
             q[0xA0 / 4] = calls;
             q[0x0C / 4] = 3u;                /* DONE */
-            q[0x10 / 4] |= 1u;
+            seq_irq(q, 1u);
             break;
         }
         if ((op == RPU_OP_REGS || op == RPU_OP_REGSO || op == RPU_OP_START || op == RPU_OP_WAIT) &&
@@ -113,6 +131,7 @@ static void run_program(volatile uint32_t *q)
                 for (i = 0u; i < 64u; i++) E_jobs[E_n_jobs].regs[i] = k[4u + i];
                 __atomic_store_n(&E_n_jobs, E_n_jobs + 1u, __ATOMIC_RELEASE);
             }
+            if (E_call_us) usleep(E_call_us);
             calls++;
             pc++;
         } else if (op == RPU_OP_WAIT) {
@@ -164,7 +183,13 @@ static int make_card(const char *dir)
     snprintf(path, sizeof path, "%s/xdma0_c2h_0", dir);
     unlink(path);
     if (symlink(mem, path) != 0) return -1;
-    return 0;
+    /* the sequencer's interrupt: held open read-write, so the library's read-only open
+     * does not block */
+    snprintf(path, sizeof path, "%s/xdma0_events_5", dir);
+    unlink(path);
+    if (mkfifo(path, 0644) != 0) return -1;
+    E_irq_fd = open(path, O_RDWR | O_NONBLOCK);
+    return E_irq_fd < 0 ? -1 : 0;
 }
 
 /* layout 2 (the sequencer), channel C0 built, kernel set; C0 calibrated, kernel clock locked */
@@ -203,8 +228,9 @@ static uint32_t rnd(void)
 }
 
 /* A job as a generated run_*() issues it: some registers written through the
- * driver's base (the shadow page while the sequencer drives), Start, maybe a wait. */
-static void job(unsigned k, unsigned changes)
+ * driver's base (the shadow page while the sequencer drives), Start, a wait
+ * (wait < 0: maybe). */
+static void job_w(unsigned k, unsigned changes, int wait)
 {
     volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)g_base[k];
     unsigned i;
@@ -219,8 +245,10 @@ static void job(unsigned k, unsigned changes)
     memcpy(g_expect[g_n_expect].regs, g_model[k], sizeof g_model[k]);
     g_n_expect++;
     inference_rpu_start(k);
-    if (rnd() & 1u) inference_rpu_wait(k);
+    if (wait < 0 ? (int)(rnd() & 1u) : wait) inference_rpu_wait(k);
 }
+
+static void job(unsigned k, unsigned changes) { job_w(k, changes, -1); }
 
 static void check_jobs(const char *what)
 {
@@ -237,6 +265,77 @@ static void check_jobs(const char *what)
     }
     CHECK(bad == 0u, "%s: %u jobs started with other registers than the host wrote", what, bad);
     if (!bad && E_n_jobs == g_n_expect) printf("PASS %s (%u jobs)\n", what, g_n_expect);
+}
+
+static double now(clockid_t c)
+{
+    struct timespec ts;
+    clock_gettime(c, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+/* One program on ConvKernel's lane: `calls` jobs, each waited on; its wall and
+ * this thread's CPU time. */
+static void timed_program(unsigned calls, double *wall, double *cpu)
+{
+    const double w0 = now(CLOCK_MONOTONIC), c0 = now(CLOCK_THREAD_CPUTIME_ID);
+    unsigned i;
+    inference_rpu_enter(0);
+    for (i = 0u; i < calls; i++) job_w(1u, 2u, 1);
+    inference_rpu_flush();
+    *wall = now(CLOCK_MONOTONIC) - w0;
+    *cpu = now(CLOCK_THREAD_CPUTIME_ID) - c0;
+}
+
+static void test_timed_wait(void)
+{
+    inference_rpu_stats_t st;
+    double wall, cpu, walls = 0.0, cpus = 0.0, first = 0.0;
+    unsigned i;
+    const int before = failures;
+    unsetenv("INFERENCE_SEQ_WAIT");              /* the interrupt, the timed wait (1000 us early) */
+    E_call_us = 2000u;
+
+    /* the interrupt lost, a prediction 10x too long (4 calls: 80 ms, 8 run): the
+     * host sleeps to the prediction, then after four such programs it spins */
+    E_irq_on = 0;
+    CHECK(inference_rpu_select(1u << 16) == 1 && inference_rpu_stats(&st) == 0 && st.doorbell == 1u,
+          "no interrupt to wait on");
+    inference_rpu_expect(1u, 20000u);
+    for (i = 0u; i < 4u; i++) {
+        timed_program(4u, &wall, &cpu);
+        if (i == 0u) first = wall;
+    }
+    CHECK(first > 0.060, "the first program did not sleep to its prediction: %.1f ms", 1e3 * first);
+    CHECK(inference_rpu_stats(&st) == 0 && st.doorbell == 0u && st.irq_missed[5] == 4u,
+          "four programs without their interrupt: still sleeping on it (missed %u)", st.irq_missed[5]);
+    timed_program(4u, &wall, &cpu);
+    CHECK(wall < 0.040, "spinning, a program of 8 ms took %.1f ms", 1e3 * wall);
+    inference_rpu_detach();
+
+    /* the interrupt there, the prediction right (4 calls of 5 ms): asleep most of the time */
+    E_irq_on = 1;
+    E_call_us = 5000u;
+    CHECK(inference_rpu_select(1u << 16) == 1, "select");
+    inference_rpu_expect(1u, 5000u);
+    for (i = 0u; i < 6u; i++) {
+        timed_program(4u, &wall, &cpu);
+        walls += wall;
+        cpus += cpu;
+    }
+    CHECK(cpus < 0.5 * walls, "programs of 20 ms predicted right: %.1f ms of CPU in %.1f ms", 1e3 * cpus,
+          1e3 * walls);
+    /* predicted 10x too long: the interrupt ends the sleep */
+    inference_rpu_expect(1u, 50000u);
+    timed_program(4u, &wall, &cpu);
+    CHECK(wall < 0.100, "a program of 20 ms predicted at 200: the interrupt did not end the sleep (%.1f ms)",
+          1e3 * wall);
+    CHECK(inference_rpu_error() == 0, "error %d", inference_rpu_error());
+    inference_rpu_detach();
+    E_call_us = 0u;
+    check_jobs("timed wait: sequencer jobs == host registers");
+    if (failures == before)
+        printf("PASS timed wait (asleep %.0f %% of the programs)\n", 100.0 * (1.0 - cpus / walls));
 }
 
 static void test_allocator(void)
@@ -362,6 +461,8 @@ int main(int argc, char **argv)
               "kernel %u's base not restored", i);
     inference_rpu_detach();
     CHECK(inference_rpu_mode() == -1, "attached after detach");
+
+    test_timed_wait();
 
     E_stop = 1;
     pthread_join(th, NULL);
