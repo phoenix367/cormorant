@@ -454,3 +454,240 @@ resources.
       one and a 5000 µs margin included, so the wake is not the cost.  The
       likely cause is the host's work between its two programs, which runs on
       a core that was idle.  It saves 97 % of the host's CPU.
+
+## 7. Card memory interleave
+
+Started 2027-01-02.  A trace of SmolLM2-135M's decode on `5ae12b9564de`
+(the sequencer's trace ring, §8) puts 12.6 of a token's 21.9 ms in GEMVs.
+They run 2.1–2.7 times slower than E2's ideal-memory rate
+(1.05 · K · M / 128 + 676 cycles):
+
+| GEMV (ConvKernel8 roles) | weights | cycles | stream rate | ideal cycles |
+|---|---:|---:|---:|---:|
+| the linears' shape `288 48 64 → 1 48 32`, kw 2 | 0.88 MB | 16 825 | 11.3 GB/s | ~7 900 |
+| the LM head `288 768 64 → 1 768 32` | 14.2 MB | 320 641 | 9.5 GB/s | ~117 000 |
+
+Every buffer of a library sits in one DDR4 channel (the runtime's region,
+channel 0 from 4 GiB), so the stream gets one channel's ~13 GB/s, not the
+27.4 GB/s of the kernel's two 512-bit read ports.
+
+**The design (layout 3).**
+- An interleaved window at `1 << 38`: its 4 KiB pages go round robin over
+  channels 0 .. 2^k − 1 (k = 2 with all four built, 1 with C0–C1).  Window
+  offset `a` is channel `a[12 +: k]` at in-channel offset
+  `{a[37 : 12 + k], a[11:0]}`.
+  - This is a permutation of address bits.  Every window page is one page of
+    one channel, and the window holds 2^k times the smallest module (128 GiB on
+    the card).
+  - An AXI burst never crosses 4 KiB, so each burst stays in one channel, and
+    a stream's bursts spread over all of them.  Addresses below bit 38 are
+    unchanged.
+- `hw/bcu1525/rtl/bcu_mem_alias.v` sits between every memory master and
+  `ic_mem`: the XDMA, the four kernels' ports and the sequencer, 12 in all.
+  - It remaps the AW and AR addresses into a two-entry register slice each
+    (full rate; it cuts the masters' address paths from the crossbar's decode).
+    W, B and R pass through.
+  - `bd.tcl` (`bcu::alias`) writes one copy per set of master declarations
+    (read / write mode, outstanding counts, burst length, threads): a module
+    reference's interface parameters are read-only, so each copy carries its
+    master's in its HDL (7 variants).
+  - Each master sees `SEG_mem_aliasNN_reg0`, 512 GiB at 0.  Each alias sees the
+    four channels at `c << 36`, as the masters did.
+- Design ID layout 3 (`0xBC153F08` for the 8-bit set on C0–C3).  Other channel
+  sets stay at layout 2, without the window.
+- **Runtime** (`inference_pcie.c`): on layout 3 without `INFERENCE_PCIE_MEM`,
+  the region is the window from 4 GiB into each channel: `0x4400000000`, 8 GiB.
+  A region in the window needs layout 3 and every interleaved channel
+  calibrated.  The fake-card test covers both (`test_runtime_seq.py`).
+- **`bcu_card.py selftest`** on layout 3 runs the ADD once more in the window.
+  Its a, b and c start on pages of different channels.
+
+**Checks so far.**
+- Verilator lint is clean.  Random-address tests of the map (2 M addresses
+  for each k) give no mismatches, and 64 K consecutive pages map to distinct
+  pages.
+- The slice under random valid / ready traffic loses, duplicates and reorders
+  nothing, holds at most two entries, and passes one beat a cycle with ready
+  high.
+- `build.tcl -bd-only`: no critical warnings, and every crossbar slot declares
+  its master's values.  Two things differ from before: `HAS_BURST` is now 1
+  (every kernel drives INCR), and the sequencer's ID width is 1 instead of 0.
+
+**Expected:** GEMVs near the two ports' rate, about 12.6 → 6 ms a token for
+SmolLM2-135M.  Every model's buffers gain, BERT's included.  The build is
+running, with §9's two changes (restarted 2027-01-02 17:20: the first one
+stopped at `opt_design` on a black box, the sequencer edited while it ran).
+
+## 8. The decode's host gaps
+
+The same trace: a decode token ran 91 sequencer programs, 16.2 ms inside them
+and 7.6 ms between them.  Each program ends at a host op, and a program runs
+to its end before the host op starts.
+
+- **90 of the 91 ends are the host softmaxes:** 30 layers × 3 KV groups.
+  - Each softmax reads its scores (6 KB, one c2h transfer) and writes P (6 KB,
+    one h2c transfer).
+  - The decode softmax stays on the host: 3 query columns a group are below
+    the softmax unit's 16-column block, and the heads' exponents differ
+    (SOFTMAX_PLAN).
+- XDMA transfers of at most 64 KiB took 14.6 µs on average, interrupt-driven
+  (`poll_mode=0`).  That is 27 432 h2c and 23 305 c2h transfers over the bench.
+
+**The grouped order and one softmax call a layer.**
+- Platform key `host` (`"pcie"` in `bcu1525.json` and `bcu1525_i8.json`).
+  With it, the Llama frontend issues a layer's decode attention in the order
+  `"grouped"` (`graph_builder.group_order`): every q·Kᵀ, then the softmaxes,
+  then every P·V.  One program ends per layer, not one per group.
+  - The softmaxes are one host call: `LlmAttnSoftmax` with `groups` = KV.  It
+    reads the groups' scores as one tensor [KV·C][G·T], written in place by the
+    q·Kᵀ calls (an in-place Concat, `CodeGenerator._merge_in_place`).  It writes
+    P as one tensor [KV·G·T][C], which the P·V calls read through Slice views.
+  - So a layer reads and writes card memory once each (18 KB), not three times
+    each.  The generated C loops `llm_attn_softmax` over the groups; the numbers
+    are unchanged.
+  - A softmax on the unit keeps `"ahead1"`, where it overlaps ConvKernel.  So
+    does a layer whose group pieces would not be 64-byte aligned.
+- On `5ae12b9564de`, SmolLM2-135M's bench (4 prompts × 32 steps), two
+  alternating runs each:
+
+  | decode | programs (bench) | decode (ms/token) | host CPU |
+  |---|---:|---:|---:|
+  | `ahead1` (before) | 11 653 | 21.99 / 21.86 | 2.3 s |
+  | `grouped`, a call per group | 7 813 | 21.27 / 21.23 | 2.3 s |
+  | `grouped`, one call a layer (now) | 3 973 | **19.79 / 20.27** | 2.2 s |
+
+  - At positions 32 / 256 / 1000 (the mean of 8 steps): 22.9 / 27.1 / 36.8 ms
+    before, 18.7 / 22.3 / 31.4 ms now.
+  - The logits hash to `22d90590838a8a43…` in every run, the per-position
+    checksums are equal, and ECC stays at 0.
+  - The host emulation of the generated C matches the simulation
+    (`test_llama.py` `TestHostEmulation`, fixture `tiny_grouped`).
+- The grouped order alone saves 0.7 ms a token.  A program boundary is cheap
+  (about 10 µs).  The four transfers a layer that the one call removes save
+  another 1.3 ms, about 11 µs each.
+
+**XDMA `poll_mode=1`** (2027-01-02, the driver reloaded with `insmod
+xdma.ko poll_mode=N`; `modprobe xdma` finds the kernel's own `xdma`, a
+different driver without the device files, so the driver is now built as
+`cormorant_xdma`, `board/bcu1525/cormorant_xdma/`).  Same bitstream and bench,
+alternating runs:
+
+| | decode (ms/token) | decode at 256 / 1 000 (mean of 8) | prefill 16 / 256 (ms) | BERT (ms, mean of 50) |
+|---|---:|---:|---:|---:|
+| `poll_mode=0` (interrupts) | 20.11 / 20.13 | 21.6 – 21.9 / 33.1 | 63.9 / 304.4 | 171.1 / 170.5 |
+| `poll_mode=1` | **18.97 / 18.86** | 20.5 – 22.1 / 35.0 – 35.1 | 63.5 / 304.2 | 170.9 / 170.8 |
+
+- The bench's decode is 1.2 ms a token faster (6 %), about 13 µs on each of
+  a token's ~90 transfers.  Prefill and BERT don't change.
+- The steps at position 1 000 vary more and are slower on average (best 30.5
+  against 32.5 ms).
+- The logits hash the same in every run and ECC stays at 0.  The process's
+  CPU time is the same (2.2 s a bench), but the driver's polling threads
+  aren't counted in it.
+- §9 leaves a token about 3 transfers, so the setting stays at 0 (the
+  default) until the next bitstream is measured.
+
+**Still open:**
+- The decode softmax on the unit: §9.
+- The sequencer's YIELD (BCU1525_SEQ_PLAN §5, mode 2): replaced by §9's
+  programs kept on the card.
+
+## 9. The decode on the card alone
+
+Started 2027-01-02.  After §8, a decode token on `5ae12b9564de` is still 31
+programs.  Each layer's softmax is a host op, so the layer's program ends
+there, and the host records every program again and sends it: about 12 500
+words (49 KiB) a token.  Each layer's softmax also reads its scores and
+writes P over PCIe (18 KB).  Two changes for the next card bitstream take
+the host out of the token: the softmax runs on the card, and the programs
+stay on the card.
+
+**The decode softmax on the card: the narrow column mode.**
+- VectorOPKernel8 built with `SMX_NARROW = 1` (platform key
+  `kernels.vectorop.smx_narrow`, in `bcu1525_i8.json` only).
+  - Op 11 with `smx_ncol` bit 31 takes one KV group's 1–8 query columns, one
+    word a key, each column at its own right shift Cs + off_q
+    (VECTOROP_I8_RTL_KERNEL.md, "The narrow softmax mode").
+  - The column mode needs 16 columns and one exponent; a decode group has
+    G = 3 heads, each with its own score exponent.
+  - 1 024 keys × 3 columns take 2 733 cycles, 12.8 µs at 214 MHz.
+  - Tests: `TestVectorOpI8RtlNarrow`, 3 000 random jobs and the lint.
+- **The scheduler:** the Llama frontend's `dsmx` (the policy's `+dsmx`;
+  `llm_project.py` turns it on where the platform has the mode).
+  - Each group's q·Kᵀ writes its scores keys-major, 8 lanes a key, through
+    ConvKernel8's y pattern.
+  - `LlmAttnSoftmaxNarrowNode` runs the group's softmax in one call; P·V
+    reads P as before.
+  - The specification is `vectorop_smx.softmax_narrow`.  The host emulation
+    of a tiny model matches the simulation (`test_attn8.py`
+    `TestLlama8NarrowSoftmax`).
+- **Numerics:** the decode gets the unit's integer softmax (within 1 LSB of
+  the exact one) instead of the host's double softmax, as the prefill has had
+  since `vsmx`.  SmolLM2-135M (`llm_study.py`, 12 prompts, 3 held-out windows
+  of 1 024 tokens; P8 = `pow2+sink+p12+vsmx+rowops+drope+i8a16+i8r1+i8p16`):
+
+  | policy | top-1 tf / resp / held | KL tf / held | ppl (float 15.598) | greedy answers = float |
+  |---|---|---|---:|---:|
+  | P8 | 0.9518 / 0.9586 / 0.9521 | 0.0141 / 0.0085 | 15.727 | 4 / 12 |
+  | P8 + dsmx | 0.9518 / 0.9586 / 0.9521 | 0.0141 / 0.0085 | 15.727 | 3 / 12 |
+
+  - The teacher-forced columns run every position as a prefill, where the
+    unit's softmax already runs (`vsmx`), so they are equal by construction.
+    With `dsmx` the decode computes what they measure; the host's softmax
+    in the decode was the exception.
+  - Only the greedy answers go through decode steps.  Tokens equal to
+    float's before the first difference, per prompt: P8 `8 6 0 18 18 12 128
+    79 7 10 19 44`, + dsmx `8 17 0 18 25 12 22 79 7 10 19 44`.  Two answers
+    follow float longer and one shorter.
+  - Verdict: GO, the prefill's numerics in the decode.  The study took 42
+    min and 5.7 GB (`llm_study.py study --policies` P8, P8+dsmx).
+
+**Row-ops jobs one by one on the card.**  On a `pcie` host,
+`CodeGenerator._compute_ro_chains` makes no descriptor chains.  A chain's
+descriptors are written into card memory on every run, and a decode chain
+carries the position.  The sequencer issues a job's registers at 3 cycles a
+word.
+
+**Programs kept on the card: the sequencer's ISA 2** (BCU1525_SEQ_PLAN §2,
+§3.3, §5).
+- `CALC` writes a lane's register computed from a variable register:
+  `min(roundup(VAR + A, 2^q), C) · M + B`.  `VAR0` is the position.
+- The generated code names each register that follows the position:
+  `INFERENCE_SEQ_CALC` → `inference_rpu_calc()`, emitted by
+  `kernels.seq_calc` on `pcie` platforms only (the KV260's projects are
+  unchanged).
+
+  | call | register | value |
+  |---|---|---|
+  | RowOpsKernel8, RoPE of q and k | b (64-bit) | the table + pos · 512 |
+  | RowOpsKernel8, the K and V cache rows | c (64-bit) | the cache + pos · 64 |
+  | ConvKernel8 q·Kᵀ | out_ch | keys = min(roundup(pos + 1, 16), 1 024) |
+  | ConvKernel8 P·V (kw = 1) | in_ch | keys |
+  | VectorOPKernel8 narrow softmax | size, b_inc | keys |
+  | | smx_mask | (pos + 1) \| 1 << 16 |
+
+  SmolLM2-135M's decode has 570 of them.  They cover every register that
+  depends on the position, but the row-ops jobs' row count, which is 1 below
+  the context.
+- **The runtime** (`inference_seq.c`):
+  - an entry's B is the value the call wrote minus its term at this position,
+    so the entry gives exactly what the call wrote.  A wrong annotation only
+    makes the program differ between positions;
+  - programs go to a 16 MiB range of card memory (`INFERENCE_SEQ_CACHE_KB`,
+    0 = off), found by a hash of their words and compared word for word with
+    the host copy.  A program found starts where it is, without a DMA; a full
+    range starts over;
+  - on an ISA 1 bitstream the annotations are ignored.
+- **Result:** SmolLM2-135M's decode step is one program, the same at every
+  position, sent once.  Left on the host each token: the embedding row in
+  (2.3 KB), `VAR0`, START, the wait and the logits out (196 KB).
+- **Checks so far:**
+  - the fake card (`test_inference_seq.c`): random annotations on ISA 1 and
+    ISA 2, each job's registers equal to the host's; decode steps at 7
+    positions reuse one set of programs;
+  - the sequencer's testbench: `CALC` entries against the formula;
+  - the 135M library builds for `LINUX_PCIE`.
+
+**Expected:** the host's part of a token goes from 31 program ends and
+18 KB of softmax traffic a layer to one program end, against 19.8 ms a token
+now.  The card measurements come with the next bitstream.

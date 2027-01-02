@@ -16,12 +16,16 @@
  *
  * <dev> is the environment variable INFERENCE_PCIE_DEV (default /dev/xdma0).
  *
- * Card memory: DDR4 channel c at c << 36.  The buffers come from one
+ * Card memory: DDR4 channel c at c << 36; from layout 3 (design ID bits 15:12)
+ * also the interleaved window at 1 << 38, whose 4 KiB pages go round robin over
+ * channels 0 .. 2^k - 1 (every channel's bandwidth for one stream,
+ * doc/plans/CONV8_WIDE_PLAN.md §7).  The buffers come from one
  * allocator that every library of every process on the host shares: its
  * table is a file in /dev/shm (cormorant-xdma0-mem for /dev/xdma0), changed under a
  * file lock, each range tagged with its process — a range whose process is
  * gone is reused.  The region is INFERENCE_PCIE_MEM = "base:bytes" (default
- * 0x100000000:0x200000000: channel 0 from 4 GiB, 8 GiB); its channels must
+ * 0x100000000:0x200000000: channel 0 from 4 GiB, 8 GiB; layout 3: the window
+ * from 4 GiB into each channel, 8 GiB: 0x4400000000 with four); its channels must
  * have calibrated (an uncalibrated controller stalls the card's bus, which
  * froze the host once), or inference_pcie_open() refuses.
  */

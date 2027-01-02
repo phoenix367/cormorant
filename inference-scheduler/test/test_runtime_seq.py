@@ -8,8 +8,12 @@ doc/plans/BCU1525_SEQ_PLAN.md §5).
   against a fake card (runtime/test/test_inference_seq.c: the XDMA device files as
   regular files, a thread playing the sequencer): every job the sequencer starts
   sees the registers the host wrote for it, errors, the card-memory allocator;
-- one recorder: the sequencer backend's enable / room / start / wait are the
-  Cortex-R5 backend's (runtime/inference_rpu.c), word for word;
+  the sequencer's ISA 2 — registers computed from its variable register (CALC) and
+  a decode step's programs found in card memory at every position
+  (doc/plans/CONV8_WIDE_PLAN.md §9);
+- one recorder: the sequencer backend's enable / room / wait and its Start
+  without computed registers (record_start) are the Cortex-R5 backend's
+  (runtime/inference_rpu.c), word for word;
 - the generated inference_buf.c (its PCIe section, the drivers' Initialize on
   the BAR0 slots) and CMakeLists.txt (the LINUX_PCIE target);
 - a generated project built for LINUX_PCIE, warning-free, where the kernels'
@@ -76,7 +80,10 @@ class TestFakeCard(unittest.TestCase):
             self.assertIn("ALL PASSED", r.stdout)
             for what in ("design checks", "allocator", "sequencer jobs == host registers",
                          "error, then recovery", "timed wait: sequencer jobs == host registers",
-                         "timed wait"):
+                         "timed wait", "ISA 1, annotations ignored: sequencer jobs == host registers",
+                         "ISA 2, computed registers: sequencer jobs == host registers",
+                         "decode steps: sequencer jobs == host registers",
+                         "decode steps: one program set at every position"):
                 self.assertIn(f"PASS {what}", r.stdout)
 
 
@@ -95,14 +102,18 @@ def _function(text: str, signature: str) -> str:
 class TestOneRecorder(unittest.TestCase):
     """SEQ_PLAN §5: one recorder for the R5 and the sequencer — the R5 backend
     stays as it is (it runs in production on the KV260), so the sequencer
-    backend carries its recording functions verbatim and this test keeps them so."""
+    backend carries its recording functions verbatim and this test keeps them so:
+    its Start is the R5's where the call names no computed register
+    (record_start; CONV8_WIDE_PLAN §9 adds calc_start beside it)."""
 
     def test_recorder_functions_identical(self):
         rpu = (RUNTIME / "inference_rpu.c").read_text()
         seq = (RUNTIME / "inference_seq.c").read_text()
         for sig in ("static void enable(int on)", "static void room(uint32_t words)",
-                    "void inference_rpu_start(unsigned k)", "void inference_rpu_wait(unsigned k)"):
+                    "void inference_rpu_wait(unsigned k)"):
             self.assertEqual(_function(seq, sig), _function(rpu, sig), sig)
+        self.assertEqual(_function(seq, "static void record_start(unsigned k)"),
+                         _function(rpu, "void inference_rpu_start(unsigned k)"), "record_start")
         def line(text: str, decl: str) -> str:
             return next(x.split("/*")[0].strip() for x in text.splitlines() if x.startswith(decl))
         for decl in ("#define SHADOW_WORDS", "static uint32_t  s_shadow[", "static uint32_t  s_sent["):

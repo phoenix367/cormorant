@@ -14,7 +14,10 @@
 #                   API and register map of the HLS-generated xvectoropkernel, as xvectoropkernel8)
 #
 #   vivado -mode batch -source syn/package_ip.tcl \
-#          -tclargs <kernel dir> <driver dir> [part]
+#          -tclargs <kernel dir> <driver dir> [part [SMX_NARROW=0|1]]
+#
+# SMX_NARROW=1: the softmax's narrow column mode (the BCU-1525's build, platform
+# kernels.vectorop.smx_narrow; doc/plans/CONV8_WIDE_PLAN.md §9).
 #
 # <driver dir> holds VectorOPKernel8_v1_0/ (gen_driver.py --out <driver dir>).
 # Output: ./VectorOPKernel8_ip (IP repository root) and ./VectorOPKernel8_ip.zip.
@@ -22,6 +25,10 @@
 set root    [file normalize [lindex $argv 0]]
 set drvroot [file normalize [lindex $argv 1]]
 set part    [expr {[llength $argv] > 2 ? [lindex $argv 2] : "xck26-sfvc784-2LV-c"}]
+set narrow  0
+foreach a [lrange $argv 3 end] {
+  if {![regexp {^SMX_NARROW=([01])$} $a -> narrow]} { error "package_ip.tcl: '$a' is not SMX_NARROW=0|1" }
+}
 set ipdir   [file normalize ./VectorOPKernel8_ip]
 
 file delete -force $ipdir ./proj ./VectorOPKernel8_ip.zip
@@ -44,10 +51,19 @@ set_property description  "The 8-bit build's element-wise vector kernel (SystemV
 set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 2 $core
 
-# Interface widths are fixed by the RTL: expose the HLS parameter names, read only.
+# The configuration, then every parameter read only (the interface widths are fixed by the
+# RTL: the HLS parameter names).
+foreach {n v} [list SMX_NARROW $narrow] {
+  set up [ipx::get_user_parameters $n -of_objects $core]
+  if {$up eq ""} { error "package_ip.tcl: VectorOPKernel8 has no parameter $n" }
+  set_property value $v $up
+  set hp [ipx::get_hdl_parameters $n -of_objects $core]
+  if {$hp ne ""} { set_property value $v $hp }
+}
 foreach p [ipx::get_user_parameters -of_objects $core] {
   set_property enablement_value false $p
 }
+puts "INFO: VectorOPKernel8 SMX_NARROW $narrow"
 
 # Like the HLS export: *USER ports exist in the HDL but are hidden unless
 # C_M_AXI_GMEMn_ENABLE_USER_PORTS is set (inputs then read 0); ID ports stay.

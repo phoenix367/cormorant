@@ -66,6 +66,21 @@ def is_i8(platform: str = None) -> bool:
     return config(platform) == "i8"
 
 
+HOSTS = ("soc", "pcie")
+
+
+def host(platform: str = None) -> str:
+    """How the platform's host drives the kernels: ``"soc"`` (the KV260: the
+    A53 or the R5 on the same chip) or ``"pcie"`` (the BCU-1525: an x86 host
+    over PCIe through the card's command sequencer, where every host op ends
+    a sequencer program).  The platform JSON's ``host``, default ``"soc"``."""
+    p = platform or name()
+    v = _load(p).get("host", "soc")
+    if v not in HOSTS:
+        raise PlatformConfigError(f"platform {p}: host {v!r} is not one of {HOSTS}")
+    return str(v)
+
+
 def kernel_flag(kernel: str, key: str, default: bool, platform: str = None) -> bool:
     """An optional boolean of ``kernels.<kernel>`` (the 8-bit platform's
     ``vectorop.div``, ``pool.lp``, ``rowops.i8``), ``default`` when absent."""

@@ -41,7 +41,8 @@ module VectorOPKernel8 #(
   parameter C_M_AXI_GMEM2_BUSER_WIDTH = 1,
   parameter C_M_AXI_GMEM2_USER_VALUE = 0,
   parameter C_M_AXI_GMEM2_PROT_VALUE = 0,
-  parameter C_M_AXI_GMEM2_CACHE_VALUE = 3
+  parameter C_M_AXI_GMEM2_CACHE_VALUE = 3,
+  parameter SMX_NARROW = 0
 ) (
   input  wire ap_clk,
   input  wire ap_rst_n,
@@ -235,7 +236,8 @@ module VectorOPKernel8 #(
     .C_M_AXI_GMEM2_BUSER_WIDTH(C_M_AXI_GMEM2_BUSER_WIDTH),
     .C_M_AXI_GMEM2_USER_VALUE(C_M_AXI_GMEM2_USER_VALUE),
     .C_M_AXI_GMEM2_PROT_VALUE(C_M_AXI_GMEM2_PROT_VALUE),
-    .C_M_AXI_GMEM2_CACHE_VALUE(C_M_AXI_GMEM2_CACHE_VALUE)
+    .C_M_AXI_GMEM2_CACHE_VALUE(C_M_AXI_GMEM2_CACHE_VALUE),
+    .SMX_NARROW(SMX_NARROW)
   ) u_core (
     .ap_clk(ap_clk),
     .ap_rst_n(ap_rst_n),

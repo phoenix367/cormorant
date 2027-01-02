@@ -96,6 +96,16 @@ def i8_default() -> bool:
     """The project targets the 8-bit platform (AXI_PLATFORM=kv260_i8)."""
     from src import platform_config
     return platform_config.is_i8()
+
+
+def dsmx_default(vsmx: Optional[bool] = None) -> bool:
+    """The decode softmax on the softmax unit too (policy ...+dsmx): an 8-bit project whose
+    platform's unit has the narrow column mode (the BCU-1525's bcu1525_i8,
+    kernels.vectorop.smx_narrow; doc/plans/CONV8_WIDE_PLAN.md §9) and the prefill's
+    softmax on the unit."""
+    from src.smx_nodes import narrow_enabled
+    vsmx = vsmx_default() if vsmx is None else vsmx
+    return bool(vsmx) and i8_default() and narrow_enabled()
 MANIFEST = os.path.join(HERE, "llm_models.json")
 
 
@@ -112,19 +122,20 @@ def formats_policy(assets: Optional[str] = None) -> str:
 
 def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
            vsmx: Optional[bool] = None, rowops: Optional[bool] = None,
-           drope: Optional[bool] = None, cfg=None, formats: str = FORMATS_POLICY) -> str:
+           drope: Optional[bool] = None, cfg=None, formats: str = FORMATS_POLICY,
+           dsmx: Optional[bool] = None) -> str:
     """The study policy a project of these attention modes computes (``vsmx`` /
-    ``rowops`` / ``drope`` None: vsmx_default() / rowops_default() /
-    drope_default()); ``cfg``: the model's LlamaConfig (heads beyond the unit's
-    ROPE: +hprep), ``formats``: its calibration policy (formats_policy; another
-    than FORMATS_POLICY is the base of the FPGA attention's policy)."""
+    ``rowops`` / ``drope`` / ``dsmx`` None: vsmx_default() / rowops_default() /
+    drope_default() / dsmx_default()); ``cfg``: the model's LlamaConfig (heads beyond
+    the unit's ROPE: +hprep), ``formats``: its calibration policy (formats_policy;
+    another than FORMATS_POLICY is the base of the FPGA attention's policy)."""
     if (prefill_attn, decode_attn) not in ATTN_POLICIES:
         raise ValueError(f"no policy for prefill attention {prefill_attn!r} with decode "
                          f"attention {decode_attn!r} (decode on the FPGA needs FPGA prefill)")
     i8 = i8_default()
     k16 = False
     if i8:          # an 8-bit formats JSON records the whole policy (I8Cal calibrates under it)
-        flags = ("+vsmx", "+rowops", "+drope", "+hprep", I8_K16) + tuple("+" + f for f in I8_FLAGS.split("+") if f)
+        flags = ("+vsmx", "+rowops", "+drope", "+hprep", I8_K16, "+dsmx") + tuple("+" + f for f in I8_FLAGS.split("+") if f)
         k16 = I8_K16[1:] in formats.split("+")     # the int16 K cache (Qwen3): the formats decide
         while any(formats.endswith(f) for f in flags):
             formats = formats[:formats.rindex("+")]
@@ -136,6 +147,10 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     vsmx = vsmx_default() if vsmx is None else vsmx
     rowops = rowops_default() if rowops is None else rowops
     drope = drope_default(rowops, cfg) if drope is None else drope
+    dsmx = dsmx_default(vsmx) if dsmx is None else dsmx
+    if dsmx and not (vsmx and i8):
+        raise ValueError("dsmx (the decode softmax on the unit's narrow mode) is studied on the 8-bit "
+                         "platform with vsmx")
     if (vsmx or rowops) and (prefill_attn, decode_attn) != ("fpga", "fpga"):
         raise ValueError("vsmx / rowops (the softmax and the row ops on the FPGA units) are studied "
                          "with the FPGA attention in prefill and decode only")
@@ -150,7 +165,8 @@ def policy(prefill_attn: str = PREFILL_ATTN, decode_attn: str = DECODE_ATTN,
     if k16 and hprep:
         raise ValueError("an int16 K cache (i8k16) needs the attention prep on the row-ops unit, not hprep")
     return (base + ("+vsmx" if vsmx else "") + ("+rowops" if rowops else "") + ("+drope" if drope else "")
-            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else "") + (I8_K16 if k16 else ""))
+            + ("+hprep" if hprep else "") + (I8_FLAGS if i8 else "") + (I8_K16 if k16 else "")
+            + ("+dsmx" if dsmx else ""))
 
 
 POLICY = policy()
@@ -219,7 +235,9 @@ def default_formats(assets: Optional[str] = None) -> str:
     """The formats JSON llm_study.py formats writes: of the calibration policy, or on
     the 8-bit platform of the whole policy (its I8Cal classes)."""
     assets = assets or default_assets()
-    pol = policy(formats=formats_policy(assets)) if i8_default() else formats_policy(assets)
+    # (the decode softmax on the unit, dsmx, is not a calibration choice: its formats are the
+    # policy's without it)
+    pol = policy(formats=formats_policy(assets), dsmx=False) if i8_default() else formats_policy(assets)
     return os.path.join(study.study_dir(assets), f"formats_{pol}.json")
 
 
@@ -244,10 +262,11 @@ def frontend(cfg, W, fmt, ctx: int = CONTEXT, name: str = "smollm2",
     vsmx = vsmx_default() if vsmx is None else vsmx
     rowops = rowops_default() if rowops is None else rowops
     drope = drope_default(rowops, cfg) if drope is None else drope
-    policy(prefill_attn, decode_attn, vsmx, rowops, drope, cfg)  # a studied combination
+    dsmx = dsmx_default(vsmx)
+    policy(prefill_attn, decode_attn, vsmx, rowops, drope, cfg, dsmx=dsmx)  # a studied combination
     return LlamaFrontend(cfg, W, fmt, ctx=ctx, name=name, prefill_attn=prefill_attn,
                          decode_attn=decode_attn, vsmx=vsmx, rowops=rowops, drope=drope,
-                         uprep=bool(rowops) and unit_prep(cfg), i8=i8_default())
+                         uprep=bool(rowops) and unit_prep(cfg), i8=i8_default(), dsmx=dsmx)
 
 
 def entry_models(fe: LlamaFrontend, buckets: Sequence[int] = BUCKETS) -> EntryModels:

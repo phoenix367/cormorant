@@ -10,6 +10,9 @@
 #  - one DDR4 controller per channel built (72 bits with ECC): channel c at c << 36 (a 64 GB window; a 32 GB module
 #    fills its lower half) for the XDMA and every kernel master, through one SmartConnect; a controller on another
 #    SLR than the PCIe block sits behind an SLR-crossing register slice;
+#  - with channels 0 .. 2^k - 1 (k 1 or 2; layout 3) the interleaved window at 1 << 38: its 4 KiB pages round robin
+#    over the channels, through an address permutation on every memory master (rtl/bcu_mem_alias.v,
+#    doc/plans/CONV8_WIDE_PLAN.md §7);
 #  - the kernels of one set (int16: VectorOP, Matmul, Conv, Pool, RowOps; i8: the four 8-bit ones) on a kernel clock
 #    from an MMCM fed by axi_aclk; the MMCM's second output, 100 MHz, clocks SYSMON (at 250 MHz its port fails 0.72 V);
 #  - the command sequencer (rtl/bcu_seq_bd.v, doc/plans/BCU1525_SEQ_PLAN.md): between ic_lite and every kernel's
@@ -26,9 +29,10 @@ namespace eval bcu {
         int16 {1 VectorOPKernel 2 MatmulKernel 3 ConvKernel 4 PoolingKernel 5 RowOpsKernel} \
         i8    {1 VectorOPKernel8 3 ConvKernel8 4 PoolingKernel8 5 RowOpsKernel8}]
     # the design ID: 0xBC15 | layout version | channel mask | kernel set; layout 2: the sequencer at BAR0 0xC0000 and
-    # on usr_irq bit 5 (BCU1525_SEQ_PLAN §4)
+    # on usr_irq bit 5 (BCU1525_SEQ_PLAN §4); layout 3: and the interleaved window at 1 << 38 over every channel
+    # (built with channels 0 .. 2^k - 1, k 1 or 2; other channel sets stay at layout 2)
     variable set_code [dict create int16 0x16 i8 0x08]
-    variable layout_version 2
+    variable layout_version 3
     variable n_irq 6
     # 1 on the 0.72 V part (xcvu9p-...-2LV-e): the DDR4 and PCIe IP allow slower settings there (create_bd sets it)
     variable lowv 0
@@ -192,14 +196,17 @@ proc bcu::create_bd {kset channels mhz hwdir} {
               address bits[expr {[dict get $slr_cross $c] ? ", SLR crossing" : ""}]"
     }
 
-    # --- card memory: the XDMA and every kernel master to every channel
+    # --- card memory: the XDMA and every kernel master to every channel, each through its alias where the
+    # interleaved window is built
+    set ab [bcu::alias_bits $channels]
     set nsi [expr {1 + [llength $masters]}]
     set mem [create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 ic_mem]
     set_property -dict [list CONFIG.NUM_SI $nsi CONFIG.NUM_MI [llength $channels] \
         CONFIG.NUM_CLKS [expr {2 + [llength $channels]}]] $mem
-    connect_bd_intf_net [get_bd_intf_pins xdma_0/M_AXI] [get_bd_intf_pins ic_mem/S00_AXI]
-    set i 1
-    foreach m $masters {
+    set i 0
+    foreach {m clk rst} [list [get_bd_intf_pins xdma_0/M_AXI] $aclk $arstn \
+                             {*}[concat {*}[lmap m $masters {list $m $kclk $krstn}]]] {
+        if {$ab} { set m [bcu::alias $m $clk $rst $ab $i $hwdir] }
         connect_bd_intf_net $m [get_bd_intf_pins [format ic_mem/S%02d_AXI $i]]
         incr i
     }
@@ -227,7 +234,8 @@ proc bcu::create_bd {kset channels mhz hwdir} {
     # --- BAR0 blocks: ID, status, SYSMON, UART
     set chmask 0
     foreach c $channels { set chmask [expr {$chmask | (1 << $c)}] }
-    set id [format 0xBC15%X%X%02X $layout_version $chmask [dict get $set_code $kset]]
+    set id [format 0xBC15%X%X%02X [expr {$ab ? $layout_version : min($layout_version, 2)}] $chmask \
+        [dict get $set_code $kset]]
     set g [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 id_gpio]
     set_property -dict [list CONFIG.C_IS_DUAL {1} CONFIG.C_ALL_INPUTS {1} CONFIG.C_GPIO_WIDTH {32} \
         CONFIG.C_ALL_OUTPUTS_2 {1} CONFIG.C_GPIO2_WIDTH {32}] $g
@@ -359,11 +367,17 @@ proc bcu::create_bd {kset channels mhz hwdir} {
             set_property offset [format 0x%X [expr {($c + 8 * (1 - $pass)) << 36}]] $seg
         }
     }
+    # a master behind an alias sees the alias's slave port: the channels' windows and the interleaved one, 512 GiB
+    foreach seg [get_bd_addr_segs -regexp {.*/SEG_mem_alias[0-9]+_reg0}] {
+        set_property range 512G $seg
+        set_property offset 0x0 $seg
+    }
     foreach sp [get_bd_addr_spaces] {
         foreach seg [get_bd_addr_segs -of_objects $sp] {
             set n [get_property NAME $seg]
             # a master's segments only (SEG_<cell>_<block>; the slaves' own maps list theirs too)
-            if {![string match SEG_* $n] || [regexp {^SEG_ddr4_c([0-3])_C0_DDR4_ADDRESS_BLOCK$} $n]} {
+            if {![string match SEG_* $n] || [regexp {^SEG_ddr4_c([0-3])_C0_DDR4_ADDRESS_BLOCK$} $n]
+                || [regexp {^SEG_mem_alias[0-9]+_reg0$} $n]} {
                 continue
             } elseif {[string match */M_AXI_LITE $sp] || [string match */m_kern* $sp]} {
                 # placed above
@@ -374,6 +388,51 @@ proc bcu::create_bd {kset channels mhz hwdir} {
         }
     }
     puts "design ID $id: kernels $kset at $mhz MHz, channels $channels, PCIe $gen x16 ($dw), VCCINT [expr {$lowv ? 0.72 : 0.85}] V"
+}
+
+# k for channels 0 .. 2^k - 1 (k 1 or 2): the interleaved window's channel bits; 0: no window
+proc bcu::alias_bits {channels} {
+    foreach k {2 1} {
+        if {$channels eq [lrange {0 1 2 3} 0 [expr {(1 << $k) - 1}]]} { return $k }
+    }
+    return 0
+}
+
+# master interface pin m (clock clk, reset rst) behind its interleaved alias mem_alias<i>: returns the alias's master
+# pin (the alias registers AW and AR: a register slice with the address remapped on the way in).  A
+# module reference's interface parameters are read-only, so the alias is a copy of rtl/bcu_mem_alias.v per set of
+# m's declarations (READ_WRITE_MODE, the outstanding counts, ...), which its m_axi repeats: ic_mem sizes its buffers
+# and ID tracking from them, and gives each slot 2 without (the RTL kernels' m_axi bus parameters)
+proc bcu::alias {m clk rst bits i hwdir} {
+    set cfg {}
+    set tag {}
+    foreach {k abbr} {READ_WRITE_MODE {} NUM_READ_OUTSTANDING r NUM_WRITE_OUTSTANDING w MAX_BURST_LENGTH b
+                      NUM_READ_THREADS tr NUM_WRITE_THREADS tw} {
+        set v [get_property CONFIG.$k $m]
+        lappend cfg "$k $v"
+        lappend tag [expr {$abbr eq {} ? [string map {READ_ONLY ro WRITE_ONLY wo READ_WRITE rw} $v] : "$abbr$v"}]
+    }
+    set name bcu_mem_alias_[join $tag _]
+    set dir [file join [get_property DIRECTORY [current_project]] mem_alias]
+    set f [file join $dir $name.v]
+    if {![file exists $f]} {
+        set fp [open [file join $hwdir rtl bcu_mem_alias.v]]; set src [read $fp]; close $fp
+        set n [regsub {module bcu_mem_alias #\(} $src "module $name #(" src]
+        incr n [regsub {X_INTERFACE_PARAMETER = "PROTOCOL AXI4[^"]*"} $src \
+            "X_INTERFACE_PARAMETER = \"PROTOCOL AXI4, [join $cfg {, }], SUPPORTS_NARROW_BURST 0\"" src]
+        if {$n != 2} { error "bcu: rtl/bcu_mem_alias.v: the module line or its m_axi parameters not found" }
+        file mkdir $dir
+        set fp [open $f w]; puts -nonewline $fp $src; close $fp
+        add_files -norecurse $f
+        update_compile_order -fileset sources_1
+    }
+    set a [create_bd_cell -type module -reference $name [format mem_alias%02d $i]]
+    set_property -dict [list CONFIG.DATA_W [get_property CONFIG.DATA_WIDTH $m] \
+        CONFIG.ID_W [expr {max(1, [get_property CONFIG.ID_WIDTH $m])}] CONFIG.CH_BITS $bits] $a
+    connect_bd_net $clk [get_bd_pins $a/clk]
+    connect_bd_net $rst [get_bd_pins $a/rst_n]
+    connect_bd_intf_net $m [get_bd_intf_pins $a/s_axi]
+    return [get_bd_intf_pins $a/m_axi]
 }
 
 # the address map, one line per master and segment

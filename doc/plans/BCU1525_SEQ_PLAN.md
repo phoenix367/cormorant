@@ -55,6 +55,7 @@ more kernel instances.
 | 6 | `END` | — | Wait for every lane in flight, then interrupt the host (DONE) and go idle |
 | 7 | `WAITALL` | n = lane mask | WAIT on each lane of the mask |
 | 8 | `MARK` | n = id | A trace record with the id (no other effect) |
+| 9 | `CALC` | n entries of 4 words | ISA 2: write n of the lane's registers, each computed from a variable register (below) |
 | 0 | `NOP` | — | Padding |
 
 Opcodes 1–4 are protocol v5's, unchanged, so a recorded R5 batch is already a
@@ -77,10 +78,22 @@ error 2; so does a `WAITALL` mask naming one.
   at ap_start"), VectorOP and Pool (their job FSMs latch at start) would
   allow early writes (§8, S4).
 
-**Dynamic values** (the decode position, Moonshine's valid length) need
-nothing in hardware.  The host records the run's stream as it does for the
-R5 and either sends it whole or patches the copy already in card memory
-(§5).
+**Dynamic values** (the decode position, Moonshine's valid length): in ISA 1
+the host records the run's stream as it does for the R5 and sends it whole.
+ISA 2 (2027-01-02, [CONV8_WIDE_PLAN](CONV8_WIDE_PLAN.md) §9) computes them on
+the card, so a decode step's programs are the same at every position and stay
+in card memory.  A `CALC` entry is four words:
+
+| word | bits | field |
+|---|---|---|
+| 0 | `[6:0]` r, `[7]` w64, `[9:8]` var, `[13:10]` q, `[31:16]` A (signed) | register word r (offset 0x10 + 4r); w64: r + 1 takes the high word |
+| 1 | `[15:0]` M, `[31:16]` C | the scale; the clamp (0: none) |
+| 2, 3 | B | the base, 64 bits (low word first) |
+
+The value is `min(roundup(VAR<var> + A, 2^q), C) · M + B` (the sum 32 bits,
+its low 26 bits into the product, the result 64 bits).  r + w64 ≥ 124 is
+error 3.  A `CALC` follows the call's `REGS` / `REGSO` and comes before its
+`START`; like them, it waits for the lane's job in flight.
 
 ## 3. The module: `hw/bcu1525/rtl/bcu_seq.sv`
 
@@ -207,7 +220,7 @@ reset is the kernels' reset (`kernel_rst`).
 | Offset | Name | Access | Content |
 |---|---|---|---|
 | 0x000 | `ID` | R | `0x53455131` ("SEQ1") |
-| 0x004 | `VERSION` | R | `LANES[31:16]` (lanes built) \| `NL[15:8]` (lanes wired) \| ISA version `[7:0]` = 1 |
+| 0x004 | `VERSION` | R | `LANES[31:16]` (lanes built) \| `NL[15:8]` (lanes wired) \| ISA version `[7:0]`: 1, 2 with `CALC` and the variables (2027-01-02) |
 | 0x008 | `CTRL` | W | b0 START (from IDLE or DONE), b1 RESUME (from YIELD), b2 ABORT (while running or at a YIELD: stop issuing, wait for the lanes in flight, error 8), b3 RESET (from IDLE, DONE or ERROR: release the lanes, IDLE; counters kept) |
 | 0x00C | `STATE` | R | `[2:0]` 0 IDLE, 1 RUN, 2 YIELD, 3 DONE, 4 ERROR (RUN also while a RESET releases the lanes); `[23:8]` the lanes in flight |
 | 0x010 | `IRQ_STATUS` | R / W1C | b0 DONE, b1 YIELD, b2 ERROR |
@@ -216,7 +229,7 @@ reset is the kernels' reset (`kernel_rst`).
 | 0x020 | `PROG_WORDS` | RW | its length; running past it without `END` is error 7 |
 | 0x024 | `PC` | R | word index of the command being executed |
 | 0x028 | `YIELD_ID` | R | the id of the last `YIELD` |
-| 0x02C | `ERR_CODE` | R | 1 bad opcode, 2 bad lane, 3 n out of range (`REGS` > 124 words, `REGSO` past word 123), 4 kernel access error, 5 fetch error, 6 watchdog, 7 past `PROG_WORDS`, 8 aborted, 9 trace write error, 10 kernel busy at takeover, 11 kernel interrupt with no job |
+| 0x02C | `ERR_CODE` | R | 1 bad opcode, 2 bad lane, 3 n out of range (`REGS` > 124 words, `REGSO` or `CALC` past word 123), 4 kernel access error, 5 fetch error, 6 watchdog, 7 past `PROG_WORDS`, 8 aborted, 9 trace write error, 10 kernel busy at takeover, 11 kernel interrupt with no job |
 | 0x030 | `ERR_INFO` | R | `[17:16]` the response, `[15:4]` the register offset, `[3:0]` the lane (errors 4, 6, 10, 11; the lane alone for 2) |
 | 0x034 | `WAIT_TIMEOUT` | RW | cycles, 0 = off |
 | 0x038 | `LANES` | R | `[31:16]` the lanes owned, `[15:0]` the kernels' interrupt lines |
@@ -224,6 +237,7 @@ reset is the kernels' reset (`kernel_rst`).
 | 0x048 | `TRACE_WORDS` | RW | ring size in 64-bit records (a power of two, ≥ 8) |
 | 0x04C | `TRACE_HEAD` | R | records written since START (mod 2^32) |
 | 0x050 | `TRACE_LOST` | R | events dropped because both line buffers were waiting on memory |
+| 0x060–0x06C | `VAR0` … `VAR3` | RW | ISA 2: the variables `CALC` reads (reset 0, kept across programs; the host writes them before START) |
 | 0x080–0x0B4 | counters | R | 64-bit, low word first, cleared at START: cycles running (`0x080`), waiting on a lane (`0x088`), waiting on fetch (`0x090`), at a YIELD (`0x098`); calls (`0x0A0`); register words written (`0x0A8`); `HOST_WR_REJ` (`0x0B0`) |
 
 ### 3.4 Size and timing
@@ -304,6 +318,24 @@ with card buffers, BAR0 registers and the XDMA event files.
   - only the changed spans are sent: positions and lengths for decode,
     nothing for static entries;
   - then one START, a RESUME after each host op, and the DONE interrupt.
+- **As built instead (ISA 2, 2027-01-02, CONV8_WIDE_PLAN §9): programs kept
+  in card memory.**  No YIELD, no patching:
+  - the generated code names the registers that follow the position
+    (`INFERENCE_SEQ_CALC` → `inference_rpu_calc()`: the decode attention's
+    key counts, the RoPE and KV-cache row addresses, the softmax mask); the
+    recorder sends each as a `CALC` entry with its base, writes zeros for
+    those words in `REGS` / `REGSO`, and sends them again at the lane's next
+    call (`calc_start`; a call without them is recorded by the R5's
+    function, `record_start`, as before);
+  - the host writes `VAR0` = the position before START;
+  - every program is kept in a 16 MiB range of card memory
+    (`INFERENCE_SEQ_CACHE_KB`), indexed by its words: a program recorded
+    before starts where it is, without its DMA; a full range starts over;
+  - the base comes from the value the call wrote, so a wrong annotation
+    costs only the reuse, never a wrong register (the fake card's random
+    annotations, `test/test_runtime_seq.py`).
+  With the decode softmax on the card, SmolLM2-135M's decode step is two
+  programs, the same at every position.
 - **Policy:** on the card the sequencer drives every entry.  Host issue over
   PCIe costs more than the sequencer at every size, so there's no per-entry
   choice like the R5's (RPU_PLAN §9.3).  `INFERENCE_SEQ=0` falls back to

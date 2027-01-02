@@ -24,9 +24,10 @@
 #define REG_ID            (0x0000u / 4u)
 #define REG_STATUS        (0x1000u / 4u)     /* [3:0] calibrated channels, [4] kernel clock locked */
 #define CHAN_SHIFT        36                 /* DDR4 channel c at c << 36 */
+#define ALIAS_BIT         (1ull << 38)       /* layout 3: the interleaved window (channels 0 .. 2^k - 1) */
 #define DMA_CHUNK         (64u << 20)
 #define PAGE              4096u
-#define MEM_BASE_DEFAULT  0x100000000ull     /* channel 0, 4 GiB in */
+#define MEM_BASE_DEFAULT  0x100000000ull     /* channel 0, 4 GiB in (layout 3: the window, 4 GiB in on each) */
 #define MEM_BYTES_DEFAULT 0x200000000ull     /* 8 GiB */
 #define MEM_MAGIC         0x434D454Du        /* "CMEM" */
 #define MEM_VERSION       1u
@@ -46,6 +47,7 @@ static uint8_t   s_events_tried[MAX_EVENTS];
 static int       s_mem_fd = -1;
 static struct mem_table *s_mem;
 static uint64_t  s_mem_base = MEM_BASE_DEFAULT, s_mem_bytes = MEM_BYTES_DEFAULT;
+static int       s_mem_env;                 /* the region came from INFERENCE_PCIE_MEM */
 static inference_pcie_stats_t s_stats;
 
 /* /dev/shm/cormorant-<the device's path, /dev/ dropped, '/' -> '_'>-<what>:
@@ -138,14 +140,15 @@ static int open_table(void)
 int inference_pcie_open(unsigned kernel_set)
 {
     const char *env;
-    uint32_t status, chan, first, last;
+    uint32_t status, chan, first, last, chmask, kbits;
     void *m;
 
     if (s_refs > 0) { s_refs++; return 0; }
     env = getenv("INFERENCE_PCIE_DEV");
     snprintf(s_dev, sizeof s_dev, "%s", env && *env ? env : "/dev/xdma0");
     env = getenv("INFERENCE_PCIE_MEM");
-    if (env && *env && parse_region(env) != 0) {
+    s_mem_env = env && *env;
+    if (s_mem_env && parse_region(env) != 0) {
         fprintf(stderr, "inference_pcie: INFERENCE_PCIE_MEM=%s is not base:bytes (4 KiB aligned)\n", env);
         return -1;
     }
@@ -180,8 +183,27 @@ int inference_pcie_open(unsigned kernel_set)
         close_all();
         return -1;
     }
-    first = (uint32_t)(s_mem_base >> CHAN_SHIFT);
-    last = (uint32_t)((s_mem_base + s_mem_bytes - 1u) >> CHAN_SHIFT);
+    /* layout 3 (bd.tcl): every memory master reaches the interleaved window at 1 << 38, its
+     * 4 KiB pages round robin over channels 0 .. 2^k - 1 — the default region there, on
+     * every channel 4 GiB in (doc/plans/CONV8_WIDE_PLAN.md §7) */
+    chmask = (s_id >> 8) & 0xFu;
+    kbits = ((s_id >> 12) & 0xFu) < 3u ? 0u : chmask == 0xFu ? 2u : chmask == 0x3u ? 1u : 0u;
+    if (!s_mem_env) s_mem_base = kbits ? ALIAS_BIT + ((uint64_t)MEM_BASE_DEFAULT << kbits) : MEM_BASE_DEFAULT;
+    if (s_mem_base & ALIAS_BIT) {
+        /* the window holds 2^k times the smallest module: 32 GB on the card */
+        if (!kbits || s_mem_base + s_mem_bytes > ALIAS_BIT + ((32ull << 30) << kbits)) {
+            fprintf(stderr, "inference_pcie: card memory 0x%llx:0x%llx is in the interleaved window, which "
+                            "design ID 0x%08x %s\n", (unsigned long long)s_mem_base,
+                    (unsigned long long)s_mem_bytes, s_id, kbits ? "ends below" : "does not have (layout 3)");
+            close_all();
+            return -1;
+        }
+        first = 0u;
+        last = (1u << kbits) - 1u;
+    } else {
+        first = (uint32_t)(s_mem_base >> CHAN_SHIFT);
+        last = (uint32_t)((s_mem_base + s_mem_bytes - 1u) >> CHAN_SHIFT);
+    }
     for (chan = first; chan <= last; chan++) {
         if (chan > 3u || !((s_id >> 8) & (1u << chan)) || !(status & (1u << chan))) {
             fprintf(stderr, "inference_pcie: card memory 0x%llx:0x%llx reaches channel C%u, which is not built "

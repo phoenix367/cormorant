@@ -57,6 +57,13 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 file(READ "${AXI_DEFAULT_PLATFORM_JSON}" _v8_rtl_pjson)
 string(JSON V8_RTL_PART GET "${_v8_rtl_pjson}" part)
+# the packaged IP's configuration: the platform's kernels.vectorop.smx_narrow (the softmax's
+# narrow column mode, doc/plans/CONV8_WIDE_PLAN.md §9; absent: off, the KV260's build)
+set(V8_RTL_IP_CONFIG)
+string(JSON _v8_narrow ERROR_VARIABLE _v8_e GET "${_v8_rtl_pjson}" kernels vectorop smx_narrow)
+if(NOT _v8_e AND (_v8_narrow STREQUAL "ON" OR _v8_narrow STREQUAL "true"))
+    set(V8_RTL_IP_CONFIG SMX_NARROW=1)
+endif()
 
 # ---------------------------------------------------------------------------
 # The C driver (scripts/gen_driver.py: the RTL MatmulKernel's generator with
@@ -172,9 +179,13 @@ if(V8_RTL_VERILATOR)
     endfunction()
     v8_rtl_tb(vl -O3 -CFLAGS -O2 -CFLAGS -std=c++17)
     v8_rtl_tb(vlt -O2 --trace-fst -CFLAGS -O2 -CFLAGS -std=c++17)
+    # the card's build (platform kernels.vectorop.smx_narrow): the softmax's narrow column
+    # mode (doc/plans/CONV8_WIDE_PLAN.md §9)
+    v8_rtl_tb(vln -O3 -GSMX_NARROW=1 -CFLAGS -DTB_SMX_NARROW -CFLAGS -O2 -CFLAGS -std=c++17)
 
     set(V8_RTL_TB "${CMAKE_CURRENT_BINARY_DIR}/vl/Vtb")
     add_custom_target(TestVectorOpI8Rtl ALL DEPENDS "${V8_RTL_TB}")
+    add_custom_target(TestVectorOpI8RtlNarrow ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/vln/Vtb")
     add_custom_target(vectorop_i8_rtl_tb_fst DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/vlt/Vtb")
     add_custom_target(perf_vectorop_i8_rtl
         COMMAND "${V8_RTL_TB}" --perf
@@ -185,8 +196,13 @@ if(V8_RTL_VERILATOR)
     add_test(NAME TestVectorOpI8Rtl
              COMMAND "${V8_RTL_TB}" --fixtures "${V8_RTL_FIXTURES}" --fixtures8 "${V8_RTL_FIXTURES8}"
                      ${_v8_rtl_ctest_random} --seed 1 --timing rand --quiet)
-    message(STATUS "VectorOPKernel8 RTL: targets TestVectorOpI8Rtl, lint_vectorop_i8_rtl, perf_vectorop_i8_rtl, "
-                   "vectorop_i8_rtl_tb_fst")
+    if(_v8_rtl_ctest_random)
+        add_test(NAME TestVectorOpI8RtlNarrow
+                 COMMAND "${CMAKE_CURRENT_BINARY_DIR}/vln/Vtb" --random ${V8_RTL_RANDOM_CASES}
+                         --seed 2 --timing rand --quiet)
+    endif()
+    message(STATUS "VectorOPKernel8 RTL: targets TestVectorOpI8Rtl, TestVectorOpI8RtlNarrow, lint_vectorop_i8_rtl, "
+                   "perf_vectorop_i8_rtl, vectorop_i8_rtl_tb_fst")
 else()
     message(STATUS "VectorOPKernel8 RTL: Verilator not found — TestVectorOpI8Rtl and lint_vectorop_i8_rtl disabled "
                    "(sudo apt install verilator)")
@@ -211,7 +227,7 @@ if(V8_RTL_VIVADO)
         OUTPUT "${V8_RTL_IP}/component.xml" "${V8_RTL_IP_DIR}/VectorOPKernel8_ip.zip"
         COMMAND "${V8_RTL_VIVADO}" -mode batch -nojournal -nolog
                 -source "${V8_RTL_DIR}/syn/package_ip.tcl"
-                -tclargs "${V8_RTL_DIR}" "${V8_RTL_DRIVER_ROOT}" "${V8_RTL_PART}"
+                -tclargs "${V8_RTL_DIR}" "${V8_RTL_DRIVER_ROOT}" "${V8_RTL_PART}" ${V8_RTL_IP_CONFIG}
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${V8_RTL_IP}" "${V8_RTL_IP_DIR}/VectorOPKernel8_ip.zip"
         COMMAND "${CMAKE_COMMAND}" -E rename "${_v8_rtl_pkg}/VectorOPKernel8_ip" "${V8_RTL_IP}"
         COMMAND "${CMAKE_COMMAND}" -E rename "${_v8_rtl_pkg}/VectorOPKernel8_ip.zip"

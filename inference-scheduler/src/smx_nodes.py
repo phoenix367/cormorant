@@ -27,6 +27,12 @@ exact softmax within one LSB of P.  Three node kinds issue it:
     keys = roundup(pos + n, Q), query row t valid over keys
     j < min(keys, pos + 1 + t) (smx_mask valid0 = pos + 1, period = T) —
     the padded rows t >= n too (they only feed padded rows).
+  * ``LlmAttnSoftmaxNarrowNode`` — an ``LlmAttnSoftmax`` with ``vsmx = 1``
+    whose scores are 8 columns a key (attribute ``s_cols``; the 8-bit decode
+    on a platform with ``kernels.vectorop.smx_narrow``, the BCU-1525): one
+    call of the unit's narrow column mode per KV group — its G*T <= 8 query
+    columns, each head's score exponent through its column's shift offset
+    (doc/plans/CONV8_WIDE_PLAN.md §9).
   * ``TtsAttnSoftmaxVopNode`` — Piper's encoder ``TtsAttnSoftmax`` with
     ``vsmx = 1`` (``PiperEncoderFrontend(vsmx=True)``, SOFTMAX_PLAN §5): the
     host op ``TtsAttnRelAdd`` adds the relative-key band to the scores, then
@@ -44,6 +50,7 @@ from typing import ClassVar, List, Optional
 import numpy as np
 
 from . import _vectorop_hw_config
+from . import kernels
 from . import vectorop_smx as smx
 from .host_nodes import HostContext, SoftmaxNode, _attrs, _label, _resolve
 from .llm_nodes import KEY_QUANTUM, LlmKernelNode, _attr_ints, _i32, _require, attn_keys
@@ -58,6 +65,11 @@ def enabled() -> bool:
     """The platform's VectorOPKernel has the softmax unit (read at call time,
     so a test can patch ``_vectorop_hw_config.VECTOROP_SOFTMAX``)."""
     return _vectorop_hw_config.VECTOROP_SOFTMAX
+
+
+def narrow_enabled() -> bool:
+    """... and its narrow column mode (kernels.vectorop.smx_narrow; at call time)."""
+    return _vectorop_hw_config.VECTOROP_SOFTMAX and _vectorop_hw_config.VECTOROP_SMX_NARROW
 
 
 def cfg_reg(cs: int, fp: int) -> int:
@@ -105,12 +117,15 @@ class SmxVopNode(LlmKernelNode):
 
     @staticmethod
     def call(a: str, a_off, c: str, c_off, size, op: int, outer, a_inc, b_inc, cm: int, cfg: int,
-             mask, indent: str = "    ") -> str:
+             mask, indent: str = "    ", ncol: int = 0) -> str:
+        """A run_softmax() call; on a platform with the narrow mode every call also sets
+        smx_ncol (``ncol``, 0: the mode off — the register keeps its value between calls)."""
         name = "VECTOROP_SOFTMAX_T" if op == OP_SOFTMAX_T else "VECTOROP_SOFTMAX"
         u = lambda v: f"{v}u" if isinstance(v, int) else str(v)   # noqa: E731
+        nc = f", 0x{int(ncol):08X}u" if narrow_enabled() else ""
         return (f"{indent}run_softmax({a}, {u(a_off)}, {c}, {u(c_off)}, {u(size)}, {name}, "
                 f"{u(outer)}, {u(a_inc)}, {u(b_inc)},\n"
-                f"{indent}            {cm}u, 0x{cfg:04X}u, {u(mask)});")
+                f"{indent}            {cm}u, 0x{cfg:04X}u, {u(mask)}{nc});")
 
 
 # ------------------------------------------------------------------ #
@@ -416,6 +431,150 @@ class LlmAttnSoftmaxVopNode(SmxVopNode):
         return "\n".join(lines)
 
 
+@dataclass
+class LlmAttnSoftmaxNarrowNode(SmxVopNode):
+    """The LlmAttnSoftmax of KV group ``group`` in one call of the unit's narrow
+    column mode (the 8-bit decode on a platform with kernels.vectorop.smx_narrow,
+    doc/plans/CONV8_WIDE_PLAN.md §9): the scores s_g [C][W] keys-major, W = 8
+    columns a key (the q.K^T's y pattern), columns q = h' T + t < G*T valid ->
+    P_g [G*T][keys] at the runtime row stride keys = roundup(pos + n, Q); column q
+    at the shift of its head's score exponent (vectorop_smx.narrow_regs: Cs of
+    the coarsest head, an offset per column), row t valid over keys j <
+    min(keys, pos + 1 + t) — or ``causal`` 0 / 2 as LlmAttnSoftmaxVopNode.
+    Beyond the unit's NARROW_KEYS keys the same specification on the A53 per
+    head (llm_smx_unit_cols, no Start: kernel_skip)."""
+    static: ClassVar[bool] = False
+
+    T:     int = 1
+    G:     int = 1
+    C:     int = 16
+    W:     int = 8                                                  # the scores' row length
+    Q:     int = KEY_QUANTUM
+    group: int = 0
+    has_n: bool = True
+    causal: bool = True
+    prefix_lm: bool = False
+    cm:    int = 0
+    cfg:   int = 0                                                  # Cs (the coarsest head's) | f_p
+    offs:  List[int] = field(default_factory=list)                  # [G*T]: the columns' Cs offsets
+
+    @classmethod
+    def from_host(cls, host, node, width: int):
+        """``host``: the LlmAttnSoftmaxNode the attribute vsmx = 1 replaces; ``width``:
+        the scores' row length (attribute s_cols)."""
+        _require(narrow_enabled(), node, "s_cols: the softmax unit's narrow column mode "
+                                         "(kernels.vectorop.smx_narrow, AXI_VECTOROP_SMX_NARROW)")
+        M = host.G * host.T
+        _require(M <= smx.NARROW_COLS and width == smx.NARROW_COLS, node,
+                 f"{host.G} heads x {host.T} rows in rows of {width}: the narrow mode takes "
+                 f"{smx.NARROW_COLS} columns a key")
+        _require(host.Q % 8 == 0 and host.C < 1 << 16, node, "key quantum / cache rows")
+        fp = {int(x) for x in host.fp}
+        _require(len(fp) == 1, node, f"P exponents {sorted(fp)}: one per call")
+        try:
+            cm, cs, offs = smx.narrow_regs(np.repeat(np.asarray(host.fs, np.int64), host.T), host.scale)
+        except ValueError as e:
+            raise SchedulerError(f"{_label(node)}: {e}") from e
+        return cls(onnx_node=node, inputs=list(host.inputs), output=host.output, index=host.index,
+                   align_elems=host.align_elems, F=host.F, T=host.T, G=host.G, C=host.C, W=width, Q=host.Q,
+                   group=host.group, has_n=host.has_n, causal=host.causal, prefix_lm=host.prefix_lm,
+                   cm=cm, cfg=cfg_reg(cs, fp.pop()), offs=offs)
+
+    @property
+    def ncol(self) -> int:
+        return smx.ncol_reg(self.offs)
+
+    def _valid(self, pos: int, n: int, keys: int) -> np.ndarray:
+        """[G*T]: each column's valid length (smx_mask)."""
+        T = self.T
+        v = (smx.causal_valid(T, pos + 1, T, keys) if self.causal
+             else np.full(T, max(min(keys, pos + n) - int(self.prefix_lm), 1), np.int64))
+        return np.tile(v, self.G)
+
+    def reference(self, ins, dtype):  # noqa: ARG002
+        T, M, C = self.T, self.G * self.T, self.C
+        s = np.asarray(ins[0], np.float64).astype(np.int64)                # [C][W]
+        pos = _i32(ins[1])
+        n, keys = attn_keys(pos, _i32(ins[2]) if self.has_n else T, T, C, self.Q)
+        cs, fp = _unpack(self.cfg)
+        P = np.zeros((M, C))
+        P[:, :keys] = smx.softmax_narrow(s[:keys], self._valid(pos, n, keys), self.cm, cs, fp, self.offs)
+        return P
+
+    @property
+    def skips_start(self) -> bool:
+        """Beyond the unit's keys the node runs on the A53 without a Start."""
+        return self.C > smx.NARROW_KEYS
+
+    def kernel_calls(self, layouts: dict, keys: int = None) -> list:  # noqa: ARG002
+        """The call emit_call() issues at ``keys`` keys (default C, at most NARROW_KEYS);
+        none beyond NARROW_KEYS (the A53's)."""
+        from .perf_calls import KernelCall
+        keys = min(self.C, smx.NARROW_KEYS) if keys is None else int(keys)
+        if keys > smx.NARROW_KEYS:
+            return []
+        return [KernelCall.of("VectorOPKernel", op=OP_SOFTMAX_T, size=keys, outer=self.G * self.T,
+                              a_inc=self.W, b_inc=keys, act=0)]
+
+    def describe(self) -> str:
+        return (f"group {self.group}: {self.G} heads x {self.T} query rows on VectorOPKernel's "
+                f"softmax unit (narrow column mode, shift offsets {self.offs}; keys = roundup(pos + n, "
+                f"{self.Q}) at run time)")
+
+    def emit_comment(self) -> str:
+        return (f"    /* [{self.index}] LlmAttnSoftmax({self.inputs[0].onnx_name}) -> "
+                f"{self.output.onnx_name}  group {self.group}: s [keys][{self.W}] ({self.G * self.T} "
+                f"columns) -> P [{self.G * self.T}][keys] in one call of VectorOPKernel's narrow "
+                f"softmax (the columns' shift offsets {self.offs}); keys = roundup(pos + n, {self.Q}) */")
+
+    def emit_call(self, layouts: dict) -> str:  # noqa: ARG002
+        s, pos = self.inputs[0].c_name, self.inputs[1].c_name
+        n = f"(unsigned){self.inputs[2].c_name}[0]" if self.has_n else f"{self.T}u"
+        M = self.G * self.T
+        lines = ["    {",
+                 f"        const unsigned _pos = (unsigned){pos}[0];",
+                 f"        const unsigned _keys = llm_keys(_pos, {n}, {self.T}u, {self.C}u, {self.Q}u);",
+                 (f"        const unsigned _mask = ((_pos + 1u) & 0xFFFFu) | ({self.T}u << 16);"
+                  if self.causal else
+                  "        const unsigned _valid = llm_keys_valid(_pos, " + n + f", {self.T}u, {self.C}u);\n"
+                  "        const unsigned _mask = _valid > 1u ? _valid - 1u : 1u;"
+                  if self.prefix_lm else
+                  "        const unsigned _mask = llm_keys_valid(_pos, " + n + f", {self.T}u, {self.C}u);")]
+        ind = "        "
+        if self.skips_start:
+            lines.append(f"        if (_keys <= {smx.NARROW_KEYS}u) {{")
+            ind = "            "
+        elif self.causal and not self.has_n:   # the card's sequencer computes them from the position
+            lines += [x for x in (kernels.seq_keys_calc("VectorOPKernel", r, "_pos", self.T, self.C, self.Q)
+                                  for r in ("size", "b_inc")) if x]
+            lines.append(kernels.seq_calc("VectorOPKernel", "smx_mask", "_pos", a=1))
+            lines = [x for x in lines if x]
+        lines.append(self.call(s, 0, self.output.c_name, 0, "_keys", OP_SOFTMAX_T, M, self.W, "_keys",
+                               self.cm, self.cfg, "_mask", indent=ind, ncol=self.ncol))
+        if self.skips_start:
+            P = self.output.c_name
+            cs, fp = _unpack(self.cfg)
+            lines += [
+                "        } else {",
+                f"            /* beyond the unit's {smx.NARROW_KEYS} keys: its integer specification on the "
+                "A53 (kernel_skip) */",
+                "            const int16_t *_s;",
+                "            int16_t       *_p;",
+                "            INFERENCE_RPU_FLUSH();",
+                f"            inference_buf_sync_from_device({s});",
+                f"            _s = (const int16_t *)inference_buf_ptr({s});",
+                f"            _p = (int16_t *)inference_buf_ptr({P});"]
+            for h in range(self.G):
+                cfg_h = cfg_reg(min(cs + self.offs[h * self.T], 63), fp)
+                lines.append(f"            llm_smx_unit_cols(_s, {self.W}u, {h * self.T}u, {self.T}u, _keys, "
+                             f"_mask, {self.cm}u, 0x{cfg_h:04X}u, _p + (size_t){h * self.T}u * _keys);")
+            lines += [f"            inference_buf_sync_to_device({P});",
+                      "            kernel_skip(KERNEL_VECTOROP);",
+                      "        }"]
+        lines.append("    }")
+        return "\n".join(lines)
+
+
 # ------------------------------------------------------------------ #
 # TtsAttnSoftmax (Piper's encoder; column mode, n keys at run time)     #
 # ------------------------------------------------------------------ #
@@ -584,7 +743,8 @@ def smx_unit_c_helpers() -> str:
                               f"static const uint32_t llm_smxu_tab[{len(t)}] = {{\n{rows}\n}};")
 
 
-__all__ = ("OP_SOFTMAX", "OP_SOFTMAX_T", "COL_BLOCK", "enabled", "cfg_reg", "mask_reg", "regs",
-           "SmxVopNode", "SoftmaxVopNode", "VitAttnSoftmaxVopNode", "LlmAttnSoftmaxVopNode",
+__all__ = ("OP_SOFTMAX", "OP_SOFTMAX_T", "COL_BLOCK", "enabled", "narrow_enabled", "cfg_reg", "mask_reg",
+           "regs", "SmxVopNode", "SoftmaxVopNode", "VitAttnSoftmaxVopNode", "LlmAttnSoftmaxVopNode",
+           "LlmAttnSoftmaxNarrowNode",
            "TtsAttnSoftmaxVopNode", "SMX_UNIT_C", "smx_unit_c_helpers",
            "softmax_ineligible", "from_onnx_softmax", "vsmx_attr")

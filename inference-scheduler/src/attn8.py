@@ -14,7 +14,10 @@ the q image int8 raw at q8 per head (RowOpsKernel8's ROPE, AttnPrepRoNode ``i8``
            (key).  So x is BLOCKED: the δ plane (a constant, one byte per 32 channels and
            pixel) holds δ_h = sh_h - S, the records the shift S = min_h sh_h, and
            rne(sum q k 2^(7 - δ_h) / 2^S) = rne(sum q k 2^7 / 2^sh_h): the study's score,
-           exactly.  y int16 raw at f_s[h].
+           exactly.  y int16 raw at f_s[h] — with ``s_cols`` W (the decode on a platform with
+           the softmax unit's narrow mode, doc/plans/CONV8_WIDE_PLAN.md §9) a key's scores
+           as a row of W (the G*T pixels first, the rest not written) through the y channel
+           pattern (y_cs W, y_cn 16, y_gs 16 W): one word a key for the narrow softmax.
     P.V    ConvKernel8 (LlmAttnPV8Node, INT8_PLAN §11.9: no MatmulKernel8), W8A16: the conv
            weights = P [G*T][keys] int16 raw at 2^-p_exp (the softmax's, row stride keys; fmt
            b5, int8_spec.w16_operand), x = the group's V cache rows [keys][HD] int8 at the
@@ -41,6 +44,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import int8_spec as _s8
+from . import kernels
 from . import platform_config
 from .llm_nodes import (KEY_QUANTUM, HostContext, LlmAttnConvNode, _attr_ints, _heads_attrs,
                         _i32, _llm_inputs, _require, _resolve, attn_keys)
@@ -80,6 +84,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
     x16:   bool = False                                              # the q image int16 (W8A16)
     kexp:  int = 0                    # the cache's exponent: k8_exp, or 0 (raw integers: a static encoder's)
     R:     int = 0                    # keys a call (ConvKernel8's out_ch); 0 or C: one call
+    W:     int = 0                    # s_cols: the scores' row length (0: G*T, dense)
 
     @classmethod
     def from_onnx_node(cls, node, tensors, index, align_elems, ctx: HostContext):
@@ -111,8 +116,10 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                  "k_exp with an int16 K cache, k8_exp with an int8 one")
         _require(qx.dma in ("i8", None) and not qx.is_host and list(qx.shape) == [KV, HD, G * T], node,
                  f"qx: an int8 or int16 DMA tensor [{KV}][{HD}][{G * T}]")
-        _require(y.dma is None and not y.is_host and list(y.shape) == [C, G * T], node,
-                 f"scores: an int16 DMA tensor [{C}][{G * T}]")
+        W = int(a.get("s_cols", 0))
+        _require(y.dma is None and not y.is_host and list(y.shape) == [C, W or G * T]
+                 and (not W or (W >= G * T and W % 8 == 0)), node,
+                 f"scores: an int16 DMA tensor [{C}][{W or G * T}]" + (" (s_cols: whole words)" if W else ""))
         for t, w in ((pos, "pos"), (n, "n")):
             _require(t is None or t.host == "i32", node, f"{w} must be an i32 host tensor")
         fq8 = np.asarray(_attr_ints(a, "q_exp" if x16 else "q8_exp", node, G), np.int64)
@@ -151,7 +158,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                    KV=KV, HD=HD, C=C, kw=1, out_h=oh, out_w=ow, Q=Q, F=ctx.frac_bits, est_cycles=est,
                    static=static, has_n=n is not None, S=S, delta=delta, fk8=fk8, x16=x16, kexp=kexp,
                    k8=not k16, fmt8=(FMT_X16 if x16 else FMT_X_BLOCKED) | FMT_Y16 | (FMT_W16 if k16 else 0),
-                   R=R)
+                   R=R, W=W)
 
     def emit_comment(self) -> str:
         x = (f"qx int16 (shift {self.S})" if self.x16 else
@@ -161,6 +168,7 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                 f"ConvKernel8: weight = the K cache rows ({'int8' if self.k8 else 'int16, fmt b5'}), x = {x}, "
                 f"out_ch = keys"
                 + (f" ({self.R} a call)" if 0 < self.R < self.C else "")
+                + (f", a key's scores a row of {self.W} (y pattern)" if self.W else "")
                 + f", out {self.out_h}x{self.out_w}; {_keys_note(self)} */")
 
     def kernel_calls(self, layouts: dict, keys: int = None) -> list:
@@ -178,8 +186,10 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         dpl = "NULL" if self.x16 else self.inputs[-1].c_name
         xo = self.group * self.HD * self.G * self.T * (2 if self.x16 else 1)   # bytes
         wo = self.group * self.C * self.HD * (1 if self.k8 else 2)                # bytes
+        # the y channel pattern: key c's scores at element c W (s_cols), else dense
+        pat = f"{self.W}u, 16u, {16 * self.W}u" if self.W else "0u, 0u, 0u"
         if 0 < self.R < self.C:                 # ranges of R keys: weight rows, score rows
-            wb, yb = self.HD * (1 if self.k8 else 2), self.G * self.T * 2
+            wb, yb = self.HD * (1 if self.k8 else 2), (self.W or self.G * self.T) * 2
             return "\n".join([
                 "    {",
                 _keys_line(self),
@@ -191,18 +201,19 @@ class LlmAttnScores8Node(LlmAttnConvNode):
                 f" {self.output.c_name}, _k0 * {yb}u, {dpl},",
                 f"                         1u, {self.HD}u, {self.out_h}u, {self.out_w}u,"
                 f" _keys - _k0 < {self.R}u ? _keys - _k0 : {self.R}u, {self.out_h}u, {self.out_w}u,",
-                f"                         1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, 0u, 0u, 0u);",
+                f"                         1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, {pat});",
                 "        }",
                 "    }",
             ])
         return "\n".join([
             "    {",
             _keys_line(self),
+            *_keys_calc(self, "out_ch"),
             f"        run_conv8_at({qx.c_name}, {xo}u, {kc.c_name}, {wo}u, {rec.c_name}, {self.output.c_name},"
             f" 0u, {dpl},",
             f"                     1u, {self.HD}u, {self.out_h}u, {self.out_w}u, _keys, {self.out_h}u,"
             f" {self.out_w}u,",
-            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, 0u, 0u, 0u);",
+            f"                     1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, {self.fmt8}u, 0u, {pat});",
             "    }",
         ])
 
@@ -215,8 +226,8 @@ class LlmAttnScores8Node(LlmAttnConvNode):
         q = np.rint(np.asarray(ins[1], np.float64)[g]).astype(np.int64)            # [HD][G*T] raw
         xq = q if self.x16 else q << (7 - self.delta.astype(np.int64))[None, :]
         acc = _s8.wrap(K.astype(np.int64) @ xq, _s8.ACC_BITS)
-        out = np.zeros((self.C, self.G * self.T))
-        out[:keys] = np.clip(_s8.rne_shr(acc, self.S), -32768, 32767)
+        out = np.zeros((self.C, self.W or self.G * self.T))
+        out[:keys, :self.G * self.T] = np.clip(_s8.rne_shr(acc, self.S), -32768, 32767)
         return out
 
 
@@ -300,6 +311,7 @@ class LlmAttnPV8Node(LlmAttnConvNode):
         return "\n".join([
             "    {",
             _keys_line(self),
+            *(_keys_calc(self, "in_ch") if kw == 1 else []),
             f"        run_conv8_at({vc.c_name}, {self.group * self.C * self.HD}u, {p.c_name}, 0u, {rec.c_name},"
             f" {self.output.c_name}, 0u, NULL,",
             f"                     1u, {in_ch}, {self.out_h}u, {kw * self.out_w}u, {self.G * self.T}u,"
@@ -328,6 +340,16 @@ def _keys_line(sn) -> str:
     n = f"(unsigned){sn.inputs[3].c_name}[0]" if sn.has_n else f"{sn.T}u"
     return (f"        const unsigned _keys = llm_keys((unsigned){sn.inputs[2].c_name}[0], {n}, {sn.T}u, {sn.C}u,"
             f" {sn.Q}u);")
+
+
+def _keys_calc(sn, reg: str) -> list:
+    """ConvKernel8's register that takes the key count, as the card's sequencer
+    computes it from the position (kernels.seq_keys_calc; [] where it cannot: a
+    static or run-time n count, off the card)."""
+    if sn.static or sn.has_n:
+        return []
+    line = kernels.seq_keys_calc("ConvKernel", reg, f"(unsigned){sn.inputs[2].c_name}[0]", sn.T, sn.C, sn.Q)
+    return [line] if line else []
 
 
 def _ref_keys(sn, ins) -> int:

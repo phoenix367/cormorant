@@ -61,12 +61,13 @@ import numpy as np
 import onnx
 from onnx import TensorProto
 
-from . import rope
-from .graph_builder import (RES_BITS, ExponentTable, GraphBuilder, cheapest_qk_kw, entry_info,
+from . import platform_config, rope
+from .graph_builder import (ORDERS, RES_BITS, ExponentTable, GraphBuilder, cheapest_qk_kw, entry_info,
                             group_order, pv_exp, score_exp)
 from .llm_arch import LlamaConfig
 from .llm_nodes import LLM_DOMAIN
 from .llm_weights import LINEARS, prepare, rope_kind, rope_kinds, rope_spec
+from .vectorop_smx import NARROW_COLS
 
 
 # ------------------------------------------------------------------ #
@@ -167,11 +168,29 @@ class LlamaFrontend(GraphBuilder):
                  decode_attn: str = "host",
                  qk_kw: Optional[int] = None, pv_kw: Optional[int] = None,
                  image_rows: int = 0, image_state: str = "vlm.img", vsmx: bool = False,
-                 rowops: bool = False, drope: bool = False, uprep: Optional[bool] = None, i8: bool = False):
+                 rowops: bool = False, drope: bool = False, uprep: Optional[bool] = None, i8: bool = False,
+                 attn_order: Optional[str] = None, dsmx: bool = False):
         # vsmx (policy pow2+sink+p12+vsmx, doc/plans/SOFTMAX_PLAN.md): the FPGA
         # prefill's softmax on VectorOPKernel's softmax unit (LlmAttnSoftmax
-        # vsmx = 1, src/smx_nodes.py); decode steps keep the host softmax
+        # vsmx = 1, src/smx_nodes.py); decode steps keep the host softmax — but with
+        # dsmx (policy ...+dsmx, the 8-bit decode on a platform whose unit has the narrow
+        # column mode: the BCU-1525, doc/plans/CONV8_WIDE_PLAN.md §9) a decode step's too:
+        # q.K^T writes a key's scores as one word (s_cols 8), one narrow call per KV group
         self.vsmx = bool(vsmx)
+        self.dsmx = bool(dsmx)
+        if self.dsmx and not (self.vsmx and i8 and decode_attn == "fpga"):
+            raise ValueError("dsmx (the decode softmax on the unit's narrow mode) needs vsmx, i8 and "
+                             "decode_attn 'fpga'")
+        if self.dsmx and cfg.H // cfg.KV > NARROW_COLS:
+            raise ValueError(f"dsmx: {cfg.H // cfg.KV} heads a KV group, the narrow mode takes {NARROW_COLS}")
+        # the issue order of a layer's per-group attention calls around a host softmax
+        # (graph_builder.group_order): "ahead1" hides each softmax behind a ConvKernel call;
+        # on a PCIe card (platform host "pcie") "grouped", one sequencer program boundary
+        # per layer instead of one per KV group (doc/plans/CONV8_WIDE_PLAN.md §8).  A
+        # softmax on the unit (vsmx) keeps "ahead1": it overlaps ConvKernel there
+        self.attn_order = attn_order or ("grouped" if platform_config.host() == "pcie" else "ahead1")
+        if self.attn_order not in ORDERS:
+            raise ValueError(f"attn_order {self.attn_order!r}: one of {', '.join(ORDERS)}")
         # rowops (policy ...+rowops, doc/plans/HOSTOPS_PLAN.md §6): the residual
         # stream as the int32 DMA tensor at 2^-RES_BITS and the residual adds,
         # RMSNorms and SiLU * up on the row-ops unit (src/rowops_nodes.py); the
@@ -385,8 +404,8 @@ class LlamaFrontend(GraphBuilder):
     def _fpga_attention(self, li, q0, k0, v, T, pos, n, kc, vc, rope_in):
         """Per layer: LlmAttnPrep, then per KV group q.K^T (ConvKernel), the
         p12 softmax (host) and P.V (ConvKernel), then LlmAttnMerge — in the
-        order graph_builder.group_order "ahead1": each softmax follows a
-        ConvKernel call it can hide behind."""
+        order graph_builder.group_order ``attn_order`` ("ahead1": each softmax
+        follows a ConvKernel call it can hide behind)."""
         c, fm, e = self.cfg, self.fmt, self._e
         G, KV, HD, H = c.H // c.KV, c.KV, c.HD, c.H
         fq = fm.heads("q", li, H)
@@ -425,7 +444,11 @@ class LlamaFrontend(GraphBuilder):
             prep_attrs = dict(rowops_cache=1)
         self._node("LlmAttnPrep", prep_in, [qx], f"{e}.l{li}.attn_prep", domain=LLM_DOMAIN, qk_kw=kw,
                    q_exp=[int(x) for x in (fm.q8(li) if self.i8 else fq)], **common, **prep_attrs)
-        s = [self._t(f"{e}.l{li}.s{g}", [self.C, G * T], exp=0) for g in range(KV)]
+        # dsmx: a decode step's scores a row of NARROW_COLS a key (the narrow softmax's words)
+        win = c.layer_window(li)
+        dsmx = self.dsmx and not n and win is None
+        W8 = NARROW_COLS if dsmx else 0
+        s = [self._t(f"{e}.l{li}.s{g}", [self.C, W8 or G * T], exp=0) for g in range(KV)]
         p = [self._t(f"{e}.l{li}.p{g}", [G * T, self.C], exp=0) for g in range(KV)]
         # i8 (INT8_PLAN §11.9, the study's i8o16): P.V writes the o input int16 at the pv class's
         # coarsest exponent, which o_proj reads W8A16 on ConvKernel8 (P4's roles)
@@ -441,7 +464,8 @@ class LlamaFrontend(GraphBuilder):
             a8 = {}
             if self.i8:                 # the K cache's exponent: int16 (i8k16) or int8
                 kx = dict(k_exp=int(fk[g])) if self.k16 else dict(k8_exp=int(fm.k8(li)[g]))
-                a8 = dict(i8=1, q8_exp=[int(x) for x in fm.q8(li)[hs]], **kx, s_exp=[int(x) for x in fs[hs]])
+                a8 = dict(i8=1, q8_exp=[int(x) for x in fm.q8(li)[hs]], **kx, s_exp=[int(x) for x in fs[hs]],
+                          **(dict(s_cols=W8) if W8 else {}))
             self._node("LlmAttnScores", [kc, qx, pos, n], [s[g]], f"{e}.l{li}.qk{g}",
                        domain=LLM_DOMAIN, group=g, qk_kw=kw, **common, **a8)
         if self.vsmx and n and T % 16:
@@ -449,8 +473,9 @@ class LlamaFrontend(GraphBuilder):
                              f"unit's column blocks)")
         # a sliding layer: the host's softmax with its window (the unit's mask is a valid
         # length), in prefill and decode alike (llm_study softmax unit=False)
-        win = c.layer_window(li)
         vsmx = dict(vsmx=1) if (self.vsmx and n and win is None) else {}
+        if dsmx:
+            vsmx = dict(vsmx=1, s_cols=W8)
         if win is not None:
             vsmx = dict(window=int(win)) if win < self.C else {}
 
@@ -464,9 +489,31 @@ class LlamaFrontend(GraphBuilder):
             a8 = dict(i8=1, p_exp=14, v8_exp=int(fm.vc8(li)[g]), o_exp=fo16) if self.i8 else {}
             self._node("LlmAttnPV", [p[g], vc, pos, n], [o[g]], f"{e}.l{li}.pv{g}",
                        domain=LLM_DOMAIN, group=g, **common, **a8)
-        stage = {"qk": qk, "softmax": softmax, "pv": pv_}
-        for st, g in group_order(KV, "ahead1"):
-            stage[st](g)
+        order = self.attn_order if "vsmx" not in vsmx else "ahead1"
+        if order == "grouped" and KV > 1 and (self.C * G * T * 2) % 64 == 0:
+            # one host softmax over every group (LlmAttnSoftmax groups = KV): the groups' scores
+            # pieces of one tensor, which the q.K^T calls write in place (an in-place Concat,
+            # CodeGenerator._merge_in_place), and P one tensor, whose pieces (Slice views) the
+            # P.V calls read — one read and one write of card memory a layer instead of KV each
+            # (doc/plans/CONV8_WIDE_PLAN.md §8)
+            for g in range(KV):
+                qk(g)
+            s_all = self._t(f"{e}.l{li}.s", [KV * self.C, G * T], exp=0)
+            self._node("Concat", s, [s_all], f"{e}.l{li}.s_cat", axis=0)
+            p_all = self._t(f"{e}.l{li}.p", [KV * G * T, self.C], exp=0)
+            self._node("LlmAttnSoftmax", [s_all, pos, n], [p_all], f"{e}.l{li}.softmax",
+                       domain=LLM_DOMAIN, group=0, groups=KV, s_exp=[int(x) for x in fs],
+                       p_exp=[int(x) for x in fp], **common, **vsmx)
+            axis0 = self._int_init("llm.axis0", np.array([0], np.int64))
+            for g in range(KV):
+                r0 = self._int_init(f"llm.rows{g * G * T}", np.array([g * G * T], np.int64))
+                r1 = self._int_init(f"llm.rows{(g + 1) * G * T}", np.array([(g + 1) * G * T], np.int64))
+                self._node("Slice", [p_all, r0, r1, axis0], [p[g]], f"{e}.l{li}.p_slice{g}")
+                pv_(g)
+        else:
+            stage = {"qk": qk, "softmax": softmax, "pv": pv_}
+            for st, g in group_order(KV, order):
+                stage[st](g)
         pv = self._t(f"{e}.l{li}.pv", [T, H * HD], exp=fo16 if self.i8 else fm.pv(li))
         self._node("LlmAttnMerge", o, [pv], f"{e}.l{li}.attn_merge", domain=LLM_DOMAIN,
                    num_heads=H, num_kv_heads=KV, head_dim=HD)

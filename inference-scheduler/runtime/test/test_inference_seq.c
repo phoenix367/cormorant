@@ -17,6 +17,12 @@
  *     host had written for it — across ring-full flushes, runs (REGS again),
  *     an error program and the return to host issue.
  *
+ * The sequencer's ISA 2 (doc/plans/CONV8_WIDE_PLAN.md §9): registers the host
+ * names as computed (inference_rpu_calc) are CALC entries the fake card computes
+ * from its VAR registers — every job still sees the host's registers, random
+ * annotations and wrong ones included, on ISA 1 (ignored) and 2 — and a decode
+ * step at other positions runs the same programs from card memory.
+ *
  * Also the card-memory allocator: first fit, reuse after free, ranges of a
  * process that is gone, a full region; the design-ID checks of
  * inference_pcie_open(); and the timed wait (the fake kernels take
@@ -48,6 +54,7 @@
 #define MEM_BASE    0x100000000ull
 #define MEM_BYTES   0x10000000ull            /* 256 MiB */
 #define MAX_JOBS    4096u
+#define MAX_PROGS   4096u
 #define BAD_VALUE   0xDEADBEEFu              /* a register value the fake kernel answers with SLVERR */
 
 static int failures;
@@ -63,6 +70,8 @@ typedef struct { unsigned lane; uint32_t regs[64]; } job_t;
 static job_t E_jobs[MAX_JOBS];
 static volatile unsigned E_n_jobs;
 static unsigned E_programs;
+static uint64_t E_prog_at[MAX_PROGS];        /* where each program started */
+static uint32_t E_isa = 1u;                  /* 2: CALC and VAR0..3 */
 static volatile unsigned E_call_us;          /* how long a fake kernel call takes */
 static volatile int E_irq_on;                /* the fake card raises usr_irq 5 */
 static int E_irq_fd = -1;                    /* its events file, a FIFO the card side holds open */
@@ -95,6 +104,7 @@ static void run_program(volatile uint32_t *q)
         free(p);
         return;
     }
+    if (E_programs < MAX_PROGS) E_prog_at[E_programs] = at;
     E_programs++;
     for (;;) {
         uint32_t h, op, lane, n, i;
@@ -136,6 +146,24 @@ static void run_program(volatile uint32_t *q)
             pc++;
         } else if (op == RPU_OP_WAIT) {
             pc++;
+        } else if (op == 9u && E_isa >= 2u) {   /* CALC: min(roundup(VAR + A, 2^q), C) * M + B */
+            int bad = 0;
+            if (lane >= RPU_LANES) { seq_error(q, 2u, lane, pc); break; }
+            if (pc + 1u + 4u * n > words) { seq_error(q, 7u, 0u, pc); break; }
+            for (i = 0u; i < n && !bad; i++) {
+                const uint32_t *e = p + pc + 1u + 4u * i, r = e[0] & 0x7Fu, w64 = (e[0] >> 7) & 1u;
+                const uint32_t mk = (1u << ((e[0] >> 10) & 15u)) - 1u, c = e[1] >> 16;
+                uint32_t t = q[0x60 / 4 + ((e[0] >> 8) & 3u)] + (uint32_t)(int32_t)(int16_t)(e[0] >> 16);
+                uint64_t v;
+                if (r + w64 >= 124u) { seq_error(q, 3u, lane, pc); bad = 1; break; }
+                t = (t + mk) & ~mk;
+                if (c && t > c) t = c;
+                v = (uint64_t)(t & 0x3FFFFFFu) * (e[1] & 0xFFFFu) + ((uint64_t)e[3] << 32 | e[2]);
+                k[4u + r] = (uint32_t)v;
+                if (w64) k[5u + r] = (uint32_t)(v >> 32);
+            }
+            if (bad) break;
+            pc += 1u + 4u * n;
         } else {
             seq_error(q, 1u, 0u, pc);
             break;
@@ -198,7 +226,7 @@ static void set_design(uint32_t set, uint32_t status)
     E[0] = 0xBC150000u | 2u << 12 | 1u << 8 | set;
     E[0x1000 / 4] = status;
     E[SEQ_W] = 0x53455131u;
-    E[SEQ_W + 1] = 0x1Fu << 16 | 5u << 8 | 1u;
+    E[SEQ_W + 1] = 0x1Fu << 16 | 5u << 8 | E_isa;
 }
 
 /* ---- the library's side --------------------------------------------------- */
@@ -265,6 +293,134 @@ static void check_jobs(const char *what)
     }
     CHECK(bad == 0u, "%s: %u jobs started with other registers than the host wrote", what, bad);
     if (!bad && E_n_jobs == g_n_expect) printf("PASS %s (%u jobs)\n", what, g_n_expect);
+}
+
+/* job(), with up to three of the call's registers named as computed: random
+ * variables (their values change now and then: a new program), terms and
+ * widths — whether they hold or not, the job must see the host's registers. */
+static uint32_t g_val[4];
+static void job_calc(unsigned k, unsigned changes)
+{
+    const unsigned n = rnd() % 4u, words = g_kernels[k].reg_words;
+    unsigned i;
+    if ((rnd() & 15u) == 0u) g_val[rnd() % 4u] = rnd() % 5000u;
+    for (i = 0u; i < n; i++) {
+        const unsigned r = rnd() % words, w64 = (rnd() & 1u) && r + 1u < words, var = rnd() % 4u;
+        inference_rpu_calc(k, 0x10u + 4u * r, w64, var, g_val[var], (int)(rnd() % 64u) - 32,
+                           rnd() % 6u, (rnd() & 1u) ? rnd() % 4096u : 0u, rnd() & 0xFFFFu);
+    }
+    job_w(k, changes, -1);
+}
+
+static void set_reg(unsigned k, unsigned w, uint32_t v)
+{
+    ((volatile uint32_t *)(uintptr_t)g_base[k])[4u + w] = v;
+    g_model[k][w] = v;
+}
+
+static void start_wait(unsigned k)
+{
+    g_expect[g_n_expect].lane = g_kernels[k].lane;
+    memcpy(g_expect[g_n_expect].regs, g_model[k], sizeof g_model[k]);
+    g_n_expect++;
+    inference_rpu_start(k);
+    inference_rpu_wait(k);
+}
+
+/* A decode step at `pos`, as the generated code issues it: a KV-cache row address
+ * (RowOps' 64-bit c at 0x40) at base + 64 pos, a key count (ConvKernel's out_ch at
+ * 0x60, VectorOP's size at 0x34) min(roundup(pos + 1, 16), 1024), the softmax mask
+ * (0x7C) pos + 1 | 1 << 16; a host op between two programs.  calc: the registers
+ * named (INFERENCE_SEQ_CALC). */
+static void decode_step(uint32_t pos, int calc)
+{
+    const uint32_t keys = (pos + 16u) / 16u * 16u > 1024u ? 1024u : (pos + 16u) / 16u * 16u;
+    const uint64_t kv = 0x123400000ull + 64ull * pos;
+    inference_rpu_enter(0);
+    set_reg(2u, 12u, (uint32_t)kv);
+    set_reg(2u, 13u, (uint32_t)(kv >> 32));
+    set_reg(2u, 3u, 7u);
+    if (calc) inference_rpu_calc(2u, 0x40u, 1u, 0u, pos, 0, 0u, 0u, 64u);
+    start_wait(2u);
+    set_reg(1u, 20u, keys);
+    set_reg(1u, 5u, 0x55u);
+    if (calc) inference_rpu_calc(1u, 0x60u, 0u, 0u, pos, 1, 4u, 1024u, 1u);
+    start_wait(1u);
+    set_reg(1u, 20u, 64u);                       /* = keys at pos 48 .. 63: sent all the same */
+    start_wait(1u);
+    inference_rpu_flush();                       /* a host op */
+    set_reg(0u, 9u, keys);
+    set_reg(0u, 27u, (pos + 1u) | 1u << 16);
+    if (calc) {
+        inference_rpu_calc(0u, 0x34u, 0u, 0u, pos, 1, 4u, 1024u, 1u);
+        inference_rpu_calc(0u, 0x7Cu, 0u, 0u, pos, 1, 0u, 0u, 1u);
+    }
+    start_wait(0u);
+    set_reg(2u, 12u, 0x777u);                    /* RowOps' c again: the last CALC wrote it */
+    set_reg(2u, 13u, 0u);
+    start_wait(2u);
+    inference_rpu_flush();
+}
+
+static void test_calc(void)
+{
+    static const uint32_t pos[] = {5u, 17u, 50u, 300u, 1000u, 1023u, 2000u};
+    const int before = failures;
+    unsigned i, r, p;
+    int rc;
+    uint64_t first[2] = {0u, 0u};
+
+    /* random calls with random annotations, on ISA 1 (ignored) and on 2; the cache small
+     * enough to start over */
+    for (E_isa = 1u; E_isa <= 2u; E_isa++) {
+        set_design(0x16u, 0x11u);
+        setenv("INFERENCE_SEQ_CACHE_KB", "64", 1);
+        E_n_jobs = g_n_expect = 0u;
+        rc = inference_rpu_select(4096u);
+        CHECK(rc == 1, "ISA %u: select %d", E_isa, rc);
+        for (r = 0u; r < 6u; r++) {
+            inference_rpu_enter(0);
+            for (i = 0u; i < 250u; i++) job_calc(rnd() % 3u, rnd() % 6u);
+            inference_rpu_flush();
+        }
+        CHECK(inference_rpu_error() == 0, "ISA %u: error %d", E_isa, inference_rpu_error());
+        inference_rpu_detach();
+        unsetenv("INFERENCE_SEQ_CACHE_KB");
+        check_jobs(E_isa == 1u ? "ISA 1, annotations ignored: sequencer jobs == host registers" :
+                                 "ISA 2, computed registers: sequencer jobs == host registers");
+    }
+    E_isa = 2u;
+
+    /* a decode step at seven positions: the same two programs from card memory */
+    E_n_jobs = g_n_expect = 0u;
+    CHECK(inference_rpu_select(0u) == 1, "select");
+    for (p = 0u; p < sizeof pos / sizeof pos[0]; p++) {
+        const unsigned at = E_programs;
+        decode_step(pos[p], 1);
+        CHECK(E_programs == at + 2u, "pos %u: %u programs", pos[p], E_programs - at);
+        if (p == 0u) {
+            first[0] = E_prog_at[at];
+            first[1] = E_prog_at[at + 1u];
+            CHECK(first[0] != first[1], "two programs at one address");
+        } else {
+            CHECK(E_prog_at[at] == first[0] && E_prog_at[at + 1u] == first[1],
+                  "pos %u: programs at 0x%llx, 0x%llx, not where pos %u's are", pos[p],
+                  (unsigned long long)E_prog_at[at], (unsigned long long)E_prog_at[at + 1u], pos[0]);
+        }
+    }
+    /* without the annotations the programs carry the position: others */
+    {
+        const unsigned at = E_programs;
+        decode_step(301u, 0);
+        decode_step(302u, 0);
+        CHECK(E_prog_at[at] != E_prog_at[at + 2u], "unannotated programs at two positions: one program");
+    }
+    CHECK(inference_rpu_error() == 0, "error %d", inference_rpu_error());
+    inference_rpu_detach();
+    check_jobs("decode steps: sequencer jobs == host registers");
+    if (failures == before) printf("PASS decode steps: one program set at every position\n");
+    E_isa = 1u;
+    set_design(0x16u, 0x11u);
 }
 
 static double now(clockid_t c)
@@ -373,6 +529,33 @@ static void test_allocator(void)
     if (!failures) printf("PASS allocator\n");
 }
 
+/* layout 3: without INFERENCE_PCIE_MEM the region is the interleaved window, 4 GiB into each of
+ * the four channels, and every channel must have calibrated; layout 2 has no window */
+static void test_window(void)
+{
+    uint64_t a;
+    const int before = failures;
+    inference_pcie_close();                  /* the design checks left it open once */
+    unsetenv("INFERENCE_PCIE_MEM");
+    E[0] = 0xBC150000u | 3u << 12 | 0xFu << 8 | 0x16u;
+    E[0x1000 / 4] = 0x1Fu;
+    CHECK(inference_pcie_open(INFERENCE_PCIE_SET_INT16) == 0, "a layout-3 design does not open");
+    a = inference_pcie_alloc(4096u);
+    CHECK(a == 0x4400000000ull, "the layout-3 default region starts at 0x%llx", (unsigned long long)a);
+    inference_pcie_free(a);
+    inference_pcie_close();
+    E[0x1000 / 4] = 0x17u;
+    CHECK(inference_pcie_open(INFERENCE_PCIE_SET_INT16) != 0, "opens the window with C3 not calibrated");
+    E[0] = 0xBC150000u | 2u << 12 | 0xFu << 8 | 0x16u;
+    E[0x1000 / 4] = 0x1Fu;
+    setenv("INFERENCE_PCIE_MEM", "0x4400000000:0x10000000", 1);
+    CHECK(inference_pcie_open(INFERENCE_PCIE_SET_INT16) != 0, "a layout-2 design opens a region in the window");
+    setenv("INFERENCE_PCIE_MEM", "0x100000000:0x10000000", 1);
+    set_design(0x16u, 0x11u);
+    CHECK(inference_pcie_open(INFERENCE_PCIE_SET_INT16) == 0, "the layout-2 design does not open again");
+    if (failures == before) printf("PASS interleaved window\n");
+}
+
 int main(int argc, char **argv)
 {
     char dev[512];
@@ -403,6 +586,7 @@ int main(int argc, char **argv)
     if (failures) return 1;
     printf("PASS design checks\n");
 
+    test_window();
     test_allocator();
 
     /* the kernels' blocks as the bitstream left them; the drivers' Initialize */
@@ -463,6 +647,7 @@ int main(int argc, char **argv)
     CHECK(inference_rpu_mode() == -1, "attached after detach");
 
     test_timed_wait();
+    test_calc();
 
     E_stop = 1;
     pthread_join(th, NULL);

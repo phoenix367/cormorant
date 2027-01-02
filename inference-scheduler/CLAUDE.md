@@ -394,7 +394,7 @@ test/
                          VectorOP / Matmul / Conv / RowOps kernels and runs test_inference
   models/                Generated ONNX models (single_add.onnx, etc.)
   c/                     C harness for test_profiler_overlap.py
-  test_*.py              114 pytest modules, 2085 tests, all pass (test_bert_base.py
+  test_*.py              114 pytest modules, 2092 tests, all pass (test_bert_base.py
                          downloads bertsquad-12, 435 MB, on its first run) — includes
                          test_dag.py (DAG correctness), test_parallel_waits.py (split
                          start/wait emission), test_nop_corner_cases.py (NOP-layer
@@ -843,8 +843,10 @@ waits are recorded (the drivers write a shadow page) and flushed to the firmware
 host op and before the output sync; `rpu/rpu_host.c` is the gate (`make rpu_host`).
 
 Build knobs: `-DINFERENCE_TARGET=BARE_METAL|LINUX|LINUX_PCIE` (`LINUX_PCIE`: env `INFERENCE_PCIE_DEV`,
-`INFERENCE_PCIE_MEM`, `INFERENCE_SEQ=0` for host issue, `INFERENCE_SEQ_STATS=1`; the wait on the
-sequencer: `INFERENCE_SEQ_EARLY_US` (1000, `off`), `INFERENCE_SEQ_SPIN_US` (100), `INFERENCE_SEQ_WAIT=poll`),
+`INFERENCE_PCIE_MEM` (default: C0 from 4 GiB, 8 GiB; on design layout 3 the interleaved window `0x4400000000`), `INFERENCE_SEQ=0` for host issue, `INFERENCE_SEQ_STATS=1`; the wait on the
+sequencer: `INFERENCE_SEQ_EARLY_US` (1000, `off`), `INFERENCE_SEQ_SPIN_US` (100), `INFERENCE_SEQ_WAIT=poll`;
+the programs kept in card memory on a sequencer of ISA 2: `INFERENCE_SEQ_CACHE_KB` (16384, 0 = off),
+`../doc/plans/CONV8_WIDE_PLAN.md` §9),
 `-DINFERENCE_BUF_CACHEABLE=ON|OFF`
 (env `INFERENCE_BUF_CACHEABLE`), `-DINFERENCE_HOST_THREADS=N` (env
 `INFERENCE_HOST_THREADS`, host ops only), `-DINFERENCE_PROFILING=ON`,

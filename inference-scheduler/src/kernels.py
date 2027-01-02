@@ -334,7 +334,8 @@ _I16_REGISTRY: Dict[str, KernelDesc] = {
 # ---------------------------------------------------------------------------
 
 _I8_DRIVER = {   # name -> (driver prefix, C type, argument words from 0x10, the kernel's directory)
-    "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 41, "vectorop_i8_rtl", "VectorOPKernel8"),
+    # VectorOPKernel8 to 0xBB: smx_ncol at 0xB8 (the narrow softmax, doc/plans/CONV8_WIDE_PLAN.md §9)
+    "VectorOPKernel": ("xvectoropkernel8", "XVectoropkernel8", 43, "vectorop_i8_rtl", "VectorOPKernel8"),
     "ConvKernel":     ("xconvkernel8", "XConvkernel8", 62, "conv_i8_rtl", "ConvKernel8"),   # to 0x107: the delta plane
     "PoolKernel":     ("xpoolingkernel8", "XPoolingkernel8", 43, "pool_i8_rtl", "PoolingKernel8"),
     "RowOpsKernel":   ("xrowopskernel8", "XRowopskernel8", 27, "rowops_i8_rtl", "RowOpsKernel8"),
@@ -440,3 +441,37 @@ def mixed_driver_readme(kernel_names: List[str]) -> str:
         "sources from each kernel below before building.\n\n"
         + "\n".join(sections)
     )
+
+
+_KERNEL_ID = {"VectorOPKernel": "KERNEL_VECTOROP", "MatmulKernel": "KERNEL_MATMUL", "ConvKernel": "KERNEL_CONV",
+              "PoolKernel": "KERNEL_POOL", "RowOpsKernel": "KERNEL_ROWOPS"}   # kernel_id_t (codegen/_source.py)
+
+
+def seq_calc(kernel: str, reg: str, val: str, *, w64: bool = False, var: int = 0, a: int = 0,
+             q: int = 0, c: int = 0, m: int = 1, indent: str = "        ") -> str:
+    """The line before a kernel call's Start that names one of its argument
+    registers as a function of a run-time value — the token's position — for the
+    BCU-1525's command sequencer (ISA 2, CALC; doc/plans/CONV8_WIDE_PLAN.md §9):
+    register ``reg`` of ``kernel`` (its driver's ``..._CTRL_ADDR_<REG>_DATA``;
+    ``w64``: a 64-bit address) is ``min(roundup(VAR<var> + a, 2^q), c) · m + base``
+    (``c`` 0: no clamp), VAR<var> being ``val`` (a C expression) in this call.  The
+    sequencer computes it from its variable register, so a decode step's programs
+    are the same at every position and stay in card memory
+    (runtime/inference_seq.c); the runtime takes the base from what the call wrote,
+    so an annotation that does not hold costs that reuse, never a wrong register.
+    "" off the card (platform host "pcie"): the KV260's code does not change."""
+    if platform_config.host() != "pcie":
+        return ""
+    assert 0 <= var < 4 and 0 <= q < 16 and -32768 <= a < 32768 and 0 <= c < 65536 and 0 <= m < 65536
+    kd = registry()[kernel]
+    return (f"{indent}INFERENCE_SEQ_CALC({_KERNEL_ID[kernel]}, {kd.driver_prefix.upper()}_CTRL_ADDR_"
+            f"{reg.upper()}_DATA, {int(w64)}u, {var}u, {val}, {a}, {q}u, {c}u, {m}u);")
+
+
+def seq_keys_calc(kernel: str, reg: str, pos: str, n: int, C: int, Q: int, indent: str = "        ") -> str:
+    """seq_calc() for a count of keys llm_keys(pos, n, n, C, Q) — min(roundup(pos + n,
+    Q), C) for a constant n, Q a power of two (the decode step's attention); "" for
+    any other (a key count the sequencer cannot compute is sent as it is)."""
+    if Q & (Q - 1) or not 0 < Q <= C < 65536 or not 0 < n < 32768:
+        return ""
+    return seq_calc(kernel, reg, pos, a=n, q=Q.bit_length() - 1, c=C, indent=indent)

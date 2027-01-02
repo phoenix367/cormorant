@@ -1570,7 +1570,8 @@ POLICIES = {
 # Modifiers after a POLICIES name (policy_spec; CHAT_PLAN §31): the formats' (x / x2 / a / xf
 # / q / k / vc + N: that class's exponent cap instead of in_cap, mN: margin N, pN: softmax P
 # at 2^-N) and the
-# execution's (vsmx, rowops, drope, hprep: as the named policies above; i8: the 8-bit
+# execution's (vsmx, rowops, drope, hprep: as the named policies above; dsmx: the decode softmax
+# on the unit as well; i8: the 8-bit
 # configuration, doc/plans/INT8_PLAN.md — Model.lin8 / attn8_head), e.g.
 # "pow2+sink+p12+xf5+vc6+vsmx+rowops+hprep", "pow2+sink+p12+vsmx+rowops+drope+i8".
 _CAP = re.compile(r"(x|x2|a|xf|q|k|vc)(\d+)$")
@@ -1593,6 +1594,9 @@ _MODS = {"i8": dict(i8=True),
          "i8o16": dict(i8_o16=True),               # §11.9: P.V's o int16 at one exponent
          "i8k16": dict(i8_k16=True),               # the K cache int16 (ConvKernel8's fmt b5 weights)
          "vsmx": dict(vsmx="prefill"),
+         # the decode softmax on the unit too (its narrow column mode on the BCU-1525,
+         # doc/plans/CONV8_WIDE_PLAN.md §9)
+         "dsmx": dict(vsmx=True),
          "rowops": dict(res_bits=15, inorm=True, isilu=True, irope="prefill"),
          "drope": dict(irope=True),
          "hprep": dict(irope=None)}

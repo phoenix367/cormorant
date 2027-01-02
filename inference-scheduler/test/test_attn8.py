@@ -16,7 +16,10 @@ and two chunks, the head, decode steps; test_llama.Session) equals the study's
 the software kernels (test/host_emu.py) equals the simulation.  The same with the prep on the host (heads beyond RowOpsKernel8's ROPE, Gemma
 3's 256: the study's ...+hprep+i8a16+i8r1+i8p16+i8o16, LlmAttnPrep's int8 mode).  And with an
 int16 K cache on a tiny Qwen3 (its q / k head norms; the study's ...+i8o16+i8k16: k's ROPE writes
-int16, q.K^T with the cache as ConvKernel8's int16 conv weights, fmt b5).
+int16, q.K^T with the cache as ConvKernel8's int16 conv weights, fmt b5).  And with the decode
+softmax on the unit's narrow column mode (the BCU-1525's VectorOPKernel8, platform
+kernels.vectorop.smx_narrow; the study's ...+dsmx, doc/plans/CONV8_WIDE_PLAN.md §9): q.K^T
+writes a key's scores as one word, one narrow call per KV group.
 
 As test_conv8.py: the 8-bit tests run in a process started with
 ``AXI_PLATFORM=kv260_i8`` (``TestUnderThe8BitPlatform`` starts it)."""
@@ -443,6 +446,92 @@ class TestQwen3LongContext4k(TestQwen3LongContext):
     POS = 2600
 
 
+class TestLlama8NarrowSoftmax(_Tiny, unittest.TestCase):
+    """dsmx: a decode step's softmax on VectorOPKernel8's narrow column mode (the platform's
+    kernels.vectorop.smx_narrow patched on)."""
+
+    def setUp(self):
+        from unittest import mock
+
+        from src import _vectorop_hw_config
+        p = mock.patch.object(_vectorop_hw_config, "VECTOROP_SMX_NARROW", True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _fe(self, **kw):
+        return super()._fe(dsmx=True, **kw)
+
+    def test_graphs(self):
+        from src.attn8 import LlmAttnScores8Node
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        from src.llm_nodes import LlmAttnSoftmaxNode
+        from src.smx_nodes import LlmAttnSoftmaxNarrowNode, LlmAttnSoftmaxVopNode
+        c = self.G.TINY
+        L, KV = c["num_hidden_layers"], c["num_key_value_heads"]
+        for kind, T in (("decode", 1), ("prefill", 16)):
+            with self.subTest(kind=kind):
+                g = OnnxGraph(self._fe().entry(kind, T), fuse_act=True, s2d_stem=True)
+                kinds = [type(sn) for sn in g.nodes]
+                nar = kinds.count(LlmAttnSoftmaxNarrowNode)
+                self.assertEqual(nar, L * KV if T == 1 else 0)
+                self.assertEqual(kinds.count(LlmAttnSoftmaxVopNode), 0 if T == 1 else L * KV)
+                self.assertEqual(kinds.count(LlmAttnSoftmaxNode), 0)       # no host softmax
+                for sn in g.nodes:
+                    if isinstance(sn, LlmAttnScores8Node):
+                        self.assertEqual(sn.W, 8 if T == 1 else 0)
+                    if isinstance(sn, LlmAttnSoftmaxNarrowNode):
+                        self.assertEqual(len(sn.offs), c["num_attention_heads"] // KV)
+                src = CodeGenerator(g, model_path=kind).generate_source()
+                self.assertEqual("XVectoropkernel8_Set_smx_ncol(" in src, True)
+                if T == 1:
+                    self.assertIn("8u, 16u, 128u", src)                    # the scores' y pattern
+
+    def test_session_matches_study(self):
+        """As TestLlama8's, against the study's ...+dsmx (the decode softmax the unit's)."""
+        import test_llama as TL
+        from src.codegen import CodeGenerator
+        G = self.G
+        fe = self._fe()
+        kinds = {"decode": ("decode", 1, False), "head": ("head", 1, False)}
+        kinds.update({f"prefill_{b}": ("prefill", b, False) for b in BUCKETS})
+        cgs = {n: CodeGenerator(g, model_path=n) for n, g in TL.graphs(fe, kinds).items()}
+        sm, sc = G.study_model(G.TINY, self.W, self.formats, policy=G.I8_POLICY + "+dsmx")
+        sh, _ = G.study_model(G.TINY, self.W, self.formats, policy=G.I8_POLICY)
+        rng = np.random.default_rng(101)
+        differ = 0
+        for plen in (13, 20):
+            prompt = np.random.default_rng(plen).integers(2, 256, plen)
+            toks = [int(t) for t in rng.integers(2, 256, 8)]
+            ses = TL.Session(cgs, list(BUCKETS))
+            a = [ses.prefill(list(prompt))] + [ses.decode(t) for t in toks]
+            out = []
+            for m in (sm, sh):
+                seq = TL.study.Seq(sc, G.TINY_CTX)
+                b = [m.forward([seq], [np.concatenate([[1], prompt])])[0][-1]]
+                b += [m.forward([seq], [np.array([t])], phase="decode")[0][-1] for t in toks]
+                out.append(b)
+            for i, (x, y) in enumerate(zip(a, out[0], strict=True)):
+                np.testing.assert_array_equal(x, y, err_msg=f"prompt {plen}, call {i}")
+            differ += sum(not np.array_equal(x, y) for x, y in zip(out[0], out[1], strict=True))
+        self.assertGreater(differ, 0)       # the unit's softmax is not the host's: the gate sees it
+
+    @unittest.skipUnless(host_emu.which_cc(), "C compiler not available on host")
+    def test_host_emulated_runs_match_simulation(self):
+        import onnx
+
+        from src.codegen import CodeGenerator
+        from src.graph import OnnxGraph
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "decode.onnx")
+            onnx.save(self._fe().entry("decode", 1), path)
+            cg = CodeGenerator(OnnxGraph(path), model_path=path)
+            rc, out = host_emu.build_and_run(cg, td, incoherent=True)
+            self.assertEqual(rc, 0, out[-3000:])
+            self.assertEqual(host_emu.failures(out), [])
+            self.assertIn("test_inference PASSED", out)
+
+
 class TestLlama8Refused(_Tiny, unittest.TestCase):
     """The frontend's i8 needs the FPGA attention with its prep on the unit; outside the
     8-bit platform its graphs are refused."""
@@ -463,7 +552,8 @@ class TestLlama8Refused(_Tiny, unittest.TestCase):
 if ON_I8:
     del TestLlama8Refused
 else:
-    del TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext, TestQwen3LongContext4k
+    del (TestLlama8, TestLlama8HostPrep, TestQwen3K16, TestQwen3LongContext, TestQwen3LongContext4k,
+         TestLlama8NarrowSoftmax)
 
 
 @unittest.skipIf(ON_I8, "already on the 8-bit platform")
@@ -474,7 +564,7 @@ class TestUnderThe8BitPlatform(unittest.TestCase):
                            cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
                            capture_output=True, text=True, timeout=1800)
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-4000:])
-        self.assertIn("17 passed", r.stdout)
+        self.assertIn("20 passed", r.stdout)
 
 
 if __name__ == "__main__":

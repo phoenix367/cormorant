@@ -11,7 +11,7 @@ import numpy as np
 from onnx import TensorProto
 
 from src import numeric, weight_store
-from src.graph_builder import (F, ExponentTable, GraphBuilder, entry_info, expand_exp, group_order,
+from src.graph_builder import (F, ORDERS, ExponentTable, GraphBuilder, entry_info, expand_exp, group_order,
                                pv_exp, score_exp)
 from src.rope import RopeSpec, half_tables, perm
 
@@ -137,7 +137,8 @@ class TestGroupOrder(unittest.TestCase):
             return " ".join(f"{s[0]}{g}" for s, g in group_order(n, order))
         self.assertEqual(seq(3, "ahead1"), "q0 q1 s0 p0 s1 q2 p1 s2 p2")
         self.assertEqual(seq(4, "ahead2"), "q0 q1 s0 p0 q2 s1 p1 q3 s2 p2 s3 p3")
-        for order in ("ahead1", "ahead2"):
+        self.assertEqual(seq(3, "grouped"), "q0 q1 q2 s0 s1 s2 p0 p1 p2")
+        for order in ORDERS:
             self.assertEqual(seq(1, order), "q0 s0 p0")
             for n in (1, 2, 5):
                 steps = group_order(n, order)

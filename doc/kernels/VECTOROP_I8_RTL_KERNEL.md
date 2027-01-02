@@ -27,11 +27,17 @@ mode (INT8_PLAN §11.8).
 - **Not yet:** blocked operands and outputs (channel blocks, two passes), the int8
   softmax input, P written as blocks; a block design.
 
+**2027-01-02:** the softmax's narrow column mode, in the builds of a platform with
+`kernels.vectorop.smx_narrow` (the BCU-1525 card's, parameter `SMX_NARROW = 1`): a decode
+step's softmax of one KV group in one call ([The narrow softmax mode](#the-narrow-softmax-mode-smx_narrow-builds),
+[CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md) §9).  The KV260's build is unchanged.
+
 ## Building and testing
 
 ```bash
 cd build && cmake ..
 make TestVectorOpI8Rtl          # Verilator testbench (build/kernels/vectorop_i8_rtl/vl/Vtb)
+make TestVectorOpI8RtlNarrow    # the same, the kernel built with SMX_NARROW = 1 (vln/Vtb)
 ctest -R VectorOpI8             # the Q8.8 fixtures, the 30 int8 fixtures (21 element-wise, 9 in
                                 #   the table mode), 300 random jobs and the exhaustive Q8.8
                                 #   activation / softmax cases; the driver, the copied ROMs and
@@ -46,7 +52,7 @@ the int8 mode, a quarter of those in the table mode.
 
 ## Interface contract
 
-The RTL VectorOPKernel's registers, and six more (the control slave has 8 address bits;
+The RTL VectorOPKernel's registers, and seven more (the control slave has 8 address bits;
 every register resets to 0 but the clamp's):
 
 | offset | register |
@@ -56,6 +62,7 @@ every register resets to 0 but the clamp's):
 | 0x94 / 0x9C | clip_lo / clip_hi: the clamp's bounds (int32; reset to the full range) |
 | 0xA4 / 0xA8 | tab: the table mode's image, a 64-bit DDR address (low / high word, as a, b, c) |
 | 0xB0 | split: the table mode's branch point (int32) |
+| 0xB8 | smx_ncol: b31 the softmax's narrow column mode, b3q+2..3q column q's shift offset (q 0..7); read by `SMX_NARROW` builds only |
 
 The driver (`xvectoropkernel8.h`) has `XVectoropkernel8_Set_<reg>` / `_Get_<reg>` for
 each, `_Set_tab` taking a `u64`.
@@ -140,6 +147,33 @@ next.
 **Throughput:** one a word (8 elements) a cycle once the table is in (about 128 cycles
 plus the read latency, overlapping a's first reads) — the Q8.8 element rate, an output
 word every second cycle.
+
+### The narrow softmax mode (`SMX_NARROW` builds)
+
+The column mode (op 11, OP_SOFTMAX_T) works on blocks of 16 query columns, two words a
+key.  A decode step has one query a head: a KV group is G = 3 columns (SmolLM2), with
+their own score exponents.  The narrow mode takes them in one call.
+
+- **On:** op 11, the Q8.8 mode, `smx_ncol` b31, a kernel built with `SMX_NARROW = 1`.
+  Without the parameter the bit is ignored (the column mode as before).
+- **Input:** `size` keys (at most 2 048), one word each: key k's word at
+  a + 16 · k · ⌊a_inc / 8⌋ (a_inc = 8: one contiguous run), its lane q query column q's
+  score.  ConvKernel8's q·Kᵀ writes that layout through its y channel pattern
+  (y_cs = 8, y_cn = 16, y_gs = 128).
+- **Columns:** min(outer, 8).  Column q is `smx_vector` over the keys at the right shift
+  Cs + off_q (Cs = `smx_cfg`'s, off_q = `smx_ncol` bits 3q+2..3q, the sum saturated at
+  63); Cm, f_p and the valid length (`smx_mask`) are shared.  A head of score exponent
+  f + δ has the registers of the head at f with Cs + δ (`vectorop_smx.narrow_regs`), so
+  one call gives each head its exact softmax of the unit.
+- **Output:** column q's P as row q of `size` elements at c + 2 · q · b_inc bytes (c's
+  stride b_inc, as the column mode's).
+- **Buffer:** element (key k, query i) in bank (k + i) mod 8 at address k; an output
+  word (keys 8g .. 8g + 7 of column i) in bank b at 8g + ((b − i) mod 8).
+- **Cost:** 1 024 keys × 3 columns take 2 733 cycles (`--perf`): the keys read once, one
+  EXP pass and one OUT pass per column.
+
+The specification is `vectorop_smx.softmax_narrow`; the scheduler's node is
+`smx_nodes.LlmAttnSoftmaxNarrowNode` (the frontends' `dsmx`).
 
 ## Architecture
 
@@ -304,6 +338,13 @@ shifter, and the saturation.
   list's DIV job (`perf_div_8k`) had failed since DIV left the kernel, and is gone;
   `xsim_vectorop_i8_rtl` stopped at `vo8_compute`'s `i8q`, used before its declaration
   (xvlog VRFC 10-2938, since step 1), now declared first.
+- **`TestVectorOpI8RtlNarrow`** (the kernel with `SMX_NARROW = 1`): the random jobs; a
+  third of the column-mode softmax jobs have the narrow registers (1–2 048 keys, 1–8
+  columns and at times 9–20, random offsets, a_inc 8 and at times 0, 16 or 24,
+  at times ignored bits in `smx_ncol`), checked per column against the oracle.
+  `TestVectorOpI8Rtl` runs the same register sets on the kernel without the parameter,
+  where they are the ordinary column mode.  On 2027-01-02, 3 000 jobs passed by hand
+  (seed 7), and the lint.
 - **Not yet:** netlist equivalence, a block design, the board.
 
 ## Source files

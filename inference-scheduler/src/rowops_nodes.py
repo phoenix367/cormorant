@@ -29,12 +29,14 @@ Node kinds:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import ClassVar, Optional
 
 import numpy as np
 
 from . import _rowops_hw_config
+from . import kernels
 from . import rowops_spec as rs
 from .host_nodes import HostContext, LayerNormNode, _label
 from .llm_nodes import LlmKernelNode
@@ -1270,6 +1272,13 @@ class AttnPrepRoNode(RowOpsNode):
                 lines.append("        kernel_wait(KERNEL_ROWOPS);")
             issued = True
             lines.append(f"        /* {j[0]} */")
+            if not self.has_n:                  # the decode step: the card's sequencer computes
+                for reg, off in (("b", j[4]), ("c", j[6])):   # the row addresses from the position
+                    m = re.fullmatch(r"_pos \* (\d+)u", off) if isinstance(off, str) else None
+                    if m and int(m.group(1)) < 65536:
+                        line = kernels.seq_calc("RowOpsKernel", reg, "_pos", w64=True, m=int(m.group(1)))
+                        if line:
+                            lines.append(line)
             lines.append(self.call(cn(j[1]), j[2], cn(j[3]), j[4], cn(j[5]), j[6], cn(j[7]), j[8], j[9], j[10],
                                    j[11], j[12], j[13], j[14], j[15], j[16], j[17], 0, j[18], 0, j[19], j[20],
                                    indent="        "))

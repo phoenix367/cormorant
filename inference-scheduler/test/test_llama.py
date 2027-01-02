@@ -52,6 +52,7 @@ study = G.study
 _TINY = None
 _TINY_HOST = None
 _TINY_FPGA = None
+_TINY_GROUPED = None
 
 
 def tiny():
@@ -78,6 +79,16 @@ def tiny_fpga():
         cfg, W, formats, _fe = tiny()
         _TINY_FPGA = (cfg, W, formats, G.frontend(cfg, W, formats, decode_attn="fpga"))
     return _TINY_FPGA
+
+
+def tiny_grouped():
+    """tiny_fpga with the decode attention in the order "grouped" (a PCIe card's:
+    platform host "pcie", doc/plans/CONV8_WIDE_PLAN.md §8)."""
+    global _TINY_GROUPED
+    if _TINY_GROUPED is None:
+        cfg, W, formats, _fe = tiny()
+        _TINY_GROUPED = (cfg, W, formats, G.frontend(cfg, W, formats, decode_attn="fpga", attn_order="grouped"))
+    return _TINY_GROUPED
 
 
 def graphs(fe, kinds, **kw):
@@ -406,6 +417,47 @@ class TestSimVsStudyFpgaDecode(TestSimVsStudy):
         self.assertFalse(any(sn.in_place for sn in gp.nodes if isinstance(sn, LlmAttnMergeNode)))
 
 
+class TestSimVsStudyGrouped(TestSimVsStudyFpgaDecode):
+    """The decode attention in the order "grouped" (a PCIe card's): the same numbers."""
+    TINY = staticmethod(tiny_grouped)
+
+    def test_grouped_order(self):
+        """Per layer every q.K^T, then one host softmax over every KV group (LlmAttnSoftmax
+        groups = KV: the groups' scores pieces of one tensor the q.K^T calls write in place,
+        P one tensor whose pieces the P.V calls read), then every P.V: one host op a layer,
+        so one sequencer program ends there; a softmax on the unit (vsmx, prefill) keeps
+        "ahead1"; the platform's host picks the default."""
+        from src.host_nodes import ConcatNode, SliceNode
+        cfg, _W, _f, fe = self.TINY()
+        KV, L = cfg["num_key_value_heads"], cfg["num_hidden_layers"]
+        g = OnnxGraph(fe.entry("decode"), fuse_act=True, s2d_stem=True)
+        cg = CodeGenerator(g, model_path="llama_tiny_decode.onnx")
+        src = cg.generate_source()
+        att = [sn for sn in g.nodes if isinstance(sn, (LlmAttnConvNode, LlmAttnSoftmaxNode, ConcatNode, SliceNode))]
+        kinds = [getattr(sn, "kind", type(sn).__name__) for sn in att]
+        self.assertEqual(kinds, (["qk"] * KV + ["ConcatNode", "LlmAttnSoftmaxNode"]
+                                 + ["SliceNode", "pv"] * KV) * L)
+        sms = [sn for sn in att if isinstance(sn, LlmAttnSoftmaxNode)]
+        self.assertTrue(all(sn.groups == KV for sn in sms))
+        self.assertTrue(all(sn.in_place for sn in att if isinstance(sn, ConcatNode)))
+        self.assertTrue(all(sn.is_view for sn in att if isinstance(sn, SliceNode)))
+        self.assertEqual(src.count("llm_attn_softmax(&_a);"), KV * L)
+        ev = [e for e in cg._compute_event_stream() if e[0] in ("start", "start_sync", "cpu")]
+        host = ["cpu" if e[0] == "cpu" else "k" for e in ev
+                if isinstance(g.nodes[e[1]], (LlmAttnConvNode, LlmAttnSoftmaxNode))]
+        self.assertEqual(host.count("cpu"), L)
+        self.assertEqual(tiny_fpga()[3].attn_order, "ahead1")
+        cfg, W, formats, _fe = tiny()
+        fv = G.frontend(cfg, W, formats, decode_attn="fpga", vsmx=True, attn_order="grouped")
+        gp = OnnxGraph(fv.entry("prefill", 16), fuse_act=True, s2d_stem=True)
+        i = next(j for j, sn in enumerate(gp.nodes) if isinstance(sn, (LlmAttnConvNode, LlmAttnSoftmaxNode)))
+        self.assertEqual([getattr(sn, "kind", "softmax") for sn in gp.nodes[i:i + 4]], ["qk", "qk", "softmax", "pv"])
+        with mock.patch.dict(os.environ, {"AXI_PLATFORM": "bcu1525"}):
+            self.assertEqual(G.frontend(cfg, W, formats, decode_attn="fpga").attn_order, "grouped")
+        with self.assertRaises(ValueError):
+            G.frontend(cfg, W, formats, decode_attn="fpga", attn_order="sideways")
+
+
 class TestOtherShapes(unittest.TestCase):
     """Llama-generic: the SmolLM2-360M layer shape (hidden 960, 15 / 5 heads,
     head_dim 64, FFN 2560 — its K = 2560 down-projection needs kw >= 3 on
@@ -664,7 +716,7 @@ class TestHostEmulation(unittest.TestCase):
     """Generated C (-Werror) against the software kernels == simulation."""
 
     def test_entries(self):
-        for fx in (tiny, tiny_host, tiny_fpga):
+        for fx in (tiny, tiny_host, tiny_fpga, tiny_grouped):
             _cfg, _W, _f, fe = fx()
             gs = graphs(fe, {"decode": ("decode", 1, False), "prefill8": ("prefill", 8, True),
                              "prefill16": ("prefill", 16, True), "head": ("head", 1, False)})

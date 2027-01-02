@@ -66,6 +66,7 @@ AXI_PLATFORM=zcu102 .venv/bin/python inference_scheduler.py model.onnx
 | `clock` | no | *(none)* | Informational: the target clock (MHz) of the retired Vitis HLS synthesis.  The RTL IPs' out-of-context checks use their own period (`<K>_RTL_PERIOD`, 3.333 ns); the block design runs the kernels at 250 MHz from an MMCM (`hw/cormorant_hw_128/scripts/bd_kernel_clock.tcl`, [FMAX_250_PLAN](../plans/FMAX_250_PLAN.md)) |
 | `kernel_mhz` | no | 250 (`cost_model.KERNEL_MHZ`) | The clock (MHz) the platform's bitstreams run the kernels at.  The scheduler's cost model counts cycles and converts them with it (`cost_model.kernel_mhz()`): the predicted call times of the A53's early wake (`INFERENCE_KERNEL_EXPECT`) and the R5 policy.  `kv260_i8.json`: 285.714 ([INT8_PLAN](../plans/INT8_PLAN.md) §11.12); `AXI_KERNEL_MHZ` overrides it |
 | `config` | no | `"i16"` | The kernel set the platform's bitstream carries: `"i16"`, the int16 kernels; `"i8"`, the 8-bit configuration's kernels (ConvKernel8, VectorOPKernel8, PoolingKernel8, RowOpsKernel8; every MatMul on ConvKernel8, no MatmulKernel8; [INT8_PLAN](../plans/INT8_PLAN.md) §10–§11).  It selects the scheduler's kernel registry (`src/kernels.py`: the `x<kernel>8` drivers), allows the narrow `dma: "i8"` storage kind, and gives CMake's `synthesize_<name>` the 8-bit IPs ([§The 8-bit platform](#the-8-bit-platform-kv260_i8json)) |
+| `host` | no | `"soc"` | How the host drives the kernels: `"soc"`, a CPU on the same chip (the KV260's A53 or R5); `"pcie"`, an x86 host over PCIe through the card's command sequencer (`bcu1525.json`, `bcu1525_i8.json`), where every host op ends a sequencer program.  Read by the scheduler only (`platform_config.host()`): on `"pcie"` the Llama frontend issues a layer's decode attention in the order `grouped` (every q·Kᵀ, then one host softmax over every KV group, then every P·V: one program boundary and one transfer each way per layer instead of one per KV group, `graph_builder.group_order`, `LlmAttnSoftmax` `groups`; [CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md) §8) |
 | `kernels.conv` | yes | — | ConvKernel compile-time bounds — [§ConvKernel](#kernelsconv) |
 | `kernels.matmul` | yes | — | MatmulKernel compile-time bounds — [§MatmulKernel](#kernelsmatmul) |
 | `kernels.pool` | yes | — | PoolingKernel compile-time bounds — [§PoolingKernel](#kernelspool) |
@@ -191,12 +192,13 @@ C++; the reference and fixture generator).
 
 ### `kernels.vectorop`
 
-Read by the scheduler only (`inference-scheduler/src/_vectorop_hw_config.py`).
+Read by the scheduler (`inference-scheduler/src/_vectorop_hw_config.py`); `smx_narrow` also by VectorOPKernel8's packaging (`kernels/vectorop_i8_rtl/CMakeLists.txt`).
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `activations` | bool | The bitstream's VectorOPKernel has the activation unit ([ACTIVATIONS_PLAN](../plans/ACTIVATIONS_PLAN.md)): LeakyReLU / SiLU / GELU as ops 6–9 and acts 3–6, the `alpha` register.  When true the scheduler maps ONNX `Gelu`, `LeakyRelu` and `x · Sigmoid(x)` onto the kernel; when false `Gelu` stays a host op and the other two are rejected (an older IP passes ops 6–9 through unchanged).  `AXI_VECTOROP_ACTIVATIONS=0` / `1` overrides it — `0` for a project on a bitstream built before the unit (`986cef4866a0` and older) |
 | `softmax` | bool | The bitstream's VectorOPKernel has the softmax unit ([SOFTMAX_PLAN](../plans/SOFTMAX_PLAN.md)): ops 10 / 11 and the `smx_cm` / `smx_cfg` / `smx_mask` registers.  When true ONNX `Softmax` (Q8.8, rows ≤ 2048) runs on the kernel and the chat generators' `--vsmx auto` puts the prefill / vision attention softmax there (policies `…+vsmx`); when false they stay on the host.  `AXI_VECTOROP_SOFTMAX=0` / `1` overrides it — `0` for a project on a bitstream without the unit (`6436623029f7` and older) |
+| `smx_narrow` | bool, optional (default false) | The softmax unit has the narrow column mode (VectorOPKernel8 packaged with `SMX_NARROW=1`, register `smx_ncol`; [CONV8_WIDE_PLAN §9](../plans/CONV8_WIDE_PLAN.md)): 1–8 query columns of one word per key, a score shift per column.  When true the 8-bit Llama decode writes its scores 8 columns a key and runs each KV group's softmax on the unit in one call instead of on the host.  The BCU-1525's `bcu1525_i8` sets it.  `AXI_VECTOROP_SMX_NARROW=0` / `1` overrides it for the scheduler |
 
 ### `kernels.rowops`
 

@@ -61,7 +61,8 @@ tables match it; later revisions dropped the A17 pins and the power pages.
     stable 0") wherever they sat (the swap test, §6) and were replaced by the 32 GB modules.
 - **PCIe and host:** Gen3 x16 (8 GT/s, trained x16) in an x86 host: an i3-7100 (2 cores,
   4 threads), 8 GB of RAM, Ubuntu 24.04 (kernel 6.14) from a live USB stick with 1.6 GB of
-  persistent space.  The Xilinx XDMA driver (out of tree, `dma_ip_drivers`) exposes:
+  persistent space.  The Xilinx XDMA driver (out of tree, `dma_ip_drivers`; since 2027-01-02
+  built as `cormorant_xdma` from `board/bcu1525/cormorant_xdma/`) exposes:
   - `/dev/xdma0_user`: BAR0, a 1 MB AXI-Lite window;
   - `/dev/xdma0_h2c_N`, `/dev/xdma0_c2h_N`: the DMA channels, used with `pread` / `pwrite`
     at card addresses;
@@ -126,7 +127,7 @@ memory model, and 13 test modules already run in it.
 
   | Offset | Block |
   |---|---|
-  | `0x0_0000` | ID: the design ID (layout version, channels, kernel set); a scratch / LED register |
+  | `0x0_0000` | ID: the design ID (layout version, channels, kernel set; layout 3 adds the interleaved window at `1 << 38`, [CONV8_WIDE_PLAN](CONV8_WIDE_PLAN.md) §7); a scratch / LED register |
   | `0x0_1000` | Status: calibration and kernel-clock bits; the bitstream's `USR_ACCESS` (its build time) |
   | `0x1_0000` | VectorOPKernel control |
   | `0x2_0000` | MatmulKernel control (int16 set only) |
@@ -185,7 +186,10 @@ code's `LINUX_PCIE` section and target.
 - **Card memory shared between libraries:** one allocator for every library of every
   process on the host — a table in `/dev/shm` (`cormorant-xdma0-mem`) changed under
   `flock`, each range tagged with its process; a range whose process is gone is reused.
-  The region is `INFERENCE_PCIE_MEM` = `base:bytes`, default C0 from 4 GiB, 8 GiB.
+  The region is `INFERENCE_PCIE_MEM` = `base:bytes`.  The default is C0 from 4 GiB, 8 GiB.
+  From design layout 3 the default is the interleaved window from 4 GiB into each channel
+  (`0x4400000000` with four): its 4 KiB pages go round robin over the channels, so every
+  buffer streams at the channels' sum ([CONV8_WIDE_PLAN](CONV8_WIDE_PLAN.md) §7).
 - **Registers:** BAR0 mapped once; each kernel driver's `Initialize` (generated into
   `inference_buf.c`; the drivers' `_linux.c` aren't built) sets `Ctrl_BaseAddress` to the
   kernel's BAR0 slot, its Cortex-R5 lane + 1.  The drivers' register code stays.
@@ -206,7 +210,10 @@ code's `LINUX_PCIE` section and target.
 - The JTAG loader plus PCIe rescan replaces `upload_bitstream.py`'s fpga_manager steps.
 - The bitstream ID keeps its definition (the first 12 hex digits of the SHA-256 of the
   flat `.bin`), so `perf_models/<platform>/<id>` and the baselines work unchanged.
-- The XDMA driver patch is kept in `board/bcu1525/`.
+- The XDMA driver's source is kept in `board/bcu1525/cormorant_xdma/` (2027-01-02): the module
+  renamed `cormorant_xdma`, since `xdma` is also the kernel's own, different driver.  The
+  page-merging patch of the throughput table (§2, the 6.14 host) is not in it: the host has
+  run the unpatched driver since its move to Ubuntu 24.04's kernel 6.8.
 
 ## 4. Phases
 

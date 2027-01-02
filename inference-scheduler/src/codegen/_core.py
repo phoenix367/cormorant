@@ -179,9 +179,14 @@ class _CoreMixin:
         chains (``kernels.rowops.chains``, RPU_PLAN §13.3): every node of two
         or more jobs (RowOpsNode.chain_jobs) — the generated run_rowops()
         collects their jobs into the node's region of the pool and starts
-        them as chains of at most 16.  {} where the unit has no chains."""
-        from .. import rowops_nodes
-        if not rowops_nodes.chains_enabled():
+        them as chains of at most 16.  {} where the unit has no chains, and on a
+        PCIe card (platform host "pcie"): there the card's sequencer issues each
+        job's registers (3 cycles a word), while a chain's descriptors would cost a
+        DMA over PCIe every time the node runs — and a decode step's would carry
+        its position, which the sequencer computes into registers instead (CALC,
+        doc/plans/CONV8_WIDE_PLAN.md §9)."""
+        from .. import platform_config, rowops_nodes
+        if not rowops_nodes.chains_enabled() or platform_config.host() == "pcie":
             return {}
         out = {}
         for sn in self._graph.nodes:

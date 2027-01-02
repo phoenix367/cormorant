@@ -331,10 +331,10 @@ enum : uint32_t {
   R_ID = 0x00, R_VERSION = 0x04, R_CTRL = 0x08, R_STATE = 0x0C, R_IRQ_ST = 0x10, R_IRQ_EN = 0x14,
   R_PADDR = 0x18, R_PADDR_HI = 0x1C, R_PWORDS = 0x20, R_PC = 0x24, R_YID = 0x28, R_ERR = 0x2C,
   R_ERRI = 0x30, R_WTO = 0x34, R_LANES = 0x38, R_TADDR = 0x40, R_TADDR_HI = 0x44, R_TWORDS = 0x48,
-  R_THEAD = 0x4C, R_TLOST = 0x50, R_CNT = 0x80
+  R_THEAD = 0x4C, R_TLOST = 0x50, R_VAR = 0x60, R_CNT = 0x80
 };
 enum { C_RUN, C_WAIT, C_FETCH, C_YIELD, C_CALLS, C_REGW, C_REJ };
-enum { OP_NOP, OP_REGS, OP_START, OP_WAIT, OP_REGSO, OP_YIELD, OP_END, OP_WAITALL, OP_MARK };
+enum { OP_NOP, OP_REGS, OP_START, OP_WAIT, OP_REGSO, OP_YIELD, OP_END, OP_WAITALL, OP_MARK, OP_CALC };
 enum { EV_PAD, EV_START, EV_DONE, EV_YIELD, EV_RESUME, EV_MARK, EV_END, EV_ERROR, EV_BEGIN };
 enum { E_OPCODE = 1, E_LANE, E_RANGE, E_KACCESS, E_FETCH, E_WATCHDOG, E_PASTEND, E_ABORT, E_TRACE, E_BUSY, E_IRQ };
 
@@ -344,6 +344,8 @@ struct Prog {
   std::vector<uint32_t> raw;          // a raw program (directed tests) instead of cmds
   void regs(int l, std::vector<uint32_t> d) { cmds.push_back({OP_REGS, l, (int)d.size(), 0, std::move(d)}); }
   void regso(int l, int first, std::vector<uint32_t> d) { cmds.push_back({OP_REGSO, l, (int)d.size(), first, std::move(d)}); }
+  // CALC: entries of four words (ctl, M | C << 16, B lo, B hi; bcu_seq.sv's header)
+  void calc(int l, std::vector<uint32_t> d) { cmds.push_back({OP_CALC, l, (int)d.size() / 4, 0, std::move(d)}); }
   void start(int l) { cmds.push_back({OP_START, l}); }
   void wait(int l) { cmds.push_back({OP_WAIT, l}); }
   void waitall(int m) { cmds.push_back({OP_WAITALL, 0, m}); }
@@ -364,6 +366,19 @@ struct Prog {
 };
 static uint32_t hdr(int op, int lane, int n) { return (uint32_t)op | (uint32_t)lane << 8 | (uint32_t)n << 16; }
 
+// A CALC entry and its value (the reference of bcu_seq.sv's pipeline)
+static std::vector<uint32_t> calc_entry(int r, bool w64, int var, int q, int a, uint32_t m, uint32_t c, uint64_t b) {
+  return {(uint32_t)r | (uint32_t)w64 << 7 | (uint32_t)var << 8 | (uint32_t)q << 10 | (uint32_t)(uint16_t)a << 16,
+          (m & 0xFFFFu) | (c & 0xFFFFu) << 16, (uint32_t)b, (uint32_t)(b >> 32)};
+}
+static uint64_t calc_value(const uint32_t* e, const uint32_t* vars) {
+  uint32_t t = vars[(e[0] >> 8) & 3] + (uint32_t)(int32_t)(int16_t)(e[0] >> 16);
+  uint32_t mk = (1u << ((e[0] >> 10) & 15)) - 1u, c = e[1] >> 16;
+  t = (t + mk) & ~mk;
+  if (c && t > c) t = c;
+  return (uint64_t)(t & 0x3FFFFFFu) * (e[1] & 0xFFFFu) + ((uint64_t)e[3] << 32 | e[2]);
+}
+
 struct Run {
   bool done = false, error = false;
   uint32_t err = 0, erri = 0, pc = 0, head = 0, lost = 0;
@@ -383,6 +398,7 @@ struct Opts {
   std::function<void(Run&)> during;      // called once a few hundred cycles in (directed tests)
   int during_at = 300;
   std::function<bool(Run&)> on_yield;    // true: ABORT instead of RESUME
+  uint32_t vars[4] = {};                 // VAR0..VAR3 (CALC)
 };
 
 // ---------------------------------------------------------------------------
@@ -504,6 +520,7 @@ struct Tb {
     cwr(R_TADDR, (uint32_t)o.taddr); cwr(R_TADDR_HI, (uint32_t)(o.taddr >> 32));
     cwr(R_TWORDS, o.twords);
     cwr(R_WTO, o.timeout);
+    for (int v = 0; v < 4; v++) cwr(R_VAR + 4 * v, o.vars[v]);
     cwr(R_IRQ_EN, o.irq ? 7 : 0);
     cwr(R_IRQ_ST, 7);
     for (int l = 0; l < NL; l++) r.base[l] = K[l].jobs.size();
@@ -588,6 +605,16 @@ struct Tb {
         case OP_REGSO:
           for (int i = 0; i < c.n; i++) shadow[c.lane][c.first + i] = c.data[i];
           regw += c.n;
+          break;
+        case OP_CALC:
+          for (int i = 0; i < c.n; i++) {
+            const uint32_t* e = &c.data[4 * i];
+            uint64_t v = calc_value(e, o.vars);
+            int rr = (int)(e[0] & 127);
+            shadow[c.lane][rr] = (uint32_t)v;
+            regw++;
+            if ((e[0] >> 7) & 1) { shadow[c.lane][rr + 1] = (uint32_t)(v >> 32); regw++; }
+          }
           break;
         case OP_START: {
           int l = c.lane;
@@ -714,6 +741,17 @@ static Prog gen(int calls, int& yid) {
       int first = (int)urand(0, bs[l] - 1);
       p.regso(l, first, rnd_words((int)urand(0, bs[l] - first)));
     }
+    if (coin(0.15)) {                            // computed arguments (ISA 2)
+      std::vector<uint32_t> d;
+      for (int k = (int)urand(1, 4); k > 0; k--) {
+        bool w64 = coin(0.4);
+        auto e = calc_entry((int)urand(0, REGS_MAX - 1 - (int)w64), w64, (int)urand(0, 3), (int)urand(0, 8),
+                            (int)urand(0, 40) - 8, (uint32_t)urand(0, 0xFFFF), coin(0.5) ? (uint32_t)urand(1, 0xFFFF) : 0,
+                            rng());
+        d.insert(d.end(), e.begin(), e.end());
+      }
+      p.calc(l, d);
+    }
     if (coin(0.03)) p.nop();
     p.start(l);
     if (coin(0.05)) p.mark((int)urand(0, 65535));
@@ -760,7 +798,39 @@ static void directed(Tb& tb) {
   const int L0 = 0, L2 = 2, L3 = 3, L4 = 4;
 
   // Errors found by the decoder
-  { Prog p; p.raw = {hdr(OP_NOP, 0, 0), hdr(9, 0, 0)}; expect_error(tb, p, E_OPCODE, "bad opcode", Opts(), 1); }
+  { Prog p; p.raw = {hdr(OP_NOP, 0, 0), hdr(10, 0, 0)}; expect_error(tb, p, E_OPCODE, "bad opcode", Opts(), 1); }
+  // CALC: a register past word 123 (the high word of word 123), its operands past PROG_WORDS, a lane
+  {
+    Prog p; p.calc(0, calc_entry(123, true, 0, 0, 0, 1, 0, 0)); p.end();
+    expect_error(tb, p, E_RANGE, "CALC past word 123");
+  }
+  { Prog p; p.raw = {hdr(OP_CALC, 0, 1), 5, 1, 0}; expect_error(tb, p, E_PASTEND, "CALC past PROG_WORDS"); }
+  { Prog p; p.raw = {hdr(OP_CALC, 7, 1), 5, 1, 0, 0, hdr(OP_END, 0, 0)}; expect_error(tb, p, E_LANE, "CALC of lane 7"); }
+  {   // a decode step's arguments (doc/plans/CONV8_WIDE_PLAN.md §9): keys = min(roundup(pos + 1, 16), 1024),
+      // the mask pos + 1 | 1 << 16, a cache row's address base + pos * 64 — at three positions
+    const uint64_t base = 0x20'1234'5000ull;
+    for (uint32_t pos : {0u, 15u, 16u, 1000u, 1023u}) {
+      Prog p;
+      std::vector<uint32_t> d, e;
+      e = calc_entry(20, false, 0, 4, 1, 1, 1024, 0);       d.insert(d.end(), e.begin(), e.end());
+      e = calc_entry(30, false, 0, 0, 1, 1, 0, 1u << 16);   d.insert(d.end(), e.begin(), e.end());
+      e = calc_entry(2, true, 0, 0, 0, 64, 0, base);        d.insert(d.end(), e.begin(), e.end());
+      p.regso(L2, 0, rnd_words(40));
+      p.calc(L2, d);
+      p.start(L2); p.wait(L2); p.end();
+      Opts o; o.vars[0] = pos; o.vars[3] = 77;
+      Run r = tb.run(p, rnd_addr(80), o);
+      tb.check(p, r, o);
+      const Job& j = K[L2].jobs.back();
+      uint32_t keys = std::min((pos + 16u) / 16u * 16u, 1024u);
+      uint64_t a = base + 64ull * pos;
+      CHECK(j.regs[20] == keys && j.regs[30] == ((pos + 1u) | 1u << 16) && j.regs[2] == (uint32_t)a &&
+            j.regs[3] == (uint32_t)(a >> 32), "CALC at pos %u: %u %x %08x%08x", pos, j.regs[20], j.regs[30],
+            j.regs[3], j.regs[2]);
+      CHECK(tb.crd(R_VAR) == pos && tb.crd(R_VAR + 12) == 77, "VAR0 / VAR3 read back");
+    }
+    if (!quiet) printf("  %-34s ok\n", "CALC: a decode step's arguments");
+  }
   if (!built(1)) {
     { Prog p; p.raw = {hdr(OP_START, 1, 0), hdr(OP_END, 0, 0)}; expect_error(tb, p, E_LANE, "unbuilt lane (START 1)", Opts(), 0); }
     { Prog p; p.raw = {hdr(OP_WAITALL, 0, 0x2), hdr(OP_END, 0, 0)}; expect_error(tb, p, E_LANE, "WAITALL of an unbuilt lane"); }
@@ -994,7 +1064,7 @@ int main(int argc, char** argv) {
 
   CHECK(tb.crd(R_ID) == 0x53455131, "ID %08x", tb.crd(R_ID));
   uint32_t ver = tb.crd(R_VERSION);
-  CHECK(ver == ((LANES << 16) | (NL << 8) | 1), "VERSION %08x", ver);
+  CHECK(ver == ((LANES << 16) | (NL << 8) | 2), "VERSION %08x", ver);       // ISA 2: CALC
   CHECK((tb.crd(R_STATE) & 7) == 0, "not IDLE after reset");
 
   // Random programs, with the host's traffic beside them.
@@ -1006,6 +1076,7 @@ int main(int argc, char** argv) {
     Prog p = gen(ncalls, yid);
     Opts o;
     if (coin(0.2)) o.taddr = 0;
+    for (auto& v : o.vars) v = coin(0.7) ? (uint32_t)urand(0, 5000) : (uint32_t)rng();
     Run r = tb.run(p, rnd_addr((int)p.words().size()), o);
     tb.check(p, r, o);
     calls += r.cnt[C_CALLS]; words += p.words().size(); cyc += r.end_at - r.start_at; rej += r.cnt[C_REJ];

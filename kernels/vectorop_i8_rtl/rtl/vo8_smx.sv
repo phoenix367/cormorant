@@ -13,7 +13,11 @@
 //   P_j = min((e_j * R + 2^(39 - f_p)) >> (40 - f_p), 32767), 0 for j >= v
 //
 // One unit at a time: a row (row mode), or a block of 16 query columns
-// (column mode: the input is K keys x 2 words, the output 16 rows of K):
+// (column mode: the input is K keys x 2 words, the output 16 rows of K), or
+// (the narrow column mode, nar: SMX_NARROW builds, smx_ncol bit 31) 1 .. 8
+// query columns (the input K keys x 1 word, the output those rows of K), each
+// column q at its own right shift Cs + off_q (smx_ncol bits 3q+2 .. 3q,
+// saturated at 63): one call per decode group (doc/plans/CONV8_WIDE_PLAN.md §9).
 //   V     the valid length of each vector (smx_mask; 1 or 16 vectors)
 //   LOAD  the unit's words into the buffer; the maxima (row: per lane)
 //   MRED  (row) the lane maxima reduced to m
@@ -35,19 +39,28 @@
 //                address 2k + w: a key's word is one write (one address, the
 //                lanes rotated by k), and an output word — keys 8g .. 8g + 7
 //                of query 8w + i — one read (bank b at address
-//                16g + 2((b - i) mod 8) + w, the lanes rotated back by i).
-// Limits (VectorOP.h): rows of at most 2048 elements, at most 1024 keys.
+//                16g + 2((b - i) mod 8) + w, the lanes rotated back by i);
+//   narrow       element (key k, query i) in bank (k + i) mod 8 at address k,
+//                an output word in bank b at 8g + ((b - i) mod 8).
+// Limits (VectorOP.h): rows of at most 2048 elements, at most 1024 keys
+// (narrow: 2048).
 // Longer ones wrap the buffer (wrong results, never a hang): every count is
 // 32 bits wide, so a job always consumes and produces its words.
 // ---------------------------------------------------------------------------
 module vo8_smx
   import vo8_pkg::*;
+#(
+  parameter int SMX_NARROW = 0              // 1: the narrow column mode (the card's build)
+)
 (
   input  logic          clk,
   input  logic          rst,
   input  logic          start,            // one cycle; the job constants are stable from here on
   input  logic          en,               // a softmax job with at least one unit
   input  logic          col,              // column mode (OP_SOFTMAX_T)
+  input  logic          nar,              // ... narrow (one word a key, vl + 1 <= 8 queries)
+  input  logic [3:0]    vl,               // vectors a unit - 1 (row 0, column 15, narrow 0 .. 7)
+  input  logic [23:0]   qoff,             // narrow: column q's Cs offset in bits 3q+2 .. 3q
   input  logic [31:0]   size,             // row length / keys
   input  logic [31:0]   nw,               // ceil(size / 8): output words per vector
   input  logic [31:0]   units,            // rows / blocks of 16 queries
@@ -89,6 +102,8 @@ module vo8_smx
 
   // Job constants ----------------------------------------------------------------------
   logic        k_col;
+  logic        k_nar;                       // narrow column mode
+  logic [23:0] k_qoff;
   logic [23:0] k_cm;
   logic [5:0]  k_cs;
   logic [4:0]  k_sft;                       // 31 - f_p: P = (e R + k_rnd) >> (9 + k_sft)
@@ -102,6 +117,8 @@ module vo8_smx
   always_ff @(posedge clk)
     if (start) begin
       k_col  <= col;
+      k_nar  <= (SMX_NARROW != 0) && col && nar;
+      k_qoff <= qoff;
       k_cm   <= cm[23:0];
       k_cs   <= cfg[5:0];
       k_sft  <= 5'd31 - cfg[12:8];
@@ -109,10 +126,10 @@ module vo8_smx
       k_v0   <= mask[15:0];
       k_per  <= mask[31:16];
       k_size <= (size > 32'h1FFFF) ? 17'h1FFFF : size[16:0];
-      k_win  <= col ? {size[30:0], 1'b0} : nw;
+      k_win  <= (col && nar) ? size : col ? {size[30:0], 1'b0} : nw;
       k_nw   <= nw;
       k_nw1  <= (nw == 32'd1);
-      k_vl   <= col ? 4'd15 : 4'd0;
+      k_vl   <= vl;
     end
 
   // State ----------------------------------------------------------------------------------
@@ -322,14 +339,18 @@ module vo8_smx
       l1_t <= ld_t;
     end
     begin
-      logic [2:0] r;
-      r    = k_col ? l1_t[3:1] : 3'd0;
+      logic [2:0]  r;
+      logic [15:0] k;                       // column modes: the key
+      logic        w;                       // ... the word's query half
+      r    = !k_col ? 3'd0 : k_nar ? l1_t[2:0] : l1_t[3:1];
+      k    = k_nar ? l1_t : {1'b0, l1_t[15:1]};
+      w    = !k_nar && l1_t[0];
       l2_a <= l1_t[BA-1:0];
-      l2_w <= k_col && l1_t[0];
+      l2_w <= k_col && w;
       for (int b = 0; b < E; b++) l2_bd[b] <= lane(l1_d, sub3(3'(b), r));
       for (int i = 0; i < E; i++) begin
         l2_x[i] <= lane(l1_d, 3'(i));
-        l2_m[i] <= k_col ? ({4'b0, l1_t[15:1]} < {2'b0, vq[{l1_t[0], 3'(i)}]})
+        l2_m[i] <= k_col ? ({3'b0, k} < {2'b0, vq[{w, 3'(i)}]})
                          : ({l1_t, 3'(i)} < {2'b0, vq[0]});
       end
     end
@@ -359,16 +380,17 @@ module vo8_smx
   always_ff @(posedge clk) begin
     if (st == S_OUT) begin
       for (int b = 0; b < E; b++)
-        addr0[b] <= k_col ? {og[6:0], sub3(3'(b), oq[2:0]), oq[3]} : og[BA-1:0];
+        addr0[b] <= !k_col ? og[BA-1:0] : k_nar ? {og[7:0], sub3(3'(b), oq[2:0])}
+                                                : {og[6:0], sub3(3'(b), oq[2:0]), oq[3]};
       rot[0] <= k_col ? oq[2:0] : 3'd0;
       idx[0] <= og;
       ws[0]  <= 1'b0;
       qs[0]  <= oq;
     end else begin
       for (int b = 0; b < E; b++) addr0[b] <= rd_t[BA-1:0];
-      rot[0] <= k_col ? rd_t[3:1] : 3'd0;
-      idx[0] <= k_col ? {1'b0, rd_t[15:1]} : rd_t;
-      ws[0]  <= k_col && rd_t[0];
+      rot[0] <= !k_col ? 3'd0 : k_nar ? rd_t[2:0] : rd_t[3:1];
+      idx[0] <= (k_col && !k_nar) ? {1'b0, rd_t[15:1]} : rd_t;
+      ws[0]  <= k_col && !k_nar && rd_t[0];
       qs[0]  <= '0;
     end
     for (int s = 1; s < P_X; s++) begin
@@ -399,6 +421,7 @@ module vo8_smx
   logic [18:0] pos3 [E];
   logic [15:0] d4 [E], da5 [E];
   logic [39:0] dm6 [E], dp7 [E];
+  logic [5:0]  cs7 [E], cs8 [E];            // the lane's right shift (narrow: Cs + its column's offset)
   logic [23:0] s8 [E];                      // (d Cm >> 8 Cs[5:3])[23:0]
   logic [16:0] y9 [E];                      // (d Cm >> Cs)[16:0]
   logic [E-1:0] h8, ov9;                    // the bits above them non-zero
@@ -424,14 +447,26 @@ module vo8_smx
       da5[l]  <= d4[l];
       dm6[l]  <= da5[l] * k_cm;
       dp7[l]  <= dm6[l];
+      // r7: the lane's shift — narrow: Cs + the offset of the lane's column (EXP: lane l;
+      // OUT: the vector's), saturated at 63 (d Cm < 2^40: y = 0 either way)
+      if (SMX_NARROW != 0 && k_nar) begin
+        logic [2:0] q7;
+        logic [6:0] c7;
+        q7 = po[6] ? qs[6][2:0] : 3'(l);
+        c7 = {1'b0, k_cs} + {4'b0, k_qoff[3*q7 +: 3]};
+        cs7[l] <= c7[6] ? 6'd63 : c7[5:0];
+      end else begin
+        cs7[l] <= k_cs;
+      end
+      cs8[l]  <= cs7[l];
       // r8, r9: y = d Cm >> Cs, its low 17 bits and whether the rest is non-zero
       begin
         logic [39:0] t8;
         logic [23:0] t9;
-        t8      = dp7[l] >> {k_cs[5:3], 3'b0};
+        t8      = dp7[l] >> {cs7[l][5:3], 3'b0};
         s8[l]   <= t8[23:0];
         h8[l]   <= t8[39:24] != '0;
-        t9      = s8[l] >> k_cs[2:0];
+        t9      = s8[l] >> cs8[l][2:0];
         y9[l]   <= t9[16:0];
         ov9[l]  <= h8[l] || (t9[23:17] != '0);
       end

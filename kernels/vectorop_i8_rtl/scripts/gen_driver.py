@@ -59,6 +59,7 @@ g.REGS = [
     # the table activation mode (fmt 0x11; INT8_PLAN §11.8)
     ("tab",      0xA4, 64, ("A_TAB0", "A_TAB1")),
     ("split",    0xB0, 32, ("A_SPLIT",)),
+    ("smx_ncol", 0xB8, 32, ("A_SNCOL",)),   # the narrow softmax (SMX_NARROW builds)
 ]
 
 if __name__ == "__main__":

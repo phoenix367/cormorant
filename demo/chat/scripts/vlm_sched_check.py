@@ -106,7 +106,7 @@ def text_check(args, ids, pix, vm, vcg, fe, tc, Wt, sd, t0):
     buckets = tuple(int(b) for b in args.buckets.split(","))
     cj = json.load(open(os.path.join(args.assets, "config.json")))
     tcfg = LlamaConfig.from_dict({**cj["text_config"], "tie_word_embeddings": False})
-    tpol = lp.policy("fpga", args.decode_attn, args.vsmx, args.rowops, args.drope)
+    tpol = lp.policy("fpga", args.decode_attn, args.vsmx, args.rowops, args.drope, dsmx=False)
     tpath = os.path.join(sd, f"formats_{tpol if lp.i8_default() else vs.TEXT_FORMATS}.json")
     fte = LlamaFrontend(tcfg, Wt, Formats.from_file(tpath, tcfg), ctx=ls.CTX, name="smolvlm",
                         prefill_attn="fpga", decode_attn=args.decode_attn, image_rows=fe.cfg.n_img,

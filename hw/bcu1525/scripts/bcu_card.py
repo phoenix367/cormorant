@@ -7,16 +7,22 @@
   bcu_card.py status [--json]                               the design's ID, calibration, kernels, SYSMON, ECC,
                                                             the command sequencer (layout 2)
   bcu_card.py selftest                                      one VectorOP ADD per calibrated channel, bit-exact;
-                                                            from layout 2 also as a one-call sequencer program
+                                                            from layout 2 also as a one-call sequencer program;
+                                                            from layout 3 also in the interleaved window
 
 load: the card's PCIe device is removed before the JTAG load (the old design's link goes down with it), the bitstream
 goes in over the card's FT4232 (openFPGALoader -c ft4232), then the bus is rescanned (with a link retrain and a
-secondary bus reset of the upstream port when the device does not come back) and KO is inserted.
+secondary bus reset of the upstream port when the device does not come back) and KO is inserted: Xilinx's XDMA
+driver built as cormorant_xdma (board/bcu1525/cormorant_xdma/), which still names its device files /dev/xdma0_*.  The driver in
+is unloaded first: cormorant_xdma, or Xilinx's driver under its own name, xdma, but never the kernel's own xdma
+(drivers/dma/xilinx, a different driver without the device files, which `modprobe xdma` would load).
 
 selftest needs the XDMA driver: random Q8.8 a and b go to the card (/dev/xdma0_h2c_0), VectorOPKernel adds them
 (op 0, saturating), the sum comes back (/dev/xdma0_c2h_0) and is compared with Python's.  From layout 2 (the command
 sequencer at BAR0 0xC0000, doc/plans/BCU1525_SEQ_PLAN.md) the same ADD runs again as a program in card memory
-(REGS, START, WAIT, END on lane 0), polled to DONE.  Everything goes to the card from page-aligned buffers in whole
+(REGS, START, WAIT, END on lane 0), polled to DONE.  From layout 3 (the interleaved window at 1 << 38, whose 4 KiB
+pages go round robin over channels 0 .. 2^k - 1: doc/plans/CONV8_WIDE_PLAN.md §7) the ADD runs once more there, its
+a, b and c starting on pages of different channels so that every channel serves a part.  Everything goes to the card from page-aligned buffers in whole
 pages (put()): after a load the lines never written hold stale data, and a write that covers part of a 64-byte ECC
 line (a partial line, or a DMA from an unaligned buffer) makes the controller read the old line and count its errors
 (doc/plans/BCU1525_PLAN.md §6).
@@ -202,14 +208,19 @@ def selftest(bdf, n=4096):
     def check(c, pa, pc, how):
         got = array("h", os.pread(c2h, 2 * n, pc))
         bad = sum(x != y for x, y in zip(got, want, strict=True)) if len(got) == n else n
-        print(f"C{c}: VectorOP ADD of {n} Q8.8 pairs at 0x{pa:x}: "
+        print(f"{c}: VectorOP ADD of {n} Q8.8 pairs at 0x{pa:x}: "
               + ("bit-exact" if not bad else f"{bad} of {n} WRONG") + f" {how}")
         return bad == 0
 
+    # (label, a, b, c): 1 GiB into each calibrated channel; from layout 3 the window 1 GiB in, a on channels 0-1, b on
+    # 2-3, c on 1-2 (with four channels; each buffer is two 4 KiB pages)
+    targets = [(f"C{c}", *((c << 36) + (1 << 30) + o for o in (0, 0x10000, 0x20000))) for c in s["calibrated"]]
+    win = {0xF: 2, 0x3: 1}.get(sum(1 << c for c in s["built"])) if s["layout"] >= 3 else None
+    if win and all(c in s["calibrated"] for c in range(1 << win)):
+        targets.append(("window", *((1 << 38) + (1 << 30) + o for o in (0, 0x12000, 0x21000))))
     try:
-        for c in s["calibrated"]:
-            base = (c << 36) + (1 << 30)
-            pa, pb, pc = base, base + 0x10000, base + 0x20000
+        for c, pa, pb, pc in targets:
+            base = pa
             put(h2c, pa, a.tobytes())
             put(h2c, pb, b.tobytes())
             put(h2c, pc, b"\xa5" * (2 * n))
@@ -225,7 +236,7 @@ def selftest(bdf, n=4096):
             bar.wr(vo, 1)
             while not bar.rd(vo) & 0x6:
                 if time.perf_counter() - t0 > 2:
-                    sys.exit(f"bcu_card: C{c}: VectorOPKernel did not finish in 2 s")
+                    sys.exit(f"bcu_card: {c}: VectorOPKernel did not finish in 2 s")
             us = (time.perf_counter() - t0) * 1e6
             ok &= check(c, pa, pc, f"({us:.0f} us with the polling)")
             if s["layout"] >= 2:
@@ -246,9 +257,9 @@ def selftest(bdf, n=4096):
                 bar.wr(SEQ + SEQ_CTRL, 1)
                 while (st := bar.rd(SEQ + SEQ_STATE) & 7) not in (3, 4):
                     if time.perf_counter() - t0 > 2:
-                        sys.exit(f"bcu_card: C{c}: the sequencer's program did not finish in 2 s (state {st})")
+                        sys.exit(f"bcu_card: {c}: the sequencer's program did not finish in 2 s (state {st})")
                 if st == 4:
-                    sys.exit(f"bcu_card: C{c}: the sequencer stopped with error {bar.rd(SEQ + SEQ_ERR_CODE)}"
+                    sys.exit(f"bcu_card: {c}: the sequencer stopped with error {bar.rd(SEQ + SEQ_ERR_CODE)}"
                              f" (info 0x{bar.rd(SEQ + SEQ_ERR_INFO):x}, PC {bar.rd(SEQ + SEQ_PC)})")
                 cyc = bar.rd(SEQ + SEQ_CYCLES) | bar.rd(SEQ + SEQ_CYCLES + 4) << 32
                 ok &= check(c, pa, pc, f"through the sequencer ({len(prog)} words, {cyc} kernel-clock cycles)")
@@ -274,7 +285,10 @@ def load(args):
     bdf = args.bdf
     port = os.path.basename(os.path.dirname(os.path.realpath(f"/sys/bus/pci/devices/{bdf}"))) if present(bdf) \
         else args.port
-    if sh("lsmod", check=False).stdout.split().count("xdma"):
+    loaded = sh("lsmod", check=False).stdout.split()
+    if "cormorant_xdma" in loaded:
+        sh("rmmod cormorant_xdma")
+    if "xdma" in loaded and os.path.exists("/sys/module/xdma/parameters/poll_mode"):   # Xilinx's, not the kernel's
         sh("rmmod xdma")
     if present(bdf):
         with open(f"/sys/bus/pci/devices/{bdf}/remove", "w") as f:
@@ -318,7 +332,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     lo = sub.add_parser("load", help="JTAG load + PCIe rescan + driver, then the status")
     lo.add_argument("bit")
-    lo.add_argument("--driver", help="the XDMA driver module to insert after the load")
+    lo.add_argument("--driver", help="the XDMA driver module to insert after the load (cormorant_xdma.ko)")
     lo.add_argument("--freq", type=int, default=15000000, help="JTAG clock (Hz)")
     lo.add_argument("--port", default="0000:00:01.0", help="the upstream port, when the card is absent before the load")
     st = sub.add_parser("status", help="ID, calibration, kernels, SYSMON, ECC")

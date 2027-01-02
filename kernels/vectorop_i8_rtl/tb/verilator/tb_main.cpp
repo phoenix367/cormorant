@@ -28,7 +28,7 @@
 //
 // Usage:
 //   Vtb [--fixtures DIR] [--fixtures8 DIR] [--random N] [--seed S] [--timing fast|rand|slow]
-//       [--case "size op outer a_inc b_inc act [mode [alpha [smx_cm smx_cfg smx_mask]]]"]
+//       [--case "size op outer a_inc b_inc act [mode [alpha [smx_cm smx_cfg smx_mask [smx_ncol]]]]"]
 //       [--perf] [--quiet] [--max-cycles N] [--trace FILE]
 // (--case may be repeated; data mode 0: values in +-8, 1: any, 2: any with
 // edge values, 3: a[i] = i mod 2^16 — size 65536 covers every Q8.8 input.)
@@ -36,6 +36,11 @@
 // c_inc = b_inc; column mode reads size key rows of outer queries and writes
 // outer & ~15 rows of size.  A third of the random jobs are int8 ones, a
 // quarter of those in the table mode (random tables, sorted or not, and splits).
+// Built with -DTB_SMX_NARROW (the kernel with -GSMX_NARROW=1, TestVectorOpI8RtlNarrow),
+// column-mode jobs with smx_ncol bit 31 run the narrow mode (doc/plans/CONV8_WIDE_PLAN.md
+// §9): size key rows of one word, min(outer, 8) query columns, column q at Cs + its
+// 3-bit offset (saturated at 63), checked against smx_vector per column; without it the
+// bit is ignored (the model's 16-column blocks).
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <cmath>
@@ -81,7 +86,14 @@ enum : uint8_t {
   R_SCM = 0x6C, R_SCFG = 0x74, R_SMASK = 0x7C,
   R_FMT = 0x84, R_SHIFT = 0x8C, R_CLO = 0x94, R_CHI = 0x9C,   // the int8 mode
   R_TAB = 0xA4, R_SPLIT = 0xB0,                               // the table mode
+  R_SNCOL = 0xB8,                                             // the narrow softmax (SMX_NARROW)
 };
+
+#ifdef TB_SMX_NARROW
+static constexpr bool kNarrowBuild = true;
+#else
+static constexpr bool kNarrowBuild = false;
+#endif
 
 // ---------------------------------------------------------------------------
 // Test case and the kernel's geometry (VectorOP.cpp run_geometry / load_words)
@@ -90,6 +102,7 @@ struct Case {
   std::string label;
   uint32_t size = 1, op = 0, outer = 1, a_inc = 0, b_inc = 0, act = 0, alpha = 0;
   uint32_t smx_cm = 0, smx_cfg = 0, smx_mask = 0;
+  uint32_t smx_ncol = 0;                 // b31 the narrow column mode, 3-bit Cs offsets per column
   uint32_t fmt = 0, shift = 0;           // the int8 mode (fmt b0)
   int32_t  clip_lo = INT32_MIN, clip_hi = INT32_MAX;
   uint64_t a = 0, b = 0, c = 0;          // byte addresses
@@ -101,6 +114,8 @@ struct Case {
   int data_mode = 0;
   bool i8() const { return fmt & 1; }
   bool tabm() const { return vo8_table(fmt); }
+  bool narrow() const { return kNarrowBuild && !i8() && op == 11 && (smx_ncol >> 31); }
+  uint32_t ncols() const { return outer > 8 ? 8 : outer; }   // narrow: the query columns
 };
 
 static uint64_t n_words(uint32_t size) { return ((uint64_t)size + 7) / 8; }    // Q8.8: 8 a word
@@ -108,8 +123,11 @@ static uint64_t n_words8(uint32_t size) { return ((uint64_t)size + 15) / 16; }  
 static bool unary(const Case& t) { return t.i8() ? t.op > 2 : t.op >= 4; }
 static bool softmax(uint32_t op) { return op == 10 || op == 11; }
 static uint32_t c_inc_of(const Case& t) { return (!t.i8() && softmax(t.op)) ? t.b_inc : t.a_inc + t.b_inc; }
-// rows of the output: column-mode softmax writes outer & ~15 of them
-static uint32_t out_rows(const Case& t) { return (!t.i8() && t.op == 11) ? (t.outer & ~15u) : t.outer; }
+// rows of the output: column-mode softmax writes outer & ~15 of them (narrow: min(outer, 8))
+static uint32_t out_rows(const Case& t) {
+  if (t.narrow()) return t.ncols();
+  return (!t.i8() && t.op == 11) ? (t.outer & ~15u) : t.outer;
+}
 
 // Words of an operand / output that the kernel touches, from its base.
 static uint64_t span_words(const Case& t, uint32_t inc, bool input) {
@@ -123,6 +141,10 @@ static uint64_t span_words(const Case& t, uint32_t inc, bool input) {
     return (uint64_t)(t.outer - 1) * (inc / 16) + n_words8(t.size);
   }
   const uint64_t nw = n_words(t.size);
+  if (t.narrow()) {             // narrow: size key rows of one word
+    if (input) return (uint64_t)(t.size - 1) * (inc / 8) + 1;
+    return (uint64_t)(out_rows(t) - 1) * (inc / 8) + nw;
+  }
   if (t.op == 11) {             // column softmax: the C++ reads size rows of outer queries
     if (input) return (uint64_t)(t.size - 1) * (inc / 8) + n_words(t.outer);
     const uint32_t rows = out_rows(t);
@@ -370,6 +392,7 @@ struct Tb {
     lite.write(R_AINC, t.a_inc); lite.write(R_BINC, t.b_inc); lite.write(R_ACT, t.act);
     lite.write(R_ALPHA, t.alpha);
     lite.write(R_SCM, t.smx_cm); lite.write(R_SCFG, t.smx_cfg); lite.write(R_SMASK, t.smx_mask);
+    lite.write(R_SNCOL, t.smx_ncol);
     wr_i8_regs(t);
     lite.write(R_GIE, 1); lite.write(R_IER, 1);
     if (!(lite.read(R_CTRL) & 4)) tb_fatal("kernel not idle before start");
@@ -460,8 +483,22 @@ struct Tb {
     std::vector<VecWord> oa = words_of(t.a, a_w), ob = words_of(t.b, b_w), oc = words_of(t.c, c_w);
     {
       hls::burst_maxi<VecWord> pa(oa.data()), pb(ob.data()), pc(oc.data());
-      VectorOPKernel(pa, pb, pc, t.size, t.op, t.outer, t.a_inc, t.b_inc, t.act, t.alpha,
-                     t.smx_cm, t.smx_cfg, t.smx_mask);
+      if (!t.narrow())
+        VectorOPKernel(pa, pb, pc, t.size, t.op, t.outer, t.a_inc, t.b_inc, t.act, t.alpha,
+                       t.smx_cm, t.smx_cfg, t.smx_mask);
+    }
+    if (t.narrow()) {             // per column: smx_vector at Cs + the column's offset
+      std::vector<int16_t> x(t.size), p(t.size);
+      for (uint32_t q = 0; q < t.ncols(); q++) {
+        for (uint32_t k = 0; k < t.size; k++)
+          x[k] = (int16_t)mem.rd16(t.a + 2 * ((uint64_t)k * t.a_inc + q));
+        const uint32_t cs = std::min<uint32_t>((t.smx_cfg & 63u) + ((t.smx_ncol >> (3 * q)) & 7u), 63u);
+        smx_vector(x.data(), t.size, smx_valid(q, t.size, t.smx_mask), t.smx_cm,
+                   (t.smx_cfg & ~63u) | cs, p.data());
+        const uint64_t w0 = (uint64_t)q * (t.b_inc / 8);
+        for (uint64_t i = 0; i < 8 * n_words(t.size); i++)
+          oc[w0 + i / 8].range(16 * (i % 8) + 15, 16 * (i % 8)) = i < t.size ? (uint16_t)p[i] : 0;
+      }
     }
     // The model (the retired HLS kernel's C simulation) and the synthesised HLS
     // kernel, which this RTL matches, differ in one DIV case: a = -128 (0x8000),
@@ -496,12 +533,14 @@ struct Tb {
     lite.write(R_AINC, t.a_inc); lite.write(R_BINC, t.b_inc); lite.write(R_ACT, t.act);
     lite.write(R_ALPHA, t.alpha);
     lite.write(R_SCM, t.smx_cm); lite.write(R_SCFG, t.smx_cfg); lite.write(R_SMASK, t.smx_mask);
+    lite.write(R_SNCOL, t.smx_ncol);
     wr_i8_regs(t);
     lite.write(R_GIE, 1); lite.write(R_IER, 1);
     if (lite.read(R_SIZE) != t.size || lite.read(R_C) != (uint32_t)t.c ||
         lite.read(R_ACT) != t.act || lite.read(R_ALPHA) != t.alpha ||
         lite.read(R_C + 4) != (uint32_t)(t.c >> 32) || lite.read(R_SCM) != t.smx_cm ||
-        lite.read(R_SCFG) != t.smx_cfg || lite.read(R_SMASK) != t.smx_mask)
+        lite.read(R_SCFG) != t.smx_cfg || lite.read(R_SMASK) != t.smx_mask ||
+        lite.read(R_SNCOL) != t.smx_ncol)
       tb_fatal("register read-back mismatch");
     if (!(lite.read(R_CTRL) & 4)) tb_fatal("kernel not idle before start");
 
@@ -620,6 +659,16 @@ static void random_softmax(Case& t, std::mt19937& rng) {
     const uint32_t step = (t.size % 8 == 0 && U(0, 1)) ? t.size : round8(t.size) + 8 * U(0, 2);
     t.a_inc = (U(0, 7) == 0) ? 0 : step;                // 0: every row the same input (replay)
     t.b_inc = (t.size % 8 == 0 && U(0, 1)) ? t.size : round8(t.size) + 8 * U(0, 2);
+  } else if (U(0, 2) == 0) {       // the narrow mode's register set (the kernel without
+    // SMX_NARROW ignores it: 16-column blocks, none when outer < 16)
+    t.size  = (U(0, 2) == 0) ? U(1, 40) : U(1, kNarrowBuild ? 2048 : 1024);
+    t.outer = (U(0, 9) == 0) ? U(9, 20) : U(1, 8);
+    t.a_inc = (U(0, 3) == 0) ? 8 * U(0, 3) : 8;          // 8: one run of size words
+    if (!kNarrowBuild) t.a_inc = round8(t.outer);        // ... the model's column mode reads outer
+    t.b_inc = (t.size % 8 == 0 && U(0, 1)) ? t.size : round8(t.size) + 8 * U(0, 2);
+    uint32_t off = 0;
+    for (int q = 0; q < 8; q++) off |= ((U(0, 2) == 0) ? U(0, 7) : U(0, 2)) << (3 * q);
+    t.smx_ncol = (1u << 31) | off | ((U(0, 9) == 0) ? (U(0, 127) << 24) : 0);
   } else {
     t.size  = (U(0, 2) == 0) ? U(1, 40) : U(1, 1024);
     t.outer = 16 * U(1, t.size > 256 ? 3 : 8) + ((U(0, 5) == 0) ? U(1, 15) : 0);
@@ -650,8 +699,9 @@ static Case random_case(std::mt19937& rng) {
     random_softmax(t, rng);
     t.data_mode = (int)U(0, 2);
     char buf[128];
-    std::snprintf(buf, sizeof buf, "rand_smx%u_s%u_o%u_i%u_%u_%x_%x_%x", t.op, t.size, t.outer,
-                  t.a_inc, t.b_inc, t.smx_cm, t.smx_cfg, t.smx_mask);
+    std::snprintf(buf, sizeof buf, "rand_smx%u%s_s%u_o%u_i%u_%u_%x_%x_%x", t.op,
+                  t.narrow() ? "n" : "", t.size, t.outer, t.a_inc, t.b_inc, t.smx_cm, t.smx_cfg,
+                  t.smx_mask);
     t.label = buf;
     return t;
   }
@@ -1007,6 +1057,7 @@ int main(int argc, char** argv) {
     if (!(is >> t.data_mode)) t.data_mode = 0;
     if (!(is >> t.alpha)) t.alpha = 0;
     if (!(is >> t.smx_cm >> t.smx_cfg >> t.smx_mask)) t.smx_cm = t.smx_cfg = t.smx_mask = 0;
+    if (!(is >> t.smx_ncol)) t.smx_ncol = 0;
     char buf[96];
     std::snprintf(buf, sizeof buf, "case_s%u_op%u_act%u_m%d_al%x_%x_%x_%x", t.size, t.op, t.act,
                   t.data_mode, t.alpha, t.smx_cm, t.smx_cfg, t.smx_mask);
@@ -1036,6 +1087,12 @@ int main(int argc, char** argv) {
     add("perf_smx_bert_256x256", 256, 10, 256, 256, 256);  // BERT: a head's rows
     add("perf_smx_t_vit_1024x64", 1024, 11, 64, 1024, 1024);   // SmolVLM: 1024 keys, 4 blocks
     add("perf_smx_t_llm_256x256", 256, 11, 256, 256, 256);     // a prefill-256 head
+    if (kNarrowBuild) {                                 // decode: one group's 3 heads (narrow)
+      add("perf_smx_n_dec_1024x3", 1024, 11, 3, 8, 1024);
+      cases.back().smx_ncol = (1u << 31) | (1u << 6);
+      add("perf_smx_n_dec_128x3", 128, 11, 3, 8, 128);
+      cases.back().smx_ncol = (1u << 31);
+    }
     auto add8 = [&](const char* l, uint32_t size, uint32_t op, uint32_t outer, uint32_t ai, uint32_t bi) {
       Case t;
       t.label = l; t.size = size; t.op = op; t.outer = outer; t.a_inc = ai; t.b_inc = bi;

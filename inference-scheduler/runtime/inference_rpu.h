@@ -94,6 +94,18 @@ void inference_rpu_wait(unsigned k);
  * (inference_seq.c) times its wait for a program from them; elsewhere a weak
  * no-op (inference_irq.c). */
 void inference_rpu_expect(unsigned k, unsigned us);
+/* For the generated code (INFERENCE_SEQ_CALC, before a call's Start): the
+ * argument register at byte offset `off` of kernel k's next Start follows a
+ * variable — the position — as min(roundup(VAR + a, 2^q), c) * m + base (c 0:
+ * no clamp; w64: the register and the next one hold a 64-bit value), VAR being
+ * `val` in this call.  The BCU-1525's command sequencer (ISA 2, inference_seq.c)
+ * computes such a register on the card from its variable register, so a decode
+ * step's programs stay the same from token to token and are kept in card
+ * memory (doc/plans/CONV8_WIDE_PLAN.md §9); the base comes from what the call
+ * wrote, so a wrong annotation costs only that reuse.  Elsewhere a weak no-op
+ * (inference_irq.c). */
+void inference_rpu_calc(unsigned k, unsigned off, unsigned w64, unsigned var, uint32_t val,
+                        int a, unsigned q, unsigned c, unsigned m);
 
 typedef struct {
     uint32_t batches, calls, waits;   /* since the firmware started (every library) */

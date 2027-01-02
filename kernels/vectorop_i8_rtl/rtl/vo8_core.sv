@@ -59,7 +59,9 @@ module vo8_core #(
   parameter int C_M_AXI_GMEM2_BUSER_WIDTH  = 1,
   parameter int C_M_AXI_GMEM2_USER_VALUE   = 0,
   parameter int C_M_AXI_GMEM2_PROT_VALUE   = 0,
-  parameter int C_M_AXI_GMEM2_CACHE_VALUE  = 3
+  parameter int C_M_AXI_GMEM2_CACHE_VALUE  = 3,
+  // 1: the softmax's narrow column mode (the card's build, doc/plans/CONV8_WIDE_PLAN.md §9)
+  parameter int SMX_NARROW                 = 0
 ) (
   input  logic ap_clk,
   input  logic ap_rst_n,
@@ -256,6 +258,7 @@ module vo8_core #(
   logic [31:0] r_fmt, r_shift, r_clo, r_chi;
   logic [63:0] r_tab;
   logic [31:0] r_split;
+  logic [31:0] r_sncol;
 
   vo8_ctrl_s_axi u_ctrl (
     .clk, .rst (rst_c),
@@ -272,7 +275,7 @@ module vo8_core #(
     .a_inc (r_ainc), .b_inc (r_binc), .act (r_act), .alpha (r_alpha),
     .smx_cm (r_scm), .smx_cfg (r_scfg), .smx_mask (r_smask),
     .fmt (r_fmt), .shift (r_shift), .clip_lo (r_clo), .clip_hi (r_chi),
-    .tab (r_tab), .split (r_split)
+    .tab (r_tab), .split (r_split), .smx_ncol (r_sncol)
   );
 
   // Job configuration ------------------------------------------------------------------
@@ -283,7 +286,9 @@ module vo8_core #(
   // The softmax ops (vo8_smx) read a only and write with c_inc = b_inc; row mode
   // (OP_SOFTMAX) walks DDR as any unary op, column mode (OP_SOFTMAX_T) reads
   // outer / 16 blocks of size key rows x 2 words (16 query columns each) and
-  // writes outer & ~15 rows of n_words words.
+  // writes outer & ~15 rows of n_words words; its narrow mode (SMX_NARROW builds,
+  // smx_ncol bit 31) reads size key rows x 1 word (one run when a_inc == 8) and
+  // writes min(outer, 8) rows.
   // The table mode: a as the Q8.8 a (n_words = ceil(size / 8), inc / 8), c as
   // the int8 c (nwc = ceil(size / 16) words a run, c_inc / 16; contiguous:
   // outer * nwc = pm / 2), b the table (128 words from `tab`).
@@ -296,11 +301,14 @@ module vo8_core #(
   logic [31:0] j_fmt, j_shift, j_clo, j_chi;
   logic [63:0] j_tab;
   logic [31:0] j_split;
+  logic [31:0] j_sncol;
   logic        i8;                          // the int8 mode (16 elements a word)
   logic        tm;                          // the table mode (int8 with fmt b4)
   logic [4:0]  tb8;                         // int8 mode: the bytes of a run's last word (1..16)
   logic        is_smx, s_col, s_en;         // a softmax job, column mode, with work
-  logic [31:0] s_units;                     // rows / blocks of 16 queries
+  logic        s_nar;                       // ... the narrow column mode
+  logic [3:0]  s_vl;                        // vectors a unit - 1
+  logic [31:0] s_units;                     // rows / blocks of 16 queries (narrow: 1)
   logic [31:0] nw, c_inc, pm;
   logic [31:0] nwc;                         // table mode: c words a run
   logic [3:0]  tail;
@@ -350,6 +358,21 @@ module vo8_core #(
   // output P[outer & ~15][size].
   function automatic geom_t col_geom(input logic out);
     geom_t g;
+    logic  ct;                              // narrow: the key rows one run (a_inc == 8)
+    if (s_nar) begin
+      ct          = (j_ainc == 32'd8);
+      g.en        = go;
+      g.base_w    = out ? j_c[63:4] : j_a[63:4];
+      g.n_blk     = 32'd1;
+      g.blk_w     = '0;
+      g.n_runs    = out ? {28'd0, s_vl} + 32'd1 : ct ? 32'd1 : j_size;
+      g.run_words = out ? nw : ct ? j_size : 32'd1;
+      g.stride_w  = (!out && ct) ? '0 : {3'b0, out ? j_binc[31:3] : j_ainc[31:3]};
+      g.tail      = out ? tail : 4'd8;
+      g.replay    = 1'b0;
+      g.reps      = 32'd1;
+      return g;
+    end
     g.en       = go && (j_outer[31:4] != '0);
     g.base_w   = out ? j_c[63:4] : j_a[63:4];
     g.n_blk    = out ? 32'd1 : {4'b0, j_outer[31:4]};
@@ -428,7 +451,7 @@ module vo8_core #(
       j_ainc <= r_ainc; j_binc <= r_binc; j_act <= r_act; j_alpha <= r_alpha;
       j_scm <= r_scm; j_scfg <= r_scfg; j_smask <= r_smask;
       j_fmt <= r_fmt; j_shift <= r_shift; j_clo <= r_clo; j_chi <= r_chi;
-      j_tab <= r_tab; j_split <= r_split;
+      j_tab <= r_tab; j_split <= r_split; j_sncol <= r_sncol;
       i8    <= r_fmt[0];
       tm    <= r_fmt[0] && r_fmt[4];
     end
@@ -441,10 +464,14 @@ module vo8_core #(
       tb8    <= (j_size[3:0] == 4'd0) ? 5'd16 : {1'b0, j_size[3:0]};
       is_smx <= !i8 && ((j_op == OP_SOFTMAX) || (j_op == OP_SOFTMAX_T));
       s_col  <= !i8 && (j_op == OP_SOFTMAX_T);
+      s_nar  <= (SMX_NARROW != 0) && !i8 && (j_op == OP_SOFTMAX_T) && j_sncol[31];
       c_inc  <= (!i8 && ((j_op == OP_SOFTMAX) || (j_op == OP_SOFTMAX_T))) ? j_binc : j_ainc + j_binc;
       go     <= (j_size != '0) && (j_outer != '0);
     end
-    if (tstate == T_CFG1) s_units <= s_col ? {4'b0, j_outer[31:4]} : j_outer;
+    if (tstate == T_CFG1) begin
+      s_units <= s_nar ? 32'd1 : s_col ? {4'b0, j_outer[31:4]} : j_outer;
+      s_vl    <= !s_col ? 4'd0 : !s_nar ? 4'd15 : (j_outer > 32'd8) ? 4'd7 : j_outer[3:0] - 4'd1;
+    end
     if (tstate == T_CFG2) s_en <= is_smx && go && (s_units != '0);
     if (ld_ga) ga <= s_col ? col_geom(1'b0) : mk_geom(1'b1, j_a, j_ainc, 1'b1, i8 && !tm, nw, pm);
     if (ld_gb) gb <= tm ? tab_geom()
@@ -510,8 +537,9 @@ module vo8_core #(
     .idle (cp_idle)
   );
 
-  vo8_smx u_smx (
+  vo8_smx #(.SMX_NARROW (SMX_NARROW)) u_smx (
     .clk, .rst (urst_s), .start (start_q2), .en (s_en), .col (s_col),
+    .nar (s_nar), .vl (s_vl), .qoff (j_sncol[23:0]),
     .size (j_size), .nw, .units (s_units), .cm (j_scm), .cfg (j_scfg), .mask (j_smask),
     .in_valid  (a_valid && is_smx), .in_ready (sm_a_ready), .in_data (a_data),
     .out_valid (s_valid),           .out_ready (s_ready),   .out_data (s_data),

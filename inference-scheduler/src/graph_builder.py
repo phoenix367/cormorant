@@ -305,8 +305,13 @@ def cheapest_qk_kw(hd: int, rows: int, keys: int) -> int:
 #            group g >= 1 softmax g, q.K^T g+1, P.V g: softmax 0 hides behind the
 #            short q.K^T 1, every later one behind the long P.V of the group before;
 #   "ahead2" (src/vit.py) — q.K^T 0, q.K^T 1, then per group softmax g, P.V g,
-#            q.K^T g+2: the CPU waits only for the short P.V to free the lane.
-ORDERS = ("ahead1", "ahead2")
+#            q.K^T g+2: the CPU waits only for the short P.V to free the lane;
+#   "grouped" (src/llama.py on a PCIe card, platform ``host`` "pcie") — every
+#            q.K^T, every softmax, every P.V: nothing hides, but the host softmaxes
+#            sit together, so the calls before them end one sequencer program
+#            instead of one per group (on the card a program runs to its end
+#            before a host op starts; doc/plans/CONV8_WIDE_PLAN.md §8).
+ORDERS = ("ahead1", "ahead2", "grouped")
 
 
 def group_order(groups: int, order: str) -> List[Tuple[str, int]]:
@@ -326,6 +331,8 @@ def group_order(groups: int, order: str) -> List[Tuple[str, int]]:
             if g + 2 < groups:
                 out.append(("qk", g + 2))
         return out
+    if order == "grouped":
+        return [(st, g) for st in ("qk", "softmax", "pv") for g in range(groups)]
     raise ValueError(f"attention order {order!r}: one of {', '.join(ORDERS)}")
 
 

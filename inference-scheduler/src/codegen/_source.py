@@ -194,6 +194,13 @@ class _SourceMixin:
             f"inference_rpu_start({_M._KERNEL_ID_ENUM[kd.name]}) : "
             f"(inference_irq_start({_M._KERNEL_ID_ENUM[kd.name]}), ({kd.c_type}_Start)(inst)))\n"
             for kd in self._active_kernels)
+        # the BCU-1525's sequencer computes the registers that follow the position
+        # (kernels.seq_calc, inference_rpu_calc; doc/plans/CONV8_WIDE_PLAN.md §9)
+        from .. import platform_config
+        calc = "#define INFERENCE_SEQ_CALC(k, off, w64, var, val, a, q, c, m)  "
+        calc_on = (calc + "inference_rpu_calc(k, off, w64, var, val, a, q, c, m)\n"
+                   if platform_config.host() == "pcie" else "")
+        calc_off = calc + "((void)0)\n" if calc_on else ""
         rpu = ('/* Driving the kernels from the Cortex-R5 (inference_rpu.h, RPU_PLAN B1): while\n'
                ' * attached, a Start records the call for the firmware (the registers went to a\n'
                ' * shadow page), a kernel_wait() records a wait, and INFERENCE_RPU_FLUSH() hands\n'
@@ -209,10 +216,12 @@ class _SourceMixin:
                '#define INFERENCE_RPU_FLUSH()  inference_rpu_flush()\n'
                '#define INFERENCE_RPU_ENTER(r) inference_rpu_enter(r)\n'
                '#define INFERENCE_KERNEL_EXPECT(k, us)  inference_irq_expect(k, us)\n'
+               f'{calc_on}'
                '#else\n'
                '#define INFERENCE_RPU_FLUSH()  ((void)0)\n'
                '#define INFERENCE_RPU_ENTER(r) ((void)0)\n'
                '#define INFERENCE_KERNEL_EXPECT(k, us)  ((void)0)\n'
+               f'{calc_off}'
                '#endif\n')
         return (
             _banner("Includes") +
@@ -1316,6 +1325,8 @@ class _SourceMixin:
             )
 
         if self._uses_softmax_unit:
+            from ..smx_nodes import narrow_enabled
+            narrow = narrow_enabled()
             parts.append(
                 "/*\n"
                 " * run_softmax() — VectorOPKernel's softmax unit (doc/plans/SOFTMAX_PLAN.md):\n"
@@ -1327,6 +1338,9 @@ class _SourceMixin:
                 " * f_p [12:8]) and smx_mask (vector q valid over min(size, valid0 + q mod\n"
                 " * period) elements: valid0 [15:0], period [31:16]).  a_off / c_off are\n"
                 " * element offsets into a / c (16-byte aligned).  NON-BLOCKING, as run_op.\n"
+                + (" * ncol: smx_ncol, the narrow column mode (bit 31: 1 .. 8 query columns of one\n"
+                   " * word a key, column q at Cs + bits 3q+2 .. 3q; doc/plans/CONV8_WIDE_PLAN.md §9),\n"
+                   " * 0 for every other call.\n" if narrow else "") +
                 " */\n"
                 "static void run_softmax(\n"
                 "    inference_buf_t *a,\n"
@@ -1340,7 +1354,8 @@ class _SourceMixin:
                 "    unsigned         b_inc,\n"
                 "    unsigned         cm,\n"
                 "    unsigned         cfg,\n"
-                "    unsigned         mask)\n"
+                + ("    unsigned         mask,\n"
+                   "    unsigned         ncol)\n" if narrow else "    unsigned         mask)\n") +
                 "{\n"
                 f"    XVectoropkernel_Set_a(&{vop_var}, inference_buf_phys(a) + (u64)a_off * INFERENCE_BYTES_PER_ELEM);\n"
                 f"    XVectoropkernel_Set_b(&{vop_var}, (u64)0);\n"
@@ -1353,6 +1368,7 @@ class _SourceMixin:
                 f"    XVectoropkernel_Set_smx_cm(&{vop_var}, cm);\n"
                 f"    XVectoropkernel_Set_smx_cfg(&{vop_var}, cfg);\n"
                 f"    XVectoropkernel_Set_smx_mask(&{vop_var}, mask);\n"
+                + (f"    XVectoropkernel8_Set_smx_ncol(&{vop_var}, ncol);\n" if narrow else "") +
                 "#ifdef XVECTOROPKERNEL8_CTRL_ADDR_FMT_DATA  /* VectorOPKernel8: the Q8.8 mode */\n"
                 f"    XVectoropkernel8_Set_fmt(&{vop_var}, 0u);\n"
                 "#endif\n"

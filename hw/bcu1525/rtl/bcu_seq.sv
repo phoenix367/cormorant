@@ -9,6 +9,17 @@
 // header op[7:0] | lane[15:8] | n[31:16] followed by its operands; lane l is
 // the kernel in BAR0 slot l + 1.
 //
+// ISA 2 (doc/plans/CONV8_WIDE_PLAN.md §9): CALC writes argument registers
+// computed from the variables VAR0..VAR3 (BAR0 0x60..0x6C, the host's: a decode
+// step's position), so one program in card memory serves every step.  n entries
+// of four words each:
+//   w0  [6:0] register word r (0x10 + 4r), [7] 64-bit (r + 1 the high word),
+//       [9:8] the variable, [13:10] q, [31:16] A (signed)
+//   w1  [15:0] M, [31:16] C (0: no clamp)
+//   w2  B[31:0], w3 B[63:32]
+//   value = min(roundup(VAR + A, 2^q), C) * M + B   (t = VAR + A as 32 bits;
+//   q = 0: no rounding; the product t[25:0] * M)
+//
 // The kernels' control ports pass through one bcu_seq_arb each.  On a lane's
 // first command in a program the sequencer takes the port over: it checks
 // that the kernel is idle, writes IER = 1, clears ISR and writes GIE = 1, so
@@ -66,11 +77,11 @@ module bcu_seq #(
   // Constants
   // ------------------------------------------------------------------------
   localparam logic [31:0] SEQ_ID      = 32'h5345_5131;              // "SEQ1"
-  localparam logic [31:0] SEQ_VERSION = {LANES, 8'(NL), 8'd1};      // lanes built, lanes, ISA 1
+  localparam logic [31:0] SEQ_VERSION = {LANES, 8'(NL), 8'd2};      // lanes built, lanes, ISA 2 (CALC)
   localparam int          REGS_MAX    = 124;                        // RPU_REG_WORDS_MAX: 0x10..0x1FF
 
   localparam logic [7:0] OP_NOP = 8'd0, OP_REGS = 8'd1, OP_START = 8'd2, OP_WAIT = 8'd3, OP_REGSO = 8'd4,
-                         OP_YIELD = 8'd5, OP_END = 8'd6, OP_WAITALL = 8'd7, OP_MARK = 8'd8;
+                         OP_YIELD = 8'd5, OP_END = 8'd6, OP_WAITALL = 8'd7, OP_MARK = 8'd8, OP_CALC = 8'd9;
 
   localparam logic [KAW-1:0] KA_CTRL = KAW'('h00), KA_GIE = KAW'('h04), KA_IER = KAW'('h08), KA_ISR = KAW'('h0C);
 
@@ -226,6 +237,7 @@ module bcu_seq #(
   // ------------------------------------------------------------------------
   logic [63:0] prog_addr, trace_addr;
   logic [31:0] prog_words, trace_words, wait_timeout;
+  logic [31:0] var_r [4];             // VAR0..VAR3 (CALC's variables)
   logic [2:0]  irq_en, irq_st, irq_set;
   logic        c_start, c_resume, c_abort, c_reset;
 
@@ -243,6 +255,7 @@ module bcu_seq #(
     S_IDLE, S_DONE, S_ERROR, S_BEGIN, S_HDR, S_OPND, S_PREP,
     S_TK_GRANT, S_TK_RDC, S_TK_RDCW, S_TK_IER, S_TK_RDI, S_TK_RDIW, S_TK_CLR, S_TK_GIE,
     S_REGW, S_START, S_WL_HI, S_WL_CLR, S_WL_LO, S_WALL,
+    S_C0, S_C1, S_C2, S_C3, S_CX1, S_CX2, S_CX3, S_CX4, S_CW_LO, S_CW_HI,
     S_YLD, S_YLD_FL, S_YIELD, S_END_WALL, S_END_EV, S_END_FL, S_AB_WALL, S_ERR_EV, S_ERR_FL,
     S_REL, S_REL_IER, S_REL_RDI, S_REL_RDIW, S_REL_CLR, S_REL_GIE, S_REL_WAIT, S_REL_DROP
   } st_t;
@@ -259,6 +272,14 @@ module bcu_seq #(
   logic [7:0]  err_code;
   logic [17:0] err_info;
   logic [63:0] cyc_run, cyc_wait, cyc_fetch, cyc_yield, n_calls, n_regw, n_rej;
+  // CALC: the entry's words, its pipeline (t = VAR + A, rounded, clamped; p = t * M; v = p + B)
+  logic [31:0] c_w0, c_w1;
+  logic [63:0] c_b, c_v;
+  logic [31:0] c_t;
+  logic [41:0] c_p;
+  logic [6:0]  c_r;
+  logic        c_w64;
+  logic [3:0]  c_q;
 
   // Header fields
   logic [7:0]  h_op, h_lane;
@@ -303,7 +324,9 @@ module bcu_seq #(
     rq_data  = 32'd0;
     f_ready  = 1'b0;
     case (st)
-      S_HDR, S_OPND: f_ready = f_valid;
+      S_HDR, S_OPND, S_C0, S_C1, S_C2, S_C3: f_ready = f_valid;
+      S_CW_LO:   begin rq_valid = 1'b1; rq_addr = KAW'(16 + 4 * int'(c_r)); rq_data = c_v[31:0]; end
+      S_CW_HI:   begin rq_valid = 1'b1; rq_addr = KAW'(20 + 4 * int'(c_r)); rq_data = c_v[63:32]; end
       S_REGW: begin
         rq_valid = f_valid && (cnt != 7'd0);
         rq_addr  = KAW'(16 + 4 * int'(ri));
@@ -369,7 +392,8 @@ module bcu_seq #(
       if (st inside {S_WL_HI, S_WL_CLR, S_WL_LO}) cyc_wait <= cyc_wait + 64'd1;
       if (st == S_YIELD) cyc_yield <= cyc_yield + 64'd1;
       else if (run_state) cyc_run <= cyc_run + 64'd1;
-      if ((st inside {S_HDR, S_OPND} || (st == S_REGW && cnt != 7'd0)) && !f_valid) cyc_fetch <= cyc_fetch + 64'd1;
+      if ((st inside {S_HDR, S_OPND, S_C0, S_C1, S_C2, S_C3} || (st == S_REGW && cnt != 7'd0)) && !f_valid)
+        cyc_fetch <= cyc_fetch + 64'd1;
       n_rej <= n_rej + 64'($countones(rej_q));
 
       case (st)
@@ -425,6 +449,14 @@ module bcu_seq #(
                 nxt <= S_START; st <= S_PREP;
               end else if (inflight[h_lane[3:0]]) begin         // WAIT
                 wl <= h_lane[3:0]; wret <= S_HDR; st <= S_WL_HI;
+              end
+            OP_CALC:
+              if (!lane_ok(h_lane)) begin
+                err_code <= E_LANE; err_info <= {14'd0, h_lane[3:0]}; st <= S_ERR_EV;
+              end else if (h_n > 16'(REGS_MAX)) begin
+                err_code <= E_RANGE; err_info <= {14'd0, h_lane[3:0]}; st <= S_ERR_EV;
+              end else if (h_n != 16'd0) begin
+                cnt <= h_n[6:0]; nxt <= S_C0; st <= S_PREP;
               end
             OP_YIELD: begin yid <= h_n; st <= S_YLD; end
             OP_END:   st <= S_END_WALL;
@@ -496,6 +528,54 @@ module bcu_seq #(
           st <= S_AB_WALL;
         end else if (f_end) begin
           err_code <= E_PASTEND; err_info <= '0; st <= S_ERR_EV;
+        end
+
+        // CALC: an entry's four words, then t, p, v, then its one or two register writes.
+        S_C0, S_C1, S_C2, S_C3: if (abort_q && !f_valid) begin
+          st <= S_AB_WALL;
+        end else if (f_valid) begin
+          case (st)
+            S_C0: begin c_w0 <= f_data; st <= S_C1; end
+            S_C1: begin c_w1 <= f_data; st <= S_C2; end
+            S_C2: begin c_b[31:0] <= f_data; st <= S_C3; end
+            default: begin c_b[63:32] <= f_data; st <= S_CX1; end
+          endcase
+        end else if (f_end) begin
+          err_code <= E_PASTEND; err_info <= '0; st <= S_ERR_EV;
+        end
+        S_CX1: begin
+          c_r   <= c_w0[6:0];
+          c_w64 <= c_w0[7];
+          c_q   <= c_w0[13:10];
+          c_t   <= var_r[c_w0[9:8]] + {{16{c_w0[31]}}, c_w0[31:16]};
+          if (8'(c_w0[6:0]) + 8'(c_w0[7]) >= 8'(REGS_MAX)) begin
+            err_code <= E_RANGE; err_info <= {14'd0, cl}; st <= S_ERR_EV;
+          end else begin
+            st <= S_CX2;
+          end
+        end
+        S_CX2: begin                                   // round up to 2^q, then clamp at C
+          logic [31:0] u, m;
+          m = (32'd1 << c_q) - 32'd1;
+          u = (c_t + m) & ~m;
+          c_t <= (c_w1[31:16] != 16'd0 && u > {16'd0, c_w1[31:16]}) ? {16'd0, c_w1[31:16]} : u;
+          st  <= S_CX3;
+        end
+        S_CX3: begin c_p <= c_t[25:0] * c_w1[15:0]; st <= S_CX4; end
+        S_CX4: begin c_v <= {22'd0, c_p} + c_b; st <= S_CW_LO; end
+        S_CW_LO: if (rq_go) begin
+          n_regw <= n_regw + 64'd1;
+          if (c_w64) begin
+            st <= S_CW_HI;
+          end else begin
+            cnt <= cnt - 7'd1;
+            st  <= (cnt == 7'd1) ? S_HDR : S_C0;
+          end
+        end
+        S_CW_HI: if (rq_go) begin
+          n_regw <= n_regw + 64'd1;
+          cnt    <= cnt - 7'd1;
+          st     <= (cnt == 7'd1) ? S_HDR : S_C0;
         end
 
         S_START: if (irq[cl]) begin
@@ -684,6 +764,7 @@ module bcu_seq #(
       trace_addr   <= '0;
       trace_words  <= '0;
       wait_timeout <= '0;
+      for (int i = 0; i < 4; i++) var_r[i] <= '0;
       irq_en       <= '0;
       irq_st       <= '0;
     end else begin
@@ -707,6 +788,7 @@ module bcu_seq #(
           14'h010: trace_addr[31:0]  <= {c_wdata[31:6], 6'b0};
           14'h011: trace_addr[63:32] <= c_wdata;
           14'h012: trace_words       <= c_wdata;
+          14'h018, 14'h019, 14'h01A, 14'h01B: var_r[c_awaddr[3:2]] <= c_wdata;   // VAR0..3
           default: ;
         endcase
       end
@@ -733,6 +815,7 @@ module bcu_seq #(
           14'h012: c_rdata <= trace_words;
           14'h013: c_rdata <= t_head;
           14'h014: c_rdata <= t_lost;
+          14'h018, 14'h019, 14'h01A, 14'h01B: c_rdata <= var_r[c_araddr[3:2]];
           14'h020: c_rdata <= cyc_run[31:0];
           14'h021: c_rdata <= cyc_run[63:32];
           14'h022: c_rdata <= cyc_wait[31:0];

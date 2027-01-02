@@ -318,6 +318,24 @@ static uint32_t emu_vo8_fmt, emu_vo8_shift;
 static int32_t emu_vo8_lo = INT32_MIN, emu_vo8_hi = INT32_MAX;
 static uint64_t emu_vo8_tab;
 static int32_t emu_vo8_split;
+static uint32_t emu_vo8_ncol;        /* smx_ncol: the softmax's narrow column mode (SMX_NARROW builds) */
+static inline void XVectoropkernel8_Set_smx_ncol(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_ncol = (uint32_t)v; }
+/* the narrow column mode (op 11, smx_ncol b31; doc/plans/CONV8_WIDE_PLAN.md §9): min(outer, 8)
+ * query columns of one word a key (s[size][8] at row stride a_inc) -> rows at stride b_inc,
+ * column q at the shift min(Cs + smx_ncol[3q+2:3q], 63); tail lanes 0 */
+static inline void emu_vo8_narrow(XVectoropkernel8 *p)
+{
+    const unsigned nq = p->outer < 8u ? p->outer : 8u, words = (p->size + 7u) / 8u;
+    unsigned q, i;
+    for (q = 0; q < nq; q++) {
+        int16_t *out = (int16_t *)(uintptr_t)p->c + (size_t)q * p->b_inc;
+        unsigned cs = (p->smx_cfg & 63u) + ((emu_vo8_ncol >> (3u * q)) & 7u);
+        cs = cs > 63u ? 63u : cs;
+        emu_smx_vector((const int16_t *)(uintptr_t)p->a + q, p->a_inc, p->size,
+                       emu_smx_valid(q, p->size, p->smx_mask), p->smx_cm, (p->smx_cfg & ~63u) | cs, out, 1);
+        for (i = p->size; i < words * 8u; i++) out[i] = 0;
+    }
+}
 static inline void XVectoropkernel8_Set_tab(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_tab = (uint64_t)v; }
 static inline void XVectoropkernel8_Set_split(XVectoropkernel8 *p, u64 v) { (void)p; emu_vo8_split = (int32_t)(uint32_t)v; }
 /* the table activation (fmt b4, int8_spec.act8_search): int16 a, int8 c, the job's 2 KiB table */
@@ -363,7 +381,11 @@ static inline void XVectoropkernel8_Start(XVectoropkernel8 *p)
     const int64_t hi = emu_vo8_hi < vlo ? vlo : emu_vo8_hi > vhi ? vhi : emu_vo8_hi;
     const unsigned outer = p->outer ? p->outer : 1u;
     unsigned o, i, nw;
-    if (!(emu_vo8_fmt & 1u)) { emu_vo16_start(p); return; }
+    if (!(emu_vo8_fmt & 1u)) {
+        if (p->op == 11u && (emu_vo8_ncol >> 31)) emu_vo8_narrow(p);
+        else emu_vo16_start(p);
+        return;
+    }
     if (emu_vo8_fmt & 16u) { emu_vo8_act8(p); return; }
     nw = (p->size + 15u) / 16u * 16u;
     for (o = 0; o < outer; o++) {

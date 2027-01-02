@@ -1500,12 +1500,20 @@ class LlmAttnSoftmaxNode(LlmNode):
     ``logit_scale`` — the scores' scale (default head_dim^-1/2; a model whose
     heads are padded for the kernels keeps its own head dim's); ``window`` W
     (a sliding layer, Gemma 3) — row t over the keys pos + t - W < j <= pos + t
-    (host only)."""
+    (host only); ``groups`` N (host only) — the softmaxes of N consecutive KV
+    groups in one call: s [N*C][G*T] (group g's scores at rows g*C), P
+    [N*G*T][C] (group g's at rows g*G*T), s_exp / p_exp per head of all N
+    groups — one read and one write of card memory instead of N each (a PCIe
+    card's decode, doc/plans/CONV8_WIDE_PLAN.md §8); ``s_cols`` W (with vsmx = 1,
+    the unit's narrow column mode) — the scores' rows W long, the G*T valid
+    columns first: s [C][W] (the 8-bit decode's q.K^T writes a key's scores as
+    one word, doc/plans/CONV8_WIDE_PLAN.md §9)."""
     T:     int = 1
     G:     int = 1
     C:     int = 16
     Q:     int = KEY_QUANTUM
     group: int = 0
+    groups: int = 1                                                  # KV groups in the call
     scale: float = 1.0
     fs:    Optional[np.ndarray] = field(default=None, repr=False)   # [G]
     fp:    Optional[np.ndarray] = field(default=None, repr=False)   # [G]
@@ -1522,20 +1530,25 @@ class LlmAttnSoftmaxNode(LlmNode):
         y = _resolve(tensors, node.output[0], node)
         a, H, KV, HD = _heads_attrs(node)
         G = H // KV
-        C = int(s.shape[0])
-        T = s.numel // (C * G)
-        _require(list(s.shape) == [C, G * T] and list(y.shape) == [G * T, C], node,
-                 f"scores [{C}][{G * T}] -> P [{G * T}][{C}]")
+        N = int(a.get("groups", 1))
+        _require(1 <= N <= KV and int(s.shape[0]) % N == 0, node, f"groups {N} of {KV}")
+        C = int(s.shape[0]) // N
+        W = int(a.get("s_cols", 0))                # the scores' row length (0: G*T, dense)
+        T = (int(y.shape[0]) // (N * G)) if W else s.numel // (N * C * G)
+        _require(list(s.shape) == [N * C, W or G * T] and list(y.shape) == [N * G * T, C]
+                 and (not W or (W >= G * T and N == 1)), node,
+                 f"scores [{N * C}][{W or G * T}] -> P [{N * G * T}][{C}]"
+                 + (f" (s_cols {W} >= {G * T}, one group)" if W else ""))
         Q = int(a.get("key_quantum", KEY_QUANTUM))
         _require(C % Q == 0 and Q % KEY_QUANTUM == 0, node, f"cache rows {C} % key_quantum {Q}")
         ls = a.get("logit_scale")                  # a double as a string attribute (exact)
         scale = float(ls.decode() if isinstance(ls, bytes) else ls) if ls is not None else 1.0 / math.sqrt(HD)
         sn = cls(onnx_node=node, inputs=[s, pos] + ([n] if n is not None else []), output=y,
                  index=index, align_elems=align_elems, T=T, G=G, C=C, Q=Q, group=int(a["group"]),
-                 scale=scale, has_n=n is not None, causal=int(a.get("causal", 1)) == 1,
+                 groups=N, scale=scale, has_n=n is not None, causal=int(a.get("causal", 1)) == 1,
                  prefix_lm=int(a.get("causal", 1)) == 2,
-                 fs=np.asarray(_attr_ints(a, "s_exp", node, G), np.int64),
-                 fp=np.asarray(_attr_ints(a, "p_exp", node, G), np.int64), F=ctx.frac_bits,
+                 fs=np.asarray(_attr_ints(a, "s_exp", node, G * N), np.int64),
+                 fp=np.asarray(_attr_ints(a, "p_exp", node, G * N), np.int64), F=ctx.frac_bits,
                  window=int(a.get("window", 0)))
         _require(sn.window >= 0 and (not sn.window or sn.causal), node, "window: causal rows only")
         sn._want(s, None, "scores")
@@ -1543,20 +1556,34 @@ class LlmAttnSoftmaxNode(LlmNode):
         sn._want(pos, "i32", "pos")
         if n is not None:
             sn._want(n, "i32", "n")
-        from .smx_nodes import LlmAttnSoftmaxVopNode, vsmx_attr
+        from .smx_nodes import LlmAttnSoftmaxNarrowNode, LlmAttnSoftmaxVopNode, vsmx_attr
+        _require(not W or vsmx_attr(node), node, "s_cols: the softmax unit's narrow mode (vsmx = 1)")
         if vsmx_attr(node):                       # the vsmx policy: VectorOP's softmax unit
             _require(not sn.window, node, "window: the unit's mask is a valid length (host only)")
+            _require(N == 1, node, "groups: host only")
+            if W:                                 # the narrow column mode: one call a group
+                return LlmAttnSoftmaxNarrowNode.from_host(sn, node, W)
             return LlmAttnSoftmaxVopNode.from_host(sn, node)
         _require(sn.causal, node, "causal = 0 / 2 runs on VectorOPKernel's softmax unit only (vsmx = 1)")
         return sn
 
+    def _group_exps(self):
+        """[(f_s, f_p)] of each KV group in the call, per head."""
+        G = self.G
+        return [(self.fs[g * G:(g + 1) * G], self.fp[g * G:(g + 1) * G]) for g in range(self.groups)]
+
     def c_runtime(self):
         items = [sexp_item(int(f), self.scale) for f in sorted(set(int(v) for v in self.fs))]
-        items.append(scale_item(self.fp)[2])
-        items.append(scale_item(self.fs)[2])          # _llm_e_<tag>: f_s per head
+        for fs, fp in self._group_exps():
+            items.append(scale_item(fp)[2])
+            items.append(scale_item(fs)[2])           # _llm_e_<tag>: f_s per head
         return items
 
     def describe(self):
+        if self.groups > 1:
+            return (f"groups {self.group}..{self.group + self.groups - 1}: {self.G}x{self.T} query columns "
+                    f"each, score exponents {[int(v) for v in self.fs]}, P at 2^-{[int(v) for v in self.fp]}"
+                    + (f", window {self.window}" if self.window else ""))
         return (f"group {self.group}: {self.G}x{self.T} query columns, score exponents "
                 f"{[int(v) for v in self.fs]}, P at 2^-{[int(v) for v in self.fp]}"
                 + ("" if self.causal else ", every row over the keys < pos + n")
@@ -1566,35 +1593,31 @@ class LlmAttnSoftmaxNode(LlmNode):
         return ("llm", "llm_ext") if self.window else ("llm",)
 
     def c_call(self, ins, out, scratch, direct, dtype):
-        ip = scale_item(self.fp)[1]
-        if self.window:
-            return [
-                "{",
-                "    llm_smxw_t _a;",
-                f"    _a.s = {ins[0]}; _a.p = {out}; _a.fs = _llm_e_{exp_tag(self.fs)}; _a.ip = {ip};",
-                f"    _a.pos = (unsigned){ins[1]}[0]; _a.n = "
-                + (f"(unsigned){ins[2]}[0]" if self.has_n else f"{self.T}u") + ";",
-                f"    _a.T = {self.T}u; _a.G = {self.G}u; _a.C = {self.C}u; _a.Q = {self.Q}u; "
-                f"_a.W = {self.window}u;",
-                "    llm_attn_softmax_w(&_a);",
-                "}",
-            ]
-        return [
-            "{",
-            "    llm_smx_t _a;",
-            f"    _a.s = {ins[0]}; _a.p = {out}; _a.fs = _llm_e_{exp_tag(self.fs)}; _a.ip = {ip};",
-            f"    _a.pos = (unsigned){ins[1]}[0]; _a.n = "
-            + (f"(unsigned){ins[2]}[0]" if self.has_n else f"{self.T}u") + ";",
-            f"    _a.T = {self.T}u; _a.G = {self.G}u; _a.C = {self.C}u; _a.Q = {self.Q}u;",
-            "    llm_attn_softmax(&_a);",
-            "}",
-        ]
+        n = f"(unsigned){ins[2]}[0]" if self.has_n else f"{self.T}u"
+        w = "w" if self.window else ""
+        lines = ["{", f"    llm_smx{w}_t _a;", f"    _a.pos = (unsigned){ins[1]}[0]; _a.n = {n};",
+                 f"    _a.T = {self.T}u; _a.G = {self.G}u; _a.C = {self.C}u; _a.Q = {self.Q}u;"
+                 + (f" _a.W = {self.window}u;" if self.window else "")]
+        for g, (fs, fp) in enumerate(self._group_exps()):
+            so, po = (f" + {g * self.C * self.G * self.T}u", f" + {g * self.G * self.T * self.C}u") if g else ("", "")
+            lines += [f"    _a.s = {ins[0]}{so}; _a.p = {out}{po}; _a.fs = _llm_e_{exp_tag(fs)}; "
+                      f"_a.ip = {scale_item(fp)[1]};",
+                      f"    llm_attn_softmax{'_w' if self.window else ''}(&_a);"]
+        return lines + ["}"]
 
     def reference(self, ins, dtype):
-        T, G, C = self.T, self.G, self.C
+        T, C = self.T, self.C
         s = np.asarray(ins[0], np.float64)
         pos = _i32(ins[1])
         n, keys = attn_keys(pos, _i32(ins[2]) if self.has_n else T, T, C, self.Q)
+        if self.groups > 1:
+            return np.concatenate([self._reference(s[g * C:(g + 1) * C], pos, n, fs, fp)
+                                   for g, (fs, fp) in enumerate(self._group_exps())])
+        return self._reference(s, pos, n, self.fs, self.fp)
+
+    def _reference(self, s, pos, n, fs, fp):
+        """One KV group: s [C][G*T] -> P [G*T][C]."""
+        T, G, C = self.T, self.G, self.C
         P = np.zeros((G * T, C))
         if n == 0:
             return P
@@ -1608,9 +1631,9 @@ class LlmAttnSoftmaxNode(LlmNode):
             raw = s[:S, hh * T:hh * T + n].T.astype(np.int64)   # [n][S]
             m = np.where(mask, raw, -(1 << 20)).max(-1, keepdims=True)
             k = np.where(mask, m - raw, 0)
-            e = np.where(mask, sexp_table(int(self.fs[hh]), self.scale)[k], 0.0)
+            e = np.where(mask, sexp_table(int(fs[hh]), self.scale)[k], 0.0)
             p = e / np.cumsum(e, -1)[..., -1:]
-            P[hh * T:hh * T + n, :S] = np.clip(np.round(p * 2.0 ** int(self.fp[hh])),
+            P[hh * T:hh * T + n, :S] = np.clip(np.round(p * 2.0 ** int(fp[hh])),
                                                -32768, 32767)
         return P
 

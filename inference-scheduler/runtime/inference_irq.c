@@ -159,6 +159,13 @@ __attribute__((weak)) void inference_rpu_expect(unsigned k, unsigned us)
     (void)us;
 }
 
+/* The same for the sequencer's computed registers (inference_rpu.h). */
+__attribute__((weak)) void inference_rpu_calc(unsigned k, unsigned off, unsigned w64, unsigned var,
+                                              uint32_t val, int a, unsigned q, unsigned c, unsigned m)
+{
+    (void)k; (void)off; (void)w64; (void)var; (void)val; (void)a; (void)q; (void)c; (void)m;
+}
+
 void inference_irq_expect(unsigned k, unsigned us)
 {
     if (k < LANES) s_lane[k].expect_us = us;

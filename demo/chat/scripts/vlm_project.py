@@ -57,7 +57,7 @@ def default_formats(assets: Optional[str] = None):
     the 8-bit library's (the text model's of lp.policy(), the vision encoder's VISION_FORMATS_I8)."""
     sd = lp.study.study_dir(assets or default_assets())
     if lp.i8_default():
-        return (os.path.join(sd, f"formats_{lp.policy()}.json"),
+        return (os.path.join(sd, f"formats_{lp.policy(dsmx=False)}.json"),
                 os.path.join(sd, f"vision_formats_{VISION_FORMATS_I8}.json"))
     return (os.path.join(sd, f"formats_{TEXT_FORMATS}.json"),
             os.path.join(sd, f"vision_formats_{VISION_FORMATS}.json"))
@@ -115,7 +115,7 @@ def frontends(m: Vlm, ctx: int = lp.CONTEXT, name: str = MODEL, decode_attn: str
     vsmx = lp.vsmx_default() if vsmx is None else vsmx
     rowops = lp.rowops_default() if rowops is None else rowops
     drope = lp.drope_default(rowops) if drope is None else drope
-    lp.policy("fpga", decode_attn, vsmx, rowops, drope)         # a studied combination
+    lp.policy("fpga", decode_attn, vsmx, rowops, drope, dsmx=False)   # a studied combination (the host decode softmax)
     i8 = lp.i8_default()
     fe_t = LlamaFrontend(m.tcfg, m.Wt, m.tfmt, ctx=ctx, name=name, prefill_attn="fpga",
                          decode_attn=decode_attn, image_rows=m.vcfg.n_img, image_state=IMAGE_STATE,
