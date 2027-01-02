@@ -19,7 +19,11 @@
       "max_m_per_group": 4,
       "y_pattern": true,
       "w16": true,
-      "w16blk": true
+      "w16blk": true,
+      "xb": 64,
+      "npix": 4,
+      "pbank": true,
+      "cbal": true
     },
     "matmul": {
       "present": false,

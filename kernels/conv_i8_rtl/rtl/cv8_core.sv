@@ -301,6 +301,9 @@ module cv8_core
   // bytes, kw <= 4) lies in one memory word.  The units take XB = 16 until the
   // memory words are generalised (§4 R3); the data ports' widths follow XB.
   localparam int LPX = $clog2(NPIX);
+  // the ports wider than 16 bytes (the card's configuration, §5): its timing
+  // stages (§6 E4) — the KV260's XB = 16 elaborates without them
+  localparam bit WIDE = (XB > 16);
   if (XB < 16 || XB > 64 || (1 << $clog2(XB)) != XB) begin : g_cfg_check
     $error("cv8_core: XB = %0d: 16, 32 or 64", XB);
   end
@@ -390,6 +393,8 @@ module cv8_core
   logic [5:0]  lt_tiles;                   // lane tiles: ceil(in_ch / LN)
   logic [2:0]  mtpg;                       // m-tiles per group
   logic        job_start, start_q, urst, seq_done, all_idle;
+  logic        idle_q, wait_q;             // all_idle and T_WAIT, a cycle late (WIDE)
+  logic        urst_s;                     // the sweep sequencer's reset
 
   // registers: the tile counts a cycle after the q_* registers, mtpg two
   // (first used in T_PA cycle 2, T_PB, T_PC)
@@ -749,11 +754,19 @@ module cv8_core
           endcase
         end
         T_SEQ:  if (seq_done && !job_start) tstate <= T_WAIT;
-        T_WAIT: if (all_idle) tstate <= T_DONE;
+        T_WAIT: if (WIDE ? (idle_q && wait_q) : all_idle) tstate <= T_DONE;
         T_DONE: tstate <= T_IDLE;
         default: tstate <= T_IDLE;
       endcase
     end
+  end
+
+  // wider ports (the card): the units' idle AND reaches the job FSM through a
+  // register — T_DONE a cycle later, from a cycle the units were idle in T_WAIT
+  // (nothing starts in T_WAIT; doc/plans/CONV8_WIDE_PLAN.md §6 E4)
+  always_ff @(posedge clk) begin
+    idle_q <= all_idle;
+    wait_q <= (tstate == T_WAIT);
   end
 
   assign ap_done  = (tstate == T_DONE);
@@ -827,6 +840,15 @@ module cv8_core
 
   always_ff @(posedge clk) start_q <= job_start;
   always_ff @(posedge clk) urst <= rst || job_start;
+  // wider ports (the card): the sweep sequencer takes its own copy (its
+  // counters are hundreds of flip-flops), replicated where its loads lie
+  if (WIDE) begin : g_urs
+    (* keep = "true", max_fanout = 64 *) logic urst_q;
+    always_ff @(posedge clk) urst_q <= rst || job_start;
+    assign urst_s = urst_q;
+  end else begin : g_urs1
+    assign urst_s = urst;
+  end
   // the units' resets: a copy per unit (each reaches its unit only)
   (* keep = "true" *) logic urst_x, urst_p, urst_w, urst_b, urst_e, urst_d, urst_y;
   always_ff @(posedge clk) begin
@@ -882,7 +904,7 @@ module cv8_core
   assign s_push = (qs == Q_PUSH) && sq_x_rdy && sq_p_rdy && sq_w_rdy && sq_f_rdy && sq_e_rdy;
 
   always_ff @(posedge clk) begin
-    if (urst) begin
+    if (urst_s) begin
       qs       <= start_q ? Q_K1 : Q_OFF;
       seq_done <= 1'b0;
       {s_ni, s_xn, s_yn, s_oh, s_yoh, s_xct, s_cwo, s_owm, s_mgw, s_mgd, s_dn, s_dct, s_dyn} <= '0;
@@ -1049,7 +1071,7 @@ module cv8_core
   assign sq_w_rdy = &wq_in_r;
   cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_fq (.clk, .rst (urst_e),
     .in_valid (s_push), .in_ready (sq_f_rdy), .in_data (k), .out_valid (fq_v), .out_ready (fq_r), .out_data (fq), .count (fq_n));
-  cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0)) u_eq (.clk, .rst (urst_e),
+  cv8_fifo #(.W($bits(sweep_t)), .D(4), .BRAM(1'b0), .OREG(WIDE)) u_eq (.clk, .rst (urst_e),
     .in_valid (s_push), .in_ready (sq_e_rdy), .in_data (k), .out_valid (eq_v), .out_ready (eq_r), .out_data (eq), .count (eq_n));
 
   logic                 col_v, col_r, colq_v, colq_r;
@@ -1101,10 +1123,41 @@ module cv8_core
     x_rl <= m_axi_gmem0_RLAST;
     x_rd <= m_axi_gmem0_RDATA;
   end
-  assign m_axi_gmem0_ARVALID = g0_arvalid;
-  assign g0_arready          = m_axi_gmem0_ARREADY;
-  assign m_axi_gmem0_ARADDR  = g0_araddr;
-  assign m_axi_gmem0_ARLEN   = g0_arlen;
+  if (WIDE) begin : g_ar0
+    // wider ports (the card): gmem0's AR through a two-entry skid, registered on
+    // both sides — the interconnect's ARREADY reaches only these registers, the
+    // x loader's issue a registered ready (a cycle more to the request;
+    // doc/plans/CONV8_WIDE_PLAN.md §6 E4)
+    logic        m_v, s_v;
+    logic [71:0] m_d, s_d;
+    assign g0_arready = !s_v;
+    always_ff @(posedge clk) begin
+      if (rst) begin
+        m_v <= 1'b0;
+        s_v <= 1'b0;
+      end else if (!m_v || m_axi_gmem0_ARREADY) begin
+        // the output register is free: the skid entry first, else the input
+        if (s_v) begin
+          m_v <= 1'b1;
+          s_v <= 1'b0;
+        end else begin
+          m_v <= g0_arvalid;
+        end
+      end else if (g0_arvalid && !s_v) begin
+        s_v <= 1'b1;                     // the output holds: the input into the skid
+      end
+      if (!m_v || m_axi_gmem0_ARREADY) m_d <= s_v ? s_d : {g0_araddr, g0_arlen};
+      if (!s_v) s_d <= {g0_araddr, g0_arlen};
+    end
+    assign m_axi_gmem0_ARVALID = m_v;
+    assign m_axi_gmem0_ARADDR  = m_d[71:8];
+    assign m_axi_gmem0_ARLEN   = m_d[7:0];
+  end else begin : g_ar0_16
+    assign m_axi_gmem0_ARVALID = g0_arvalid;
+    assign g0_arready          = m_axi_gmem0_ARREADY;
+    assign m_axi_gmem0_ARADDR  = g0_araddr;
+    assign m_axi_gmem0_ARLEN   = g0_arlen;
+  end
   assign m_axi_gmem0_RREADY  = xl_rready;
   // gmem1's readers: the weight loaders (16-byte words) and, with the x stream,
   // the x loader's runs of the odd channels (XB-byte beats)
@@ -1212,7 +1265,7 @@ module cv8_core
     .out_valid (colq_v), .out_ready (colq_r), .out_data (colq_d), .count (colq_n)
   );
 
-  cv8_patch #(.NPIX(NPIX)) u_pa (
+  cv8_patch #(.NPIX(NPIX), .WIDE(WIDE)) u_pa (
     .clk, .rst (urst_p), .j,
     .pq_valid (pq_v), .pq_ready (pq_r), .pq,
     .col_valid (colq_v), .col_ready (colq_r), .col_data (colq_d),
@@ -1234,7 +1287,7 @@ module cv8_core
     );
   end
 
-  cv8_bias u_bi (
+  cv8_bias #(.WIDE(WIDE)) u_bi (
     .clk, .rst (urst_b), .start (start_q), .j,
     .arvalid (m_axi_gmem2_ARVALID), .arready (m_axi_gmem2_ARREADY),
     .araddr  (m_axi_gmem2_ARADDR),  .arlen   (m_axi_gmem2_ARLEN),

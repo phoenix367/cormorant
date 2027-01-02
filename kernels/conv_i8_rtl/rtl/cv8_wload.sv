@@ -125,6 +125,8 @@ module cv8_wload
   logic [15:0] s_stn;                      // the stride of the longer step
   logic [14:0] s_dn;                       // its δ bytes (blocked weights: never paired)
   logic [2:0]  s_dc;                       // the channels it skips: 2NV - 1, NV (paired)
+  logic [WA+3:0] p_ow;                     // own0 * wnb (the job's: a cycle behind jpr)
+  logic [14:0] p_dw;                       // s_dc * wnb
   logic        s_long;                     // this run's step is the longer one
   assign own0   = jpr ? 3'(K) : 3'(2 * K);
   assign s_long = (NV > 1) && (jpr || s_r[0]);
@@ -200,9 +202,9 @@ module cv8_wload
         // (NV > 1) own0's run: own0 strides on; the longer step's stride and δ bytes
         s_pre   <= 1'b0;
         s_waddr <= s_waddr + WA'(mul3(own0, 32'(s_stride)));
-        s_dbyte <= s_dbyte + (WA+4)'(mul3(own0, 32'(j.wnb)));
+        s_dbyte <= s_dbyte + p_ow;           // own0 * wnb, s_dc * wnb: job constants, registered
         s_stn   <= 16'(mul3(s_dc, 32'(s_stride)));
-        s_dn    <= 15'(mul3(s_dc, 32'(j.wnb)));
+        s_dn    <= p_dw;
         if (s_r >= s_nruns) s_act <= 1'b0;
       end
       if (issue) begin
@@ -432,6 +434,8 @@ module cv8_wload
   always_ff @(posedge clk) begin
     jpr  <= j.w16 && j.pr;
     s_dc <= jpr ? 3'(NV) : 3'(2 * NV - 1);
+    p_ow <= (WA+4)'(mul3(own0, 32'(j.wnb)));
+    p_dw <= 15'(mul3(s_dc, 32'(j.wnb)));
     jw16 <= j.w16;
     jwb  <= j.wblk && !j.wbr;              // the δ bursts: blocked weights from memory
     jwr  <= j.wbr;

@@ -15,7 +15,10 @@
 // the port moves on to the next reader's burst while they drain: NR readers
 // take a beat a cycle together.  RREADY falls while the head beat's reader's
 // FIFO is full.  A beat burst's beats leave through one register (the reader
-// takes every beat).  The readers keep RREADY high.
+// takes every beat).  The readers keep RREADY high.  Each reader's requests
+// enter through a two-entry FIFO with registered ready and valid, so no
+// reader's ready depends on another's request (doc/plans/CONV8_WIDE_PLAN.md
+// §6 E4).
 // ---------------------------------------------------------------------------
 module cv8_rdn
   import cv8_pkg::*;
@@ -61,6 +64,26 @@ module cv8_rdn
   end
 
   // ---- AR --------------------------------------------------------------------------------
+  // the requests, through their FIFOs
+  logic [NR-1:0]       q_v, q_pop;
+  logic [NR-1:0][71:0] q_d;                // {address, length}
+  logic                xq_v, xq_pop;
+  logic [71:0]         xq_d;
+  for (genvar r = 0; r < NR; r++) begin : g_q
+    logic [1:0] q_n;
+    cv8_fifo #(.W(72), .D(2), .BRAM(1'b0), .RREG(1'b1)) u_q (
+      .clk, .rst, .in_valid (s_arvalid[r]), .in_ready (s_arready[r]), .in_data ({s_araddr[r], s_arlen[r]}),
+      .out_valid (q_v[r]), .out_ready (q_pop[r]), .out_data (q_d[r]), .count (q_n)
+    );
+    logic unused_q;
+    assign unused_q = ^q_n;
+  end
+  logic [1:0] xq_n;
+  cv8_fifo #(.W(72), .D(2), .BRAM(1'b0), .RREG(1'b1)) u_xq (
+    .clk, .rst, .in_valid (x_arvalid), .in_ready (x_arready), .in_data ({x_araddr, x_arlen}),
+    .out_valid (xq_v), .out_ready (xq_pop), .out_data (xq_d), .count (xq_n)
+  );
+
   typedef struct packed {
     logic           wide;                  // a beat burst
     logic [LNR-1:0] own;                   // a word burst's reader
@@ -81,18 +104,18 @@ module cv8_rdn
     g_any = 1'b0;
     g_ix  = rr;
     for (int i = NR - 1; i >= 0; i--)
-      if (s_arvalid[LNR'(32'(rr) + i)]) begin
+      if (q_v[LNR'(32'(rr) + i)]) begin
         g_any = 1'b1;
         g_ix  = LNR'(32'(rr) + i);
       end
   end
   assign g_w    = a_acc && room && g_any;
-  assign g_x    = a_acc && room && !g_any && x_arvalid;
-  assign g_skip = s_araddr[g_ix][LXB-1:4];
+  assign g_x    = a_acc && room && !g_any && xq_v;
+  assign g_skip = q_d[g_ix][8 + LXB - 1:8 + 4];
   always_comb
-    for (int r = 0; r < NR; r++) s_arready[r] = g_w && (g_ix == LNR'(r));
-  assign x_arready = g_x;
-  assign b_in = '{wide: g_x, own: g_ix, skip: g_skip, last: LW'(g_skip + LW'(s_arlen[g_ix]))};
+    for (int r = 0; r < NR; r++) q_pop[r] = g_w && (g_ix == LNR'(r));
+  assign xq_pop = g_x;
+  assign b_in = '{wide: g_x, own: g_ix, skip: g_skip, last: LW'(g_skip + LW'(q_d[g_ix][7:0]))};
   assign r_fire = m_rvalid && m_rready;
   assign r_end  = r_fire && m_rlast;
   always_ff @(posedge clk) begin
@@ -107,8 +130,8 @@ module cv8_rdn
       a_n <= a_n + ON'(g_w || g_x) - ON'(r_end);
     end
     if (g_w || g_x) begin
-      m_araddr <= g_x ? x_araddr : {s_araddr[g_ix][63:LXB], {LXB{1'b0}}};
-      m_arlen  <= g_x ? x_arlen : 8'((9'(g_skip) + 9'(s_arlen[g_ix])) >> LW);
+      m_araddr <= g_x ? xq_d[71:8] : {q_d[g_ix][71:8 + LXB], {LXB{1'b0}}};
+      m_arlen  <= g_x ? xq_d[7:0] : 8'((9'(g_skip) + 9'(q_d[g_ix][7:0])) >> LW);
     end
   end
   assign m_arvalid = a_v;
@@ -178,5 +201,5 @@ module cv8_rdn
     if (sim_rst_seen && !rst && m_rvalid && !b_v) $fatal(1, "cv8_rdn: a beat without a burst");
 `endif
   logic unused;
-  assign unused = b_in_ready ^ ^b_n;
+  assign unused = b_in_ready ^ ^b_n ^ ^xq_n;
 endmodule

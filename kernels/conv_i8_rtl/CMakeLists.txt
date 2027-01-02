@@ -60,6 +60,21 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 file(READ "${AXI_DEFAULT_PLATFORM_JSON}" _c8_rtl_pjson)
 string(JSON C8_RTL_PART GET "${_c8_rtl_pjson}" part)
+# the packaged IP's configuration: the platform's kernels.conv xb / npix / pbank / cbal
+# (doc/plans/CONV8_WIDE_PLAN.md §3; absent, the KV260's 16 / 2 / false / false, the RTL's defaults)
+set(C8_RTL_IP_CONFIG)
+foreach(_k xb npix pbank cbal)
+    string(JSON _v ERROR_VARIABLE _e GET "${_c8_rtl_pjson}" kernels conv ${_k})
+    if(NOT _e)
+        string(TOUPPER "${_k}" _K)
+        if(_v STREQUAL "ON" OR _v STREQUAL "true")
+            set(_v 1)
+        elseif(_v STREQUAL "OFF" OR _v STREQUAL "false")
+            set(_v 0)
+        endif()
+        list(APPEND C8_RTL_IP_CONFIG "${_K}=${_v}")
+    endif()
+endforeach()
 
 # ---------------------------------------------------------------------------
 # The C driver (scripts/gen_driver.py), compiled so a broken driver fails the build
@@ -202,13 +217,13 @@ if(C8_RTL_VIVADO)
         OUTPUT "${C8_RTL_IP}/component.xml" "${C8_RTL_IP_DIR}/ConvKernel8_ip.zip"
         COMMAND "${C8_RTL_VIVADO}" -mode batch -nojournal -nolog
                 -source "${C8_RTL_DIR}/syn/package_ip.tcl"
-                -tclargs "${C8_RTL_DIR}" "${C8_RTL_DRIVER_ROOT}" "${C8_RTL_PART}"
+                -tclargs "${C8_RTL_DIR}" "${C8_RTL_DRIVER_ROOT}" "${C8_RTL_PART}" ${C8_RTL_IP_CONFIG}
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${C8_RTL_IP}" "${C8_RTL_IP_DIR}/ConvKernel8_ip.zip"
         COMMAND "${CMAKE_COMMAND}" -E rename "${_c8_rtl_pkg}/ConvKernel8_ip" "${C8_RTL_IP}"
         COMMAND "${CMAKE_COMMAND}" -E rename "${_c8_rtl_pkg}/ConvKernel8_ip.zip"
                 "${C8_RTL_IP_DIR}/ConvKernel8_ip.zip"
         DEPENDS ${C8_RTL_SOURCES} "${C8_RTL_DIR}/syn/package_ip.tcl" "${C8_RTL_DIR}/syn/rtl_files.tcl"
-                ${_c8_rtl_driver_files} conv_i8_rtl_driver
+                "${AXI_DEFAULT_PLATFORM_JSON}" ${_c8_rtl_driver_files} conv_i8_rtl_driver
         WORKING_DIRECTORY "${_c8_rtl_pkg}"
         COMMENT "ConvKernel8 RTL: Vivado IP -> ${C8_RTL_IP}"
         VERBATIM)

@@ -36,7 +36,8 @@
 module cv8_patch
   import cv8_pkg::*;
 #(
-  parameter int NPIX = 2                   // output pixels per beat (a power of two)
+  parameter int NPIX = 2,                  // output pixels per beat (a power of two)
+  parameter bit WIDE = 1'b0                // the card's configuration: its timing stages (§6 E4)
 )
 (
   input  logic          clk,
@@ -353,9 +354,28 @@ module cv8_patch
     r_chv1 <= sd.ch_valid;
     for (int x = 0; x < NPIX; x++) begin
       for (int c = 0; c < NBK; c++) rz[x][c] <= !r_ok[x];
-      for (int c = 0; c < LN; c++)  rp[x][c] <= (6'(c) < r_chv1) && r_pd[x];
       rq[x] <= rp[x];
     end
+  end
+  // the padding lanes: from r_pd and r_chv1, or (WIDE: the lanes' registers lie
+  // far apart) from copies of them, one per eight lanes
+  if (WIDE) begin : g_rpk
+    (* keep = "true" *) logic [NPIX-1:0] r_pdk [LN / 8];
+    (* keep = "true" *) logic [5:0]      r_chvk [NPIX][LN / 8];
+    always_ff @(posedge clk) begin
+      for (int k = 0; k < LN / 8; k++) begin
+        r_pdk[k] <= in_t & ~ok;
+        for (int x = 0; x < NPIX; x++) r_chvk[x][k] <= sd.ch_valid;
+      end
+      for (int x = 0; x < NPIX; x++)
+        for (int c = 0; c < LN; c++) rp[x][c] <= (6'(c) < r_chvk[x][c / 8]) && r_pdk[c / 8][x];
+    end
+    logic unused_rp;
+    assign unused_rp = ^r_pd ^ ^r_chv1;
+  end else begin : g_rp1
+    always_ff @(posedge clk)
+      for (int x = 0; x < NPIX; x++)
+        for (int c = 0; c < LN; c++) rp[x][c] <= (6'(c) < r_chv1) && r_pd[x];
   end
   assign inflight = 2'(r_v1) + 2'(r_v2) + 2'(r_v);
 

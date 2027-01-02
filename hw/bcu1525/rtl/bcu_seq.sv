@@ -95,6 +95,7 @@ module bcu_seq #(
   // Lanes: arbiters, and 16-wide views of the sequencer's side
   // ------------------------------------------------------------------------
   logic [15:0]       own, granted, rej;
+  logic [15:0]       rej_q;          // rej a cycle late (n_rej's adder; none across a start)
   logic [15:0]       s_awvalid, s_awready, s_wvalid, s_wready, s_bvalid, s_bready;
   logic [15:0]       s_arvalid, s_arready, s_rvalid, s_rready;
   logic [1:0]        s_bresp [16];
@@ -281,7 +282,17 @@ module bcu_seq #(
   assign run_state   = !(st inside {S_IDLE, S_DONE, S_ERROR});
   assign err_watch   = run_state && !(st inside {S_ERR_EV, S_ERR_FL}) && !rel_reset;
   assign trace_quiet = t_idle && !t_ev_valid && !t_flush;
-  assign wdog        = (wait_timeout != 32'd0) && (now - start_cyc[wl] > {16'd0, wait_timeout});
+  // The waited lane's start time as a register: wl is only set on the way
+  // into S_WL_HI (to the lane wl_c names in the state it leaves) and the start
+  // times do not change during a wait, so wl_sc is start_cyc[wl] throughout
+  // S_WL_HI (timing, doc/plans/CONV8_WIDE_PLAN.md §6 E4: the register file's
+  // read off the watchdog's path).
+  logic [3:0]  wl_c;
+  logic [47:0] wl_sc;
+  assign wl_c = (st == S_HDR) ? h_lane[3:0] : (st == S_PREP) ? cl
+              : (st == S_WALL) ? lowest(wall_pend) : lowest(inflight);
+  always_ff @(posedge clk) if (st != S_WL_HI) wl_sc <= start_cyc[wl_c];
+  assign wdog        = (wait_timeout != 32'd0) && (now - wl_sc > {16'd0, wait_timeout});
 
   // Register requests, by state.
   always_comb begin
@@ -317,6 +328,7 @@ module bcu_seq #(
   assign rq_go = rq_valid && rq_ready;
 
   assign f_start = (st == S_IDLE || st == S_DONE) && c_start;
+  always_ff @(posedge clk) rej_q <= (rst || f_start) ? 16'd0 : rej;
   assign t_clear = f_start;
   assign e_clear = f_start || (st == S_REL && rel_reset);
 
@@ -358,7 +370,7 @@ module bcu_seq #(
       if (st == S_YIELD) cyc_yield <= cyc_yield + 64'd1;
       else if (run_state) cyc_run <= cyc_run + 64'd1;
       if ((st inside {S_HDR, S_OPND} || (st == S_REGW && cnt != 7'd0)) && !f_valid) cyc_fetch <= cyc_fetch + 64'd1;
-      n_rej <= n_rej + 64'($countones(rej));
+      n_rej <= n_rej + 64'($countones(rej_q));
 
       case (st)
         S_IDLE, S_DONE: if (c_start) begin

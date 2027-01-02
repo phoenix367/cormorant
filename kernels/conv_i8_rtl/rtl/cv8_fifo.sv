@@ -15,12 +15,18 @@
 // RREG = 1: in_ready (and, in distributed RAM, out_valid) comes from a
 // register set from the next count — the same values cycle for cycle, without
 // the count's compares on the paths that use them.
+//
+// OREG = 1 (BRAM = 0, RREG = 0): the head in a register (out_data a flip-flop,
+// not the RAM's read; ro8_fifo's): an entry reaches the output a cycle after
+// it is written, the output still sustains one pop per cycle; count includes
+// the head, and the FIFO holds D + 1 entries.
 // ---------------------------------------------------------------------------
 module cv8_fifo #(
   parameter int W    = 32,
   parameter int D    = 16,          // power of two
   parameter bit BRAM = 1'b0,
-  parameter bit RREG = 1'b0         // registered in_ready (BRAM = 0: and out_valid)
+  parameter bit RREG = 1'b0,        // registered in_ready (BRAM = 0: and out_valid)
+  parameter bit OREG = 1'b0         // BRAM = 0, RREG = 0: a registered head
 ) (
   input  logic         clk,
   input  logic         rst,
@@ -43,7 +49,40 @@ module cv8_fifo #(
 
   assign in_fire  = in_valid && in_ready;
 
-  if (!BRAM) begin : g_lut
+  if (!BRAM && OREG) begin : g_lut_oreg
+    if (RREG) begin : g_cfg_check
+      $error("cv8_fifo: OREG excludes RREG");
+    end
+    (* ram_style = "distributed" *) logic [W-1:0] mem [D];
+    logic         rd_fire;     // an entry leaves the RAM for the head register
+    logic [W-1:0] hd;
+    logic         hd_v;
+
+    always_ff @(posedge clk) if (in_fire) mem[wptr] <= in_data;
+
+    // the head register: refilled from the RAM whenever it is empty or popped
+    assign in_ready  = (cnt != D[AW:0]);
+    assign rd_fire   = (cnt != '0) && (!hd_v || out_ready);
+    assign out_valid = hd_v;
+    assign out_data  = hd;
+    assign count     = cnt + (AW+1)'(hd_v);
+    always_ff @(posedge clk) begin
+      if (rst)                       hd_v <= 1'b0;
+      else if (rd_fire)              hd_v <= 1'b1;
+      else if (hd_v && out_ready)    hd_v <= 1'b0;
+      if (rd_fire) hd <= mem[rptr];
+    end
+
+    always_ff @(posedge clk) begin
+      if (rst) begin
+        wptr <= '0; rptr <= '0; cnt <= '0;
+      end else begin
+        if (in_fire) wptr <= wptr + 1'b1;
+        if (rd_fire) rptr <= rptr + 1'b1;
+        cnt <= cnt + (AW+1)'(in_fire) - (AW+1)'(rd_fire);
+      end
+    end
+  end else if (!BRAM) begin : g_lut
     (* ram_style = "distributed" *) logic [W-1:0] mem [D];
     logic out_fire;
     logic [AW:0] cnt_n;

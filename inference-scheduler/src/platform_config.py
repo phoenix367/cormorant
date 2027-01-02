@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional
@@ -73,6 +74,47 @@ def kernel_flag(kernel: str, key: str, default: bool, platform: str = None) -> b
     if not isinstance(v, bool):
         raise PlatformConfigError(f"platform {platform or name()}: kernels.{kernel}.{key} must be a boolean")
     return v
+
+
+@dataclass(frozen=True)
+class Conv8Build:
+    """ConvKernel8's build configuration (doc/plans/CONV8_WIDE_PLAN.md §3): the
+    parameters of the IP the platform's bitstream carries.  The KV260's values
+    are the defaults; the BCU-1525's bitstream takes the wide ones."""
+
+    xb:    int = 16        # bytes per data word on gmem0 (x), gmem1 (weights) and gmem3 (y)
+    npix:  int = 2         # output pixels per grid instant
+    pbank: bool = False    # an accumulator bank per pixel
+    cbal:  bool = False    # chunks of equal height where a job has several m-groups
+
+    @property
+    def wide(self) -> bool:
+        """Ports wider than 16 bytes or more than two pixels an instant: the
+        scheduler's wide-configuration rules apply (``src/matmul_conv8.py``)."""
+        return self.xb > 16 or self.npix > 2
+
+    @property
+    def macs(self) -> int:
+        """MACs a grid instant: NPIX pixels x 16 output x 32 input channels."""
+        return self.npix * 16 * 32
+
+
+XB_VALUES, NPIX_VALUES = (16, 32, 64), (2, 4)
+
+
+def conv8_build(platform: str = None) -> Conv8Build:
+    """``kernels.conv``'s ``xb`` / ``npix`` / ``pbank`` / ``cbal`` of the platform
+    (the 8-bit ones; the KV260's values where absent)."""
+    p = platform or name()
+    section = _load(p).get("kernels", {}).get("conv", {})
+    d = Conv8Build()
+    xb, npix = section.get("xb", d.xb), section.get("npix", d.npix)
+    if isinstance(xb, bool) or xb not in XB_VALUES:
+        raise PlatformConfigError(f"platform {p}: kernels.conv.xb must be one of {XB_VALUES}")
+    if isinstance(npix, bool) or npix not in NPIX_VALUES:
+        raise PlatformConfigError(f"platform {p}: kernels.conv.npix must be one of {NPIX_VALUES}")
+    return Conv8Build(xb=int(xb), npix=int(npix), pbank=kernel_flag("conv", "pbank", d.pbank, p),
+                      cbal=kernel_flag("conv", "cbal", d.cbal, p))
 
 
 def kernel_mhz(platform: str = None) -> Optional[float]:

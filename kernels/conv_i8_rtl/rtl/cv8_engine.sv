@@ -110,9 +110,14 @@ module cv8_engine
   localparam int PATCH_W = NPIX * PXW;     // a patch beat: the group's NPIX columns
   localparam int LPX  = $clog2(NPIX);
   localparam int NG   = 4;                 // column groups of the fan-out trees
+  // the card's configuration (fill streams NV > 1: ports wider than 16 bytes):
+  // its timing stages (doc/plans/CONV8_WIDE_PLAN.md §6 E4)
+  localparam bit WIDE = (NV > 1);
   localparam int GW   = TM / NG;           // channels per group
   localparam int GWP  = TMP / NG;          // grid columns (channel pairs) per group
   localparam int WW   = PXW;               // one pixel's patch column (LN lanes, the shift code)
+  localparam int PSN  = 16;                // WIDE: the patch register's select copies
+  localparam int PSC  = PATCH_W / PSN;
   localparam int WVW  = TIC * WLW;         // one weight vector of the loader (a tile's 16 int8 lanes)
   localparam int WVC  = WVW + WCW;         // the vector with its block code (blocked weights; else 0)
   localparam int WWW  = LN * WLW;          // one weight-cache word (the lane tile's 32 int8 lanes)
@@ -535,6 +540,7 @@ module cv8_engine
   // the issue, from the first patch register), read at tiles 1..G-1 — at
   // least n_win >= 2 instants later (int16 weights: both instants of a tap)
   logic [PATCH_W-1:0] rf_rdata;
+  logic [PATCH_W-1:0] patch0;               // the instant's patch beat (tile 0) or its replay
   logic [PATCH_W-1:0] pd [1:D_E];           // the patch root chain: pd[k] at I + k
   (* max_fanout = 64 *) logic rf_we_q;
   logic [5:0] rf_wa_q;
@@ -542,19 +548,61 @@ module cv8_engine
     rf_we_q <= adv && need;
     rf_wa_q <= s_pos;
   end
-  for (genvar x = 0; x < NPIX; x++) begin : g_rf
-    cv8_lutram #(.W(WW), .D(64)) u_rf (
-      .clk, .we (rf_we_q), .waddr (rf_wa_q), .wdata (pd[1][x * WW +: WW]),
-      .raddr (s_pos), .rdata (rf_rdata[x * WW +: WW])
-    );
-  end
   // A window of one instant (PBANK) reads the beat at the next m-tile's
   // instant, the cycle its write lands: from the write's data.
   logic [PATCH_W-1:0] rf_out;
-  if (PBANK) begin : g_rf_byp
-    assign rf_out = (rf_we_q && rf_wa_q == s_pos) ? pd[1] : rf_rdata;
-  end else begin : g_rf_ram
+  if (WIDE) begin : g_rfw
+    // the card: each pixel's file with its own write enable and address, and
+    // the patch register's selects as registers, one per 73 bits — sg0 is
+    // (s_g == 0), byp (rf_we_q && rf_wa_q == s_pos): the write lands where the
+    // read is only after the window's last position (s_pos 0 again; a window
+    // of one instant)
+    (* keep = "true" *) logic       rf_we_x [NPIX];
+    (* keep = "true" *) logic [5:0] rf_wa_x [NPIX];
+    always_ff @(posedge clk)
+      for (int x = 0; x < NPIX; x++) begin
+        rf_we_x[x] <= adv && need;
+        rf_wa_x[x] <= s_pos;
+      end
+    for (genvar x = 0; x < NPIX; x++) begin : g_rf
+      cv8_lutram #(.W(WW), .D(64)) u_rf (
+        .clk, .we (rf_we_x[x]), .waddr (rf_wa_x[x]), .wdata (pd[1][x * WW +: WW]),
+        .raddr (s_pos), .rdata (rf_rdata[x * WW +: WW])
+      );
+    end
+    if (PATCH_W % PSN != 0) begin : g_ps_check
+      $error("cv8_engine: the patch selects assume PATCH_W %% 16 == 0");
+    end
+    (* keep = "true" *) logic sg0 [PSN];
+    (* keep = "true" *) logic byp [PSN];
+    always_ff @(posedge clk)
+      for (int k = 0; k < PSN; k++) begin
+        if (!rst) begin
+          if (s_start)                sg0[k] <= 1'b1;
+          else if (adv && s_lastp)    sg0[k] <= (s_g + 3'd1 == sd.g_n) || (s_g == 3'd7);
+        end
+        byp[k] <= adv && need && s_lastp && s_first && PBANK;
+      end
+    always_comb
+      for (int k = 0; k < PSN; k++)
+        patch0[k * PSC +: PSC] = sg0[k] ? pt_data[k * PSC +: PSC]
+                               : byp[k] ? pd[1][k * PSC +: PSC] : rf_rdata[k * PSC +: PSC];
     assign rf_out = rf_rdata;
+    logic unused_rf;
+    assign unused_rf = rf_we_q ^ ^rf_wa_q ^ ^rf_out;
+  end else begin : g_rfn
+    for (genvar x = 0; x < NPIX; x++) begin : g_rf
+      cv8_lutram #(.W(WW), .D(64)) u_rf (
+        .clk, .we (rf_we_q), .waddr (rf_wa_q), .wdata (pd[1][x * WW +: WW]),
+        .raddr (s_pos), .rdata (rf_rdata[x * WW +: WW])
+      );
+    end
+    if (PBANK) begin : g_rf_byp
+      assign rf_out = (rf_we_q && rf_wa_q == s_pos) ? pd[1] : rf_rdata;
+    end else begin : g_rf_ram
+      assign rf_out = rf_rdata;
+    end
+    always_comb patch0 = (s_g == 3'd0) ? pt_data : rf_out;   // zeroed at I + 2 (pgate)
   end
 
   // the bias RAM's read address: the instant's m-tile, SRD cycles after the
@@ -667,7 +715,6 @@ module cv8_engine
   } ctl_t;
 
   ctl_t ctl0;
-  logic [PATCH_W-1:0] patch0;
   always_comb begin
     ctl0.v     = adv;
     ctl0.first = s_first;
@@ -681,7 +728,6 @@ module cv8_engine
       ctl0.wp[x] = s_word[11:0] + ((x == 1) ? {5'b0, jq_m_tiles} : jq_mtx[x]);
     ctl0.btile = sd.mt_base + {4'b0, s_g};
     ctl0.cdone = s_lastit && sd.chunk_last;
-    patch0     = (s_g == 3'd0) ? pt_data : rf_out;   // zeroed at I + 2 (pgate)
   end
 
   // control delay line: ctl_d[k] is the instant issued k cycles ago
@@ -847,14 +893,46 @@ module cv8_engine
     end
     always_comb for (int x = 0; x < NPIX; x++) d_rdata[x] = acc_rd[dpar_d[2]][x];
 
-    // Seeds: as with one buffer, each pixel from its own bank's word.
+    // Seeds: as with one buffer, each pixel from its own bank's word.  The
+    // selects: par4 / sb4, or (WIDE: the banks lie far apart) a copy of them
+    // per pixel and column group
+    logic sbx [NPIX][NG];
+    logic pax [NPIX][NG];
+    if (WIDE) begin : g_selx
+      (* keep = "true" *) logic par4x [NPIX][NG];
+      (* keep = "true" *) logic sb4x  [NPIX][NG];
+      always_ff @(posedge clk)
+        for (int x = 0; x < NPIX; x++)
+          for (int g = 0; g < NG; g++) begin
+            par4x[x][g] <= ctl_d[SRD + 3].par;
+            sb4x[x][g]  <= ctl_d[SRD + 3].sbias;
+          end
+      for (genvar x = 0; x < NPIX; x++) begin : g_x
+        for (genvar g = 0; g < NG; g++) begin : g_g
+          assign sbx[x][g] = sb4x[x][g];
+          assign pax[x][g] = par4x[x][g];
+        end
+      end
+      logic unused_s4;                     // par4 / sb4: the one-bank seeds'
+      always_comb begin
+        unused_s4 = 1'b0;
+        for (int g = 0; g < NG; g++) unused_s4 = unused_s4 ^ par4[g] ^ sb4[g];
+      end
+    end else begin : g_sel1
+      for (genvar x = 0; x < NPIX; x++) begin : g_x
+        for (genvar g = 0; g < NG; g++) begin : g_g
+          assign sbx[x][g] = sb4[g];
+          assign pax[x][g] = par4[g];
+        end
+      end
+    end
     logic [ACW-1:0] sw5 [NPIX][TM];               // I + SRD + 5
     logic [ACW-1:0] sw6 [NPIX][TM];               // I + SDL
     always_ff @(posedge clk) begin
       for (int x = 0; x < NPIX; x++)
         for (int m = 0; m < TM; m++) begin
-          if (sb4[m / GW])       sw5[x][m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
-          else if (par4[m / GW]) sw5[x][m] <= acc_rd[1][x][m * ACW +: ACW];
+          if (sbx[x][m / GW])       sw5[x][m] <= {{(ACW-32){bias_d4[m * 32 + 31]}}, bias_d4[m * 32 +: 32]};
+          else if (pax[x][m / GW]) sw5[x][m] <= acc_rd[1][x][m * ACW +: ACW];
           else                   sw5[x][m] <= acc_rd[0][x][m * ACW +: ACW];
           sw6[x][m] <= sw5[x][m];
         end

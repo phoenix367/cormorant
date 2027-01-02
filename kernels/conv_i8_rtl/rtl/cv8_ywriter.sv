@@ -143,7 +143,9 @@ module cv8_ywriter
     p_v <= go && !rst;
     p_d <= {wlast_in, strb, out_w};
   end
-  cv8_fifo #(.W(8 * XB + XB + 1), .D(WD), .BRAM(1'b0)) u_wf (
+  // wider ports (the card): W from the FIFO's head register — the port's data
+  // crosses to the interconnect from flip-flops (doc/plans/CONV8_WIDE_PLAN.md §6 E4)
+  cv8_fifo #(.W(8 * XB + XB + 1), .D(WD), .BRAM(1'b0), .OREG(XB > 16)) u_wf (
     .clk, .rst, .in_valid (p_v), .in_ready (wf_in_ready), .in_data (p_d),
     .out_valid (wvalid), .out_ready (wready), .out_data ({wlast, wstrb, wdata}), .count (wf_n)
   );

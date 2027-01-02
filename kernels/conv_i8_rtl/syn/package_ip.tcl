@@ -14,7 +14,12 @@
 #                   API of the HLS-style ConvKernel driver, xconvkernel8)
 #
 #   vivado -mode batch -source syn/package_ip.tcl \
-#          -tclargs <kernel dir> <driver dir> [part]
+#          -tclargs <kernel dir> <driver dir> [part] [NAME=VALUE ...]
+#
+# NAME=VALUE sets a parameter of ConvKernel8 in the packaged IP: XB, NPIX, PBANK,
+# CBAL (doc/plans/CONV8_WIDE_PLAN.md §3; the card: XB=64 NPIX=4 PBANK=1 CBAL=1,
+# CMake passes the platform's kernels.conv values); gmem0 / gmem1 / gmem3 are
+# 8 XB bits wide, gmem2 (bias) 128.
 #
 # <driver dir> holds ConvKernel8_v1_0/ (gen_driver.py --out <driver dir>).
 # Output: ./ConvKernel8_ip (IP repository root) and ./ConvKernel8_ip.zip.
@@ -22,6 +27,14 @@
 set root    [file normalize [lindex $argv 0]]
 set drvroot [file normalize [lindex $argv 1]]
 set part    [expr {[llength $argv] > 2 ? [lindex $argv 2] : "xck26-sfvc784-2LV-c"}]
+array set cfg {XB 16 NPIX 2 PBANK 0 CBAL 0}
+foreach a [lrange $argv 3 end] {
+  if {![regexp {^(XB|NPIX|PBANK|CBAL)=(\d+)$} $a -> n v]} { error "package_ip.tcl: '$a' is not XB|NPIX|PBANK|CBAL=<n>" }
+  set cfg($n) $v
+}
+if {[lsearch {16 32 64} $cfg(XB)] < 0 || [lsearch {2 4} $cfg(NPIX)] < 0 || $cfg(PBANK) > 1 || $cfg(CBAL) > 1} {
+  error "package_ip.tcl: XB $cfg(XB) NPIX $cfg(NPIX) PBANK $cfg(PBANK) CBAL $cfg(CBAL) is not a configuration of ConvKernel8"
+}
 set ipdir   [file normalize ./ConvKernel8_ip]
 
 file delete -force $ipdir ./proj ./ConvKernel8_ip.zip
@@ -40,14 +53,26 @@ set_property name         ConvKernel8 $core
 set_property version      1.0 $core
 set_property display_name ConvKernel8 $core
 set_property description  "8-bit 2-D convolution kernel (SystemVerilog RTL): int8 (or blocked int8, or int16) weights,\
- int8 (blocked) or int16 x, per-channel bias and shift, int8 or int16 y; 128-bit gmem0..3" $core
+ int8 (blocked) or int16 x, per-channel bias and shift, int8 or int16 y; gmem0 / gmem1 / gmem3 [expr {8 * $cfg(XB)}] bits,\
+ gmem2 128" $core
 set_property supported_families {zynquplus Production virtexuplus Production} $core
 set_property core_revision 1 $core
 
-# Interface widths are fixed by the RTL: expose the HLS parameter names, read only.
+# The configuration (XB, NPIX, PBANK, CBAL and the data widths that follow from XB),
+# then every parameter read only: the interface widths are the packaged ones.
+set dw [expr {8 * $cfg(XB)}]
+foreach {n v} [list XB $cfg(XB) NPIX $cfg(NPIX) PBANK $cfg(PBANK) CBAL $cfg(CBAL) \
+                    C_M_AXI_GMEM0_DATA_WIDTH $dw C_M_AXI_GMEM1_DATA_WIDTH $dw C_M_AXI_GMEM3_DATA_WIDTH $dw] {
+  set up [ipx::get_user_parameters $n -of_objects $core]
+  if {$up eq ""} { error "package_ip.tcl: ConvKernel8 has no parameter $n" }
+  set_property value $v $up
+  set hp [ipx::get_hdl_parameters $n -of_objects $core]
+  if {$hp ne ""} { set_property value $v $hp }
+}
 foreach p [ipx::get_user_parameters -of_objects $core] {
   set_property enablement_value false $p
 }
+puts "INFO: ConvKernel8 XB $cfg(XB) NPIX $cfg(NPIX) PBANK $cfg(PBANK) CBAL $cfg(CBAL), gmem0 / gmem1 / gmem3 $dw bits"
 
 # Like the HLS export: *USER ports exist in the HDL but are hidden unless
 # C_M_AXI_GMEMn_ENABLE_USER_PORTS is set (inputs then read 0); ID ports stay.

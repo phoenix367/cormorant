@@ -111,6 +111,7 @@ buffer and persistent accumulator
 | `max_line_buf_rows` | power of 2; `(kh-1)·dilation_h + 1 ≤ max_line_buf_rows` | Line-buffer row capacity |
 | `max_acc_persist_entries` | `out_w · ceil(out_ch / tile_m) · tile_m ≤ max_acc_persist_entries` | URAM persistent-accumulator capacity across in-channel tiles (one `tile_m`-padded output row must fit; stored as 512-bit URAM words — 8 URAM blocks at 65536 — and the `acc_stream` FIFO scales with it) |
 | `max_m_per_group` | — | Number of M-tiles cached together in the weight slab |
+| `xb`, `npix`, `pbank`, `cbal` | 8-bit platforms only, optional (absent: 16, 2, false, false); `xb` ∈ {16, 32, 64}, `npix` ∈ {2, 4}; read by the scheduler only (`platform_config.conv8_build`) | ConvKernel8's build configuration ([CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md) §3, [CONV_I8_RTL_KERNEL.md](../kernels/CONV_I8_RTL_KERNEL.md) §Parameters): bytes a beat on its x, weight and y ports, output pixels a grid instant, an accumulator bank per pixel, chunks of equal height.  The results are the same in every configuration; the scheduler's geometry and cost model follow it (`src/matmul_conv8.py`: P4's out_w in whole pixel groups with x rows of whole `xb`-byte words, the x stream's rule, the wide row-pieces model).  The KV260 builds the defaults; the BCU-1525 `-GXB=64 -GNPIX=4 -GPBANK=1 -GCBAL=1` (`C8_RTL_WIDE`, `bcu1525_i8.json`).  Values outside the sets are a `PlatformConfigError` |
 | `y_pattern` | bool; read by the scheduler only (`_conv_hw_config.py`) | The bitstream's ConvKernel has the y channel pattern ([RPU_PLAN §13.2](../plans/RPU_PLAN.md)): the `y_cs` / `y_cn` / `y_gs` registers place channel c at `(c mod y_cn)·y_cs + (c div y_cn)·y_gs`.  When true the scheduler writes the prefill and vision attention P·V straight into the merged tensor (the `LlmAttnMerge` host op disappears); when false they keep the merge.  Every generated `run_conv*` writes the three registers (0 = dense) wherever the driver has them, whatever this says.  Bitstreams up to `de968ccc45da` lack it; `33a799febc56` (A2) has it.  `AXI_CONV_YPATTERN=0` / `1` overrides it |
 
 Models cannot violate `tile_m` / `tile_ic` (any `out_ch` / `in_ch` is
@@ -249,23 +250,28 @@ bitstream (phase 3 of [INT8_PLAN](../plans/INT8_PLAN.md), §11).  Select it with
 ## The BCU-1525 card (`bcu1525.json`, `bcu1525_i8.json`)
 
 Two platforms describe the BCU-1525 PCIe card (the Xilinx VCU1525 board: a Virtex
-UltraScale+ `xcvu9p-fsgd2104-2L-e`, four DDR4 DIMM channels, an x86 host over XDMA Gen3
-x16), following [BCU1525_PLAN](../plans/BCU1525_PLAN.md):
-- `bcu1525.json` carries the int16 kernels (`kv260.json`'s bounds and flags);
-- `bcu1525_i8.json` carries the 8-bit configuration (`kv260_i8.json`'s bounds, flags and
-  `kernel_mhz`).
+UltraScale+ VU9P, four DDR4 DIMM channels, an x86 host over XDMA Gen2 x16), following
+[BCU1525_PLAN](../plans/BCU1525_PLAN.md):
+- `bcu1525.json` carries the int16 kernels (`kv260.json`'s bounds and flags), at 200 MHz;
+- `bcu1525_i8.json` carries the 8-bit configuration (`kv260_i8.json`'s bounds and flags),
+  at 214.286 MHz (`"kernel_mhz"`), with ConvKernel8's wide configuration (`kernels.conv`
+  `xb` 64, `npix` 4, `pbank` / `cbal` true: [CONV8_WIDE_PLAN](../plans/CONV8_WIDE_PLAN.md)).
 
-They change only the part (and the board), so the scheduler plans for the card exactly as
-for the KV260.  Every kernel IP declares the `virtexuplus` family beside `zynquplus`:
+The part is `xcvu9p-fsgd2104-2LV-e`, the card's silicon at 0.72 V timing (its VCCINT
+measures 0.79 V; BCU1525_PLAN §1).  The kernels compute what the KV260's compute, so the
+card's results are bit-exact with the KV260's; the scheduler differs only where the
+platform says so (the clock in its time estimates, ConvKernel8's build configuration).
+Every kernel IP declares the `virtexuplus` family beside `zynquplus`:
 
 ```bash
 cmake .. -DAXI_PLATFORM=bcu1525        # or bcu1525_i8
 make synthesize_bcu1525                # the IPs, packaged for the VU9P
+make build_hw_bcu1525                  # the card's bitstream (hw/bcu1525)
 ```
 
-There is no card bitstream yet (phase 1 of the plan), no performance model, no perf
-baseline and no runtime backend: generated projects still build for the KV260's XRT / UIO
-runtime.
+Generated projects build for the card with `-DINFERENCE_TARGET=LINUX_PCIE` (BCU1525_PLAN
+§3.2).  There is no performance model and no perf baseline for the card's bitstreams, so
+`--plan` refuses and the time estimates are the analytic model's.
 
 ---
 

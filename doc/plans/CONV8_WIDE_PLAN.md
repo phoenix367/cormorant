@@ -80,7 +80,7 @@ resources.
 | **R4 Testbench** | The AXI models and the runner for any `XB`; ctest builds the default and the card configuration | Both in ctest |
 | **E1 Accumulator banks** | One bank per pixel: every pixel seeds at the window's first instant and stores at its end, `n_win = n_pos` (parameter `PBANK`; the KV260 keeps one bank until it is measured there) | 1 × 1 convs and kw 1 GEMVs at full rate in the card configuration (done: kw 1 GEMVs 2.75×; 1 × 1 convs now bound by the drain's 8 channels a cycle, E2) |
 | **E2 Rates** | The x stream at `NPIX` columns a cycle, the drain's width, the weight fill; out-of-context synthesis for the VU9P at 0.72 V and 214 MHz | The perf set and the LLM jobs at the projected rates; timing closed out of context (done: 3 × 3 convs at 98 % of the grid, prefills 94–98 %, decode GEMVs 79–87 % of the 128-byte stream; WNS +0.009 ns) |
-| **E3 Scheduler** | Platform keys, the ConvKernel8 cost and geometry rules (`out_w` in whole pixel groups, kw choice), the card's performance model | The scheduler suite; projects generate for `bcu1525_i8` |
+| **E3 Scheduler** | Platform keys, the ConvKernel8 cost and geometry rules (`out_w` in whole pixel groups, kw choice), the card's performance model | The scheduler suite; projects generate for `bcu1525_i8` (done: the KV260's 8-bit projects byte-identical; GEMVs and calls of up to one m-group on the x stream; row pieces where Verilator says they are 14–27 % faster) |
 | **E4 Card** | The card's 8-bit bitstream with the wide kernel; weights placed by channel | 8-bit BERT and an LLM bit-exact on the card; latencies and tokens/s against today's |
 | **C Copies** | ConvKernel8 instances per SLR and channel, calls split by output rows, more sequencer lanes | Per model |
 
@@ -253,3 +253,125 @@ resources.
   a weight loader's enable.  The block design (E4) adds the card's
   interconnect around it: more `pgate` copies are the first lever if it fails
   there.
+- 2027-01-01, E3 (the scheduler, `inference-scheduler/src/matmul_conv8.py`,
+  `src/platform_config.py`):
+  - **Platform keys:** `kernels.conv` `xb`, `npix`, `pbank`, `cbal`
+    (`platform_config.conv8_build`; absent: the KV260's 16, 2, false, false;
+    values outside {16, 32, 64} / {2, 4} refused).  `bcu1525_i8.json` has 64, 4,
+    true, true; `kv260_i8.json` states the defaults.  The card's platform test
+    compares its `kernels` block with the KV260's without these four.
+  - **Geometry (`_out_w`):** on a wide kernel P4's out_w is the largest divisor
+    of M up to max(32, XB / kw) that is whole pixel groups (`% NPIX`) and gives x
+    rows of whole XB-byte words (`out_w · kw % XB`): 64 pixels at kw 1, 32 at
+    kw 2 and 4; an M without one keeps the KV260's rule (the largest divisor up
+    to 32).  The pool's slots are 64-byte aligned, the column chunks' x offsets
+    multiples of 512, so every GEMV and every call of up to one m-group
+    (≤ 64 rows) takes the x stream (`x_stream`: cv8_core's `q_xs` in Python).
+    The kw choice stays: on the card's Verilator runs the existing `kw_for`
+    (576 → 2, 960 → 2, 1536 → 4, 1024 → 4) is the fastest or within 1 % of it.
+    Decode's P·V widths (the attention planner's) already give 64-byte rows at
+    head dims 64 and 128.
+  - **Model (`_p4_wide`, for `row_pieces`):** max(MAC at `NPIX · 512` a cycle —
+    half with int16 weights in two planes — over the lane-padded input channels,
+    A at XB bytes a cycle once per chunk and tile softened by 0.4 · min³ / max²,
+    B on the x stream at 2 · XB or the line buffer's 24 bytes a cycle) + 1 900.
+    Fitted to 29 Verilator calls with int16 weights rounded on load (K 576 /
+    1536, M 576 / 1536), it is within −12…+12 % on all 55 (K 576 / 1024 / 1536
+    / 3072, M 576 / 1024 / 1536 / 3072, kw 2 / 4, 16–512 rows) and −2…+11 % on
+    37 with two planes (not fitted).  Its decisions at 512 rows: every kw 2 call
+    stays one (at most 4 % behind the best measured split), every kw 4 call
+    splits, 11–25 % faster than one call: the 128-row pieces at most 2.6 % behind
+    the best measured split (K 1024, M 3072: 986 826 → 4 × 128 rows 800 780,
+    two of 256 794 760), the 224-row ones 3–7 % (K 576, M 576: one call 122 338
+    cycles, 224 + 224 + 64 rows 105 102, two of 256 98 152).  The KV260's
+    formula is unchanged.
+  - GEMVs on the card (ideal memory, x stream, Verilator): 1.05 × K · M / 128 +
+    676 cycles within 17 % (the small shapes' fixed cost), the line buffer
+    4.8–5.3× slower; out_w changes them by under 0.5 %.
+  - **Checks:** `test/test_conv8_wide.py` (the keys, the widths at every M, the
+    x-stream rule, the model against Verilator and its pieces, and in an
+    `AXI_PLATFORM=bcu1525_i8` process the tiny Llama's session bit for bit with
+    the study and every P4 call of ≤ 4 m-tiles on the x stream at its pool
+    addresses, a kw 1 MatMul's W8A16 simulation and C on the software kernels).
+    The tiny Llama's 8-bit library and five P4 projects generated for
+    `kv260_i8` are byte-identical with the code before E3.
+- **2027-01-02, E4 (timing):** the card's first build with the wide kernel
+  (214.286 MHz, 0.72 V) missed: 1 462 failing kernel-clock endpoints, WNS
+  −0.260 ns; ConvKernel8 in SLR0 beside DDR4 c0, the placer "highly
+  congested", most failing paths long routes (4–4.7 ns) or decode fan-outs
+  (the x loader 539, the drain 414, the engine 174, the sequencer ~110).
+  Register stages on those paths, each gated on the wide configuration
+  (`XB > 16`; `XB` 16 elaborates as before):
+  - `cv8_xload`: each bank's word address a register (was `e_pos` through the
+    mode mux), the emitter's lane enables from eight copies of `o_v`, a run's
+    words added to `h_words` a cycle after its issue (`h_full` waits for
+    them), the banks' write address from four copies;
+  - `cv8_drain`: the pm read address and lane index a stage early (from
+    `fr_d[2]`), the block end compared beside `g9`, the δ word rotated a stage
+    later (words and rotations registered first), the holds' enables from
+    copies;
+  - `cv8_engine`: the replay file's write port per pixel, the patch register's
+    selects as 16 registers (`s_g == 0`; the `PBANK` bypass, which is the
+    window's last position at `s_pos` 0), the seed selects per pixel and group;
+  - `cv8_core`: the sweep sequencer's own reset, the job FSM's idle through a
+    register, gmem0's AR through a two-entry skid, the engine's queue with a
+    registered head (`cv8_fifo` `OREG`, new; also the y writer's W);
+    `cv8_rdn`: each reader's requests through a two-entry FIFO; `cv8_wload`:
+    `own0 · wnb`, `s_dc · wnb` as job registers; `cv8_bias`: the word count per
+    RAM; `cv8_patch`: the padding lanes from copies per eight lanes;
+  - the sequencer (card only): the fetch's words through an output register
+    (the block RAM off the decoder), the next burst's address and beats left as
+    registers, the room check on the previous cycle's fill; the watchdog's start
+    time a register (`wl_sc`, exact), `n_rej` from a registered `rej`; the
+    trace's W data registered, its records written outside reset.
+
+  The default configuration is cycle-identical (perf set 528 614, the 286-job
+  ctest run 2 518 430 cycles); the card's perf set 226 603 → 226 662 (+2…+18 a
+  job: the AR and queue stages; `WIDE_FILL` unchanged).  The sequencer's call
+  cost is unchanged (3 cycles a register word, 18 a call).  `TestConvI8Rtl`,
+  `TestConvI8RtlWide`, `ConvI8RtlFixtures`, `ConvI8RtlDsp`, `TestBcuSeqRtl`
+  (both lane sets), both lints, 7 × 150 more random jobs (wide: seeds 2–3 at
+  random, slow and ideal timing; default: seed 2 slow) and the card's scheduler
+  tests pass.  The build with these alone (no pblock) closes: WNS 0.000 ns, TNS
+  0, WHS +0.003 ns, pulse widths met, no `Synth 8-4767` in the kernels;
+  bitstream `5ae12b9564de` (not yet on the card).  305.1 k LUTs (254.7 k logic,
+  50.4 k memory), 361.5 k FFs, 332.5 BRAM, 113 URAM, 1 349 DSPs.  The placer
+  now put every kernel in SLR2 beside c3 (CLB 82 %; SLR0 10 %, SLR1 38 %), still
+  "highly congested"; the worst paths are the drain's pm read into `bd4`
+  (7 levels, 0.000), DSP operand routes and `urst_e`'s fan-out (+0.004).  No
+  margin: a pblock split of the kernels over the SLRs is the next lever if a
+  change breaks it.
+- **2027-01-02, E4 (on the card):** `5ae12b9564de` loaded (`bcu_card.py load`,
+  29 s over JTAG).
+  - **The card:** the link at Gen2 x16, ID `0xBC152F08` (layout 2, 8-bit, C0–C3),
+    all four channels calibrated with ECC on and 0 corrected errors, the four
+    kernels idle, the sequencer idle.  SYSMON over the session: die
+    32.3–36.4 °C, VCCINT 0.788–0.791 V, VCCAUX 1.824–1.825 V, VCCBRAM
+    0.853–0.856 V.  `selftest` is bit-exact on C0–C3, directly and as a
+    sequencer program.
+  - **8-bit BERT-SQuAD,** regenerated for `bcu1525_i8` and built for
+    `LINUX_PCIE`.  Its kernel registers are the `kv260_i8` project's; only the
+    predicted call times differ (E3's wide rules leave BERT's calls as they
+    were).
+    - `test_inference` passes with the sequencer and with `INFERENCE_SEQ=0`.
+    - The 50 examples' logits hash to SHA-256 `5e5c054d8072a86c…` both ways,
+      the same as the KV260 and the narrow kernel; EM / F1 88.0 / 90.27.
+    - Mean latency over 50: 171.4 ms with the sequencer and 171.3 ms with the
+      host issuing.  The narrow kernel (`5cc74fb89de1`) took 231.6 / 231.8 ms,
+      so the wide one takes 26 % less time (1.35×).  The KV260 takes 144.6 ms at
+      285.714 MHz: 41.3 M kernel cycles against the card's 36.7 M at
+      214.286 MHz.
+    - Host CPU over the 51 runs (one host-op thread): 0.23 s with the
+      sequencer, 8.81 s with the host issuing, at the same wall time (8.9 s).
+    - Per inference: 2 programs (6 628 words each) and 605 kernel calls, as
+      before.  The interrupt ended every program's wait.
+  - **ECC:**
+    - `selftest`'s DMA writes come from Python buffers that aren't
+      page-aligned.  After the reload they left 1–2 corrected errors a channel,
+      and status 3 (the corrected and uncorrectable flags, sticky): the
+      stale-line read-modify-writes of BCU1525_PLAN §6.
+    - The first BERT run with the sequencer added 2 on C0.  The likely cause
+      is the sequencer's program ring: `inference_seq.c` allocates it without
+      zeroing it, and its last line is written partially.  This is not
+      verified.
+    - None in the 106 inferences after.

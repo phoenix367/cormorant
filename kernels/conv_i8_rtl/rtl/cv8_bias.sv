@@ -16,6 +16,9 @@
 // ---------------------------------------------------------------------------
 module cv8_bias
   import cv8_pkg::*;
+#(
+  parameter bit WIDE = 1'b0                 // the card's configuration: its timing stages (§6 E4)
+)
 (
   input  logic          clk,
   input  logic          rst,                // unit reset: the job's start
@@ -113,13 +116,27 @@ module cv8_bias
     for (int q = 0; q < 8; q++) begin
       w_q[q]  <= rvalid && !rst && (got[2:0] == 3'(q));
       w_qb[q] <= rvalid && !rst && (jpr ? (got[1:0] == 2'(q / 2)) : (got[2:0] == 3'(q)));
-      w_baddr[q] <= got[9:3];
     end
     w_b1    <= got[9];
     w_addr  <= got[8:3];
     w_bias  <= jpr ? {32'd0, rdata[0 +: 32]}  : {rdata[64 +: 32], rdata[0 +: 32]};
     w_bias1 <= jpr ? {32'd0, rdata[64 +: 32]} : {rdata[64 +: 32], rdata[0 +: 32]};
     w_sh    <= {rdata[96 +: 6], rdata[32 +: 6]};
+  end
+
+  // the bias RAMs' write addresses: from got, or (WIDE: the RAMs lie far apart)
+  // from a copy of the count per RAM, counted beside it
+  if (WIDE) begin : g_gotc
+    (* keep = "true" *) logic [9:0] got_c [8];
+    always_ff @(posedge clk)
+      for (int q = 0; q < 8; q++) begin
+        if (rst)         got_c[q] <= '0;
+        else if (rvalid) got_c[q] <= got_c[q] + 10'd1;
+        w_baddr[q] <= got_c[q][9:3];
+      end
+  end else begin : g_got1
+    always_ff @(posedge clk)
+      for (int q = 0; q < 8; q++) w_baddr[q] <= got[9:3];
   end
 
   (* max_fanout = 64 *) logic [6:0] s_tile_q;

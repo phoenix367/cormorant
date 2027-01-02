@@ -3,9 +3,12 @@
 
 """The BCU-1525 card's platforms (platforms/bcu1525.json and bcu1525_i8.json,
 doc/plans/BCU1525_PLAN.md): the card carries the KV260's kernels, so the
-scheduler must see the same configuration, clock, bounds and capability flags
-on it as on the KV260 platform each one mirrors, or the card's results would not
-be bit-exact with the KV260's.  Only the part and the board differ."""
+scheduler must see the same configuration, bounds and capability flags on it as
+on the KV260 platform each one mirrors, or the card's results would not be
+bit-exact with the KV260's.  The part, the board and the clock differ, and
+ConvKernel8's build configuration (``kernels.conv`` xb / npix / pbank / cbal,
+doc/plans/CONV8_WIDE_PLAN.md §3): the card's wide kernel computes the same, so
+only the scheduler's geometry rules and cost model follow it."""
 
 import json
 import os
@@ -18,6 +21,7 @@ from src.kernels import registry
 
 PLATFORMS = os.path.join(os.path.dirname(__file__), "..", "..", "platforms")
 MIRRORS = {"bcu1525": "kv260", "bcu1525_i8": "kv260_i8"}
+CONV8_BUILD = ("xb", "npix", "pbank", "cbal")
 RESOLVERS = (_conv_hw_config, _matmul_hw_config, _pool_hw_config, _rowops_hw_config,
              _vectorop_hw_config)
 
@@ -34,9 +38,20 @@ class TestCardPlatforms(unittest.TestCase):
             self.assertEqual(_json(card)["part"], "xcvu9p-fsgd2104-2LV-e")
 
     def test_same_kernels_block(self):
+        def strip(k):                      # without ConvKernel8's build configuration
+            return {**k, "conv": {f: v for f, v in k["conv"].items() if f not in CONV8_BUILD}}
         for card, kv in MIRRORS.items():
             with self.subTest(card=card):
-                self.assertEqual(_json(card)["kernels"], _json(kv)["kernels"])
+                self.assertEqual(strip(_json(card)["kernels"]), strip(_json(kv)["kernels"]))
+
+    def test_conv8_build(self):
+        self.assertEqual(platform_config.conv8_build("bcu1525_i8"),
+                         platform_config.Conv8Build(xb=64, npix=4, pbank=True, cbal=True))
+        self.assertTrue(platform_config.conv8_build("bcu1525_i8").wide)
+        for p in ("kv260", "kv260_i8", "bcu1525"):
+            with self.subTest(platform=p):
+                self.assertEqual(platform_config.conv8_build(p), platform_config.Conv8Build())
+                self.assertFalse(platform_config.conv8_build(p).wide)
 
     def test_configuration_and_clock(self):
         for card, kv in MIRRORS.items():

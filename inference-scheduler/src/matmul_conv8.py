@@ -51,6 +51,12 @@ so a chunk is 4096 / (out_w · ceil(N / 16)) rows of the M outputs — and A is 
 call's fill, within 4 % of Verilator on the Moonshine and SmolLM2 shapes) says calls of
 fewer rows are at least ``PIECE_GAIN`` faster, the rows are split into such calls, B and its
 δ plane shared (A's and y's offsets advance; the records are per output channel, equal).
+
+**The wide kernel** (the BCU-1525's ConvKernel8, ``kernels.conv`` xb / npix / pbank /
+cbal, ``platform_config.conv8_build``; doc/plans/CONV8_WIDE_PLAN.md E3) computes the same;
+the geometry follows it: out_w in whole pixel groups with x rows of whole XB-byte words
+(``_out_w``), so GEMVs and calls of up to one m-group take the x stream (``x_stream``:
+the pool's slots are 64-byte aligned), and the row pieces use its own model (``_p4_wide``).
 """
 
 from __future__ import annotations
@@ -77,8 +83,13 @@ FMT_WBLK = 64                   # fmt b6: blocked conv weights; with b5: int16 r
 LBC = 64                        # ConvKernel8's line-buffer columns (kernels.conv.max_line_buf_cols)
 LBR = 16                        # its line-buffer rows (a chunk's residency cap at kh 1)
 ACCN = 65536                    # its accumulators (kernels.conv.max_acc_persist_entries)
+MPG = 4                         # its m-tiles a group (kernels.conv.max_m_per_group)
 CALL_FILL = 10000               # the cycles a call adds to max(MAC, A beats) (Verilator, fast timing)
 PIECE_GAIN = 0.05               # row pieces where the model says they are at least this much faster
+XS_ROW = 256                    # the x stream's row bytes a tile (cv8_core: an ow-tile of XS_ROW / kw pixels)
+WIDE_FILL = 1900                # the wide model's cycles a call (_p4_wide)
+WIDE_BETA = 0.4                 # how much of A's reads the MAC does not hide (_p4_wide)
+WIDE_LB = 24                    # the line buffer's bytes of B a cycle on the wide kernel (Verilator)
 
 
 def enabled() -> bool:
@@ -110,11 +121,37 @@ def kw_for_blk(k: int) -> Optional[int]:
     return kw_for(k)
 
 
-def p4_cycles(n: int, k: int, m: int, kw: int, ow: int, blk: bool) -> float:
+def x_stream(kw: int, in_w: int, out_w: int, out_ch: int, fmt: int, x_addr: int = 0, d_addr: int = 0,
+             cfg: Optional[platform_config.Conv8Build] = None) -> bool:
+    """Whether ConvKernel8 reads a 1 x kw call at stride (1, kw) with out_h = in_h (P4, the
+    attention's P·V) past its line buffer, on the x stream (cv8_core's ``q_xs``,
+    doc/kernels/CONV_I8_RTL_KERNEL.md): kw in {1, 2, 4}, an int8 x whose rows (``in_w``
+    bytes) are whole 16-byte words and hold the output's ``out_w · kw`` columns; one m-tile,
+    or two with kw > 1 unless the conv weights are int16 in two planes (fmt b5 without b6);
+    on a wide ConvKernel8 (``cfg``, default the platform's) up to one m-group, the rows whole
+    XB-byte words, x and (a blocked x) its δ plane at XB-byte addresses (``x_addr`` /
+    ``d_addr``: bytes from any XB-aligned base, a pool slot's)."""
+    cfg = cfg or platform_config.conv8_build()
+    xfmt = 2 if fmt & 3 == 3 else fmt & 3
+    mt = -(-out_ch // 16)
+    w16 = fmt & (FMT_W16 | FMT_WBLK) == FMT_W16
+    if kw not in (1, 2, 4) or in_w % 16 or out_w * kw > in_w or xfmt == 2:
+        return False
+    if cfg.xb > 16 and (in_w % cfg.xb or x_addr % cfg.xb or (xfmt == 1 and d_addr % cfg.xb)):
+        return False
+    return mt == 1 or (mt == 2 and kw != 1 and not w16) or (cfg.xb > 16 and mt <= MPG)
+
+
+def p4_cycles(n: int, k: int, m: int, kw: int, ow: int, blk: bool,
+              cfg: Optional[platform_config.Conv8Build] = None) -> float:
     """The model of one P4 call's cycles with ideal memory: A (N rows of K int16) is read
     at one 16-byte beat a cycle once per chunk and ow-tile; the engine multiplies at 512
     MAC/cycle with int16 conv weights (two planes) or 1024 with int8 ones (rounded on
-    load); B streams beside them; a call adds ``CALL_FILL``."""
+    load); B streams beside them; a call adds ``CALL_FILL``.  A wide ConvKernel8 (``cfg``,
+    default the platform's) has its own model, ``_p4_wide``."""
+    cfg = cfg or platform_config.conv8_build()
+    if cfg.wide:
+        return _p4_wide(n, k, m, kw, ow, blk, cfg)
     mt = -(-n // 16)
     oh = m // ow
     rows = max(1, min(ACCN // (ow * mt * 16), LBR))
@@ -125,14 +162,41 @@ def p4_cycles(n: int, k: int, m: int, kw: int, ow: int, blk: bool) -> float:
     return max(mac, a_beats, k * m / 16) + CALL_FILL
 
 
-def row_pieces(n: int, k: int, m: int, kw: int, ow: int, blk: bool) -> int:
+def _p4_wide(n: int, k: int, m: int, kw: int, ow: int, blk: bool, cfg: platform_config.Conv8Build) -> float:
+    """p4_cycles on a wide ConvKernel8 (doc/plans/CONV8_WIDE_PLAN.md E3, fitted to its
+    Verilator runs at XB 64 / NPIX 4 within 12 %, with int16 conv weights rounded on load
+    and in two planes; its row pieces at least as fast as one call on every measured
+    shape): the grid's ``cfg.macs`` MAC a cycle (half with int16 conv weights in two
+    planes) over the input channels in whole lane tiles; A read at ``XB`` bytes a cycle
+    once per chunk and tile, overlapped with the MAC but for ``WIDE_BETA`` · min³ / max²;
+    B on the x stream at 2 · XB bytes a cycle where the call takes it (``x_stream``, the
+    pool's 64-byte slots), else the line buffer's ``WIDE_LB`` bytes a cycle;
+    ``WIDE_FILL`` a call."""
+    mt = -(-n // 16)
+    oh = m // ow
+    fmt = FMT_X_BLOCKED | FMT_Y16 | FMT_W16 | (FMT_WBLK if blk else 0)
+    xs = x_stream(kw, ow * kw, ow, n, fmt, cfg=cfg)
+    per = max(1, min(ACCN // (ow * mt * 16), LBR))
+    tile = min(ow, XS_ROW // kw) if xs else (LBC - kw) // kw + 1
+    chunks_tiles = -(-oh // per) * -(-ow // tile)
+    icp = -(-(k // kw) // LANE_TILE) * LANE_TILE
+    mac = 16 * mt * icp * kw * m / (cfg.macs if blk else cfg.macs // 2)
+    a = chunks_tiles * n * k * 2 / cfg.xb
+    x = k * m / (2 * cfg.xb) if xs else k * m / WIDE_LB
+    hi, lo = max(mac, a), min(mac, a)
+    return max(hi + WIDE_BETA * hi * (lo / hi) ** 3, x) + WIDE_FILL
+
+
+def row_pieces(n: int, k: int, m: int, kw: int, ow: int, blk: bool,
+               cfg: Optional[platform_config.Conv8Build] = None) -> int:
     """Rows per call: N, or the multiple of 16 whose calls the model (``p4_cycles``) says
     are fastest when that is at least ``PIECE_GAIN`` faster than one call."""
-    one = p4_cycles(n, k, m, kw, ow, blk)
+    cfg = cfg or platform_config.conv8_build()
+    one = p4_cycles(n, k, m, kw, ow, blk, cfg)
     best, best_t = n, one
     for r in range(16, n, 16):
         full, rest = divmod(n, r)
-        t = full * p4_cycles(r, k, m, kw, ow, blk) + (p4_cycles(rest, k, m, kw, ow, blk) if rest else 0.0)
+        t = full * p4_cycles(r, k, m, kw, ow, blk, cfg) + (p4_cycles(rest, k, m, kw, ow, blk, cfg) if rest else 0.0)
         if t < best_t:
             best, best_t = r, t
     return best if best_t <= (1.0 - PIECE_GAIN) * one else n
@@ -159,9 +223,20 @@ def _one_exp(t) -> Optional[int]:
     return int(e[0]) if (e == e[0]).all() else None
 
 
-def _out_w(m: int) -> int:
+def _out_w(m: int, kw: int = 1) -> int:
     """The output plane's width: 32 pixels (the measured geometry) or the largest
-    divisor of M up to it."""
+    divisor of M up to it.  On a wide ConvKernel8 (``platform_config.conv8_build``,
+    doc/plans/CONV8_WIDE_PLAN.md E3) the largest divisor of M up to max(32, XB / kw)
+    that is whole pixel groups (NPIX) and whose x rows (out_w · kw bytes of B's image)
+    are whole XB-byte words: the x stream takes only such rows (a GEMV off them runs
+    through the line buffer, ~4× slower); the narrow rule where M has none.  B's image
+    is the same bytes at any out_w (a channel's plane is contiguous), so the calls that
+    share it may differ."""
+    cfg = platform_config.conv8_build()
+    if cfg.wide:
+        for d in range(min(max(32, cfg.xb // kw), m), 0, -1):
+            if m % d == 0 and d % cfg.npix == 0 and (d * kw) % cfg.xb == 0:
+                return d
     for d in range(min(32, m), 0, -1):
         if m % d == 0:
             return d
@@ -250,7 +325,7 @@ def lower(nodes: list, kw_hint: Optional[Dict[str, int]] = None, ablk=None) -> D
             stats["kept"] += 1
             continue
         kw, _sh = p
-        ow = _out_w(sn.m)
+        ow = _out_w(sn.m, kw)
         nc = col_chunks(sn.n, sn.m, kw, ow)
         rp = row_pieces(sn.n, sn.k, sn.m, kw, ow, blk) if nc == 1 else sn.n
         calls = nc if nc > 1 else -(-sn.n // rp)
@@ -379,6 +454,6 @@ def simulate(sn, a: np.ndarray) -> np.ndarray:
     return out.reshape(x.shape[:-1] + (sn.m,))
 
 
-__all__ = ("enabled", "blk_enabled", "kw_for", "kw_for_blk", "col_chunks", "col_calls", "p4_cycles", "row_pieces",
+__all__ = ("enabled", "blk_enabled", "kw_for", "kw_for_blk", "col_chunks", "col_calls", "p4_cycles", "row_pieces", "x_stream",
            "plan", "lower", "finalize", "emit_call", "simulate", "KWS", "MIN_ROWS", "FMT_W16", "FMT_WBLK",
            "BANK_PERIOD")

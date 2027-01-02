@@ -96,6 +96,9 @@ module cv8_drain
   localparam int LMX = $clog2(NPIX + 1);   // an index 0 .. NPIX
   localparam int LRP = $clog2(RP);        // 0 .. 2
   localparam int LPM = 8 - LNB;            // a pm lane's word bits (pixels / NB of a segment)
+  // the ports wider than 16 bytes (the card): its timing stages (doc/plans/
+  // CONV8_WIDE_PLAN.md §6 E4) — XB = 16 elaborates without them
+  localparam bit WIDE = (XB > 16);
   if (NB != 16 && NB != 32 && NB != 64 || 16 * RP > NB) begin : g_nb_check
     $error("cv8_drain: XB = %0d: 16, 32 or 64, at least 16 bytes a read pixel", XB);
   end
@@ -401,17 +404,44 @@ module cv8_drain
   // group's pixels share the block, a channel-blocked y's have their own d)
   logic [RP-1:0][TM-1:0][2:0] bd4, bd_hold;
   logic [RP-1:0][2:0]         pmd3;        // a channel-blocked y: the pixels' d (pm, below)
-  always_ff @(posedge clk) begin
-    for (int r = 0; r < RP; r++)
-      for (int m = 0; m < TM; m++) bd4[r][m] <= jyc ? pmd3[r] : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
-    if (fr_d[4].v) bd_hold <= bd4;
-  end
   // d_hold's enable: fr_d[4].v, a copy per two channels of a pixel (it reaches
   // TM x ACW flip-flops; INT8_PLAN §11.12)
   (* keep = "true" *) logic hv [RP][TM / 2];
   always_ff @(posedge clk)
     for (int r = 0; r < RP; r++)
       for (int k = 0; k < TM / 2; k++) hv[r][k] <= !rst && fr_d[3].v;
+  // the other holds' enables: fr_d[4].v, or (WIDE) copies of it — hv's for
+  // bd_hold, two more for sh_hold and fr_hold
+  logic bh_en [RP][TM / 2];
+  logic sh_en, fh_en;
+  if (WIDE) begin : g_hen
+    (* keep = "true" *) logic hvs, hvf;
+    always_ff @(posedge clk) begin
+      hvs <= !rst && fr_d[3].v;
+      hvf <= !rst && fr_d[3].v;
+    end
+    assign sh_en = hvs;
+    assign fh_en = hvf;
+    for (genvar r = 0; r < RP; r++) begin : g_r
+      for (genvar k = 0; k < TM / 2; k++) begin : g_k
+        assign bh_en[r][k] = hv[r][k];
+      end
+    end
+  end else begin : g_hen1
+    assign sh_en = fr_d[4].v;
+    assign fh_en = fr_d[4].v;
+    for (genvar r = 0; r < RP; r++) begin : g_r
+      for (genvar k = 0; k < TM / 2; k++) begin : g_k
+        assign bh_en[r][k] = fr_d[4].v;
+      end
+    end
+  end
+  always_ff @(posedge clk)
+    for (int r = 0; r < RP; r++)
+      for (int m = 0; m < TM; m++) begin
+        bd4[r][m] <= jyc ? pmd3[r] : bkd[fr_d[3].buf_i][m][fr_d[3].p[7:5]];
+        if (bh_en[r][m / 2]) bd_hold[r][m] <= bd4[r][m];
+      end
   always_ff @(posedge clk) begin
     for (int r = 0; r < RP; r++) begin
       logic [TM*ACW-1:0] w;
@@ -421,10 +451,8 @@ module cv8_drain
         if (hv[r][m / 2]) d_hold[r][m * ACW +: ACW] <= d_rq[r][m * ACW +: ACW];
       end
     end
-    if (fr_d[4].v) begin
-      sh_hold <= sh_d[4];
-      fr_hold <= fr_d[4];
-    end
+    if (sh_en) sh_hold <= sh_d[4];
+    if (fh_en) fr_hold <= fr_d[4];
     if (rst) hi_pend <= 1'b0;
     else     hi_pend <= fr_d[4].v && fr_d[4].two;
   end
@@ -598,7 +626,20 @@ module cv8_drain
 
   logic [TM-1:0][6:0]         rmsk;
   logic [8:0]                 g9_pl;       // the group's last pixel (the group is inside a block)
+  logic                       g9_end;      // it ends its block (or the segment)
   assign g9_pl = g9.p + 9'(g9.g) - 9'd1;
+  if (WIDE) begin : g_bend
+    // the compare a stage early, registered beside g9 (g9 is g8 a cycle on)
+    logic [8:0] g8_pl;
+    logic       be_q;
+    assign g8_pl = g8.p + 9'(g8.g) - 9'd1;
+    always_ff @(posedge clk) be_q <= (g8_pl[4:0] == 5'd31) || (g8_pl + 9'd1 == g8.len);
+    assign g9_end = be_q;
+    logic unused_pl;
+    assign unused_pl = ^g9_pl;
+  end else begin : g_bend1
+    assign g9_end = (g9_pl[4:0] == 5'd31) || (g9_pl + 9'd1 == g9.len);
+  end
   always_ff @(posedge clk) begin
     if (rst) begin
       for (int m = 0; m < TM; m++) rmsk[m] <= 7'h7F;
@@ -607,7 +648,7 @@ module cv8_drain
         logic [6:0] mk;
         mk = rmsk[8 * g9.h + c];
         for (int r = 0; r < RP; r++) if (4'(r) < g9.g) mk = mk & fm9[r][c];
-        if (g9_pl[4:0] == 5'd31 || g9_pl + 9'd1 == g9.len) begin
+        if (g9_end) begin
           bkd[g9.buf_i][8 * g9.h + c][g9.p[7:5]] <= top_d(mk);
           rmsk[8 * g9.h + c] <= 7'h7F;
         end else begin
@@ -668,16 +709,32 @@ module cv8_drain
       assign we = pw_v && (9'(wr) < 9'(pw_g));
       assign wa = {pw_pmb, wp[7:LNB]};
       assign wm = pw_m[32'(wr) % RP];
-      assign rr = LNB'(q) - fr_d[3].p[LNB-1:0];
-      assign rp = fr_d[3].p + 9'(rr);
-      assign ra = {fr_d[3].pmb, rp[7:LNB]};
+      if (WIDE) begin : g_ra
+        // the read address a stage early, registered (fr_d[3] is fr_d[2] a cycle on)
+        (* max_fanout = 16 *) logic [LPM:0] ra_q;
+        always_ff @(posedge clk) ra_q <= {fr_d[2].pmb, rp[7:LNB]};
+        assign rr = LNB'(q) - fr_d[2].p[LNB-1:0];
+        assign rp = fr_d[2].p + 9'(rr);
+        assign ra = ra_q;
+      end else begin : g_ra1
+        assign rr = LNB'(q) - fr_d[3].p[LNB-1:0];
+        assign rp = fr_d[3].p + 9'(rr);
+        assign ra = {fr_d[3].pmb, rp[7:LNB]};
+      end
     end
     always_ff @(posedge clk)
       if (we) mem[wa] <= (pw_first ? 7'h7F : mem[wa]) & wm;
     assign pm_rd3[q] = mem[ra];
     assign pm_rde[q] = mem[pm_ae];
   end
-  always_comb for (int r = 0; r < RP; r++) pmd3[r] = top_d(pm_rd3[LNB'(32'(fr_d[3].p) + r)]);
+  if (WIDE) begin : g_pms
+    // the group's lanes, selected by registered indices (fr_d[2]'s, a cycle on)
+    (* max_fanout = 32 *) logic [LNB-1:0] pix_q [RP];
+    always_ff @(posedge clk) for (int r = 0; r < RP; r++) pix_q[r] <= LNB'(32'(fr_d[2].p) + r);
+    always_comb for (int r = 0; r < RP; r++) pmd3[r] = top_d(pm_rd3[pix_q[r]]);
+  end else begin : g_pms1
+    always_comb for (int r = 0; r < RP; r++) pmd3[r] = top_d(pm_rd3[LNB'(32'(fr_d[3].p) + r)]);
+  end
   if (RP == 1) begin : g_pw1
     logic unused_pwg;                      // one pixel a group
     assign unused_pwg = ^pw_g;
@@ -799,7 +856,7 @@ module cv8_drain
   logic        e_go, e_runpush, e_dl;     // e_dl: this step is the channel's δ word
   logic        e_dc;                       // a channel-blocked y: the segment's δ run (after its channels)
   logic        rd_v1, rd_v2, rd_v3, rd_dl1, rd_dl2, rd_dl3;
-  logic [8*NB-1:0] dlw1, dlw2, dlw3;       // the δ word, rotated, beside the RAM read
+  logic [8*NB-1:0] dlw2, dlw3;             // the δ word, rotated, beside the RAM read
   logic [LNB-1:0]  rd_rot1, rd_rot2, rd_rot3;
   // y's and the δ plane's byte address mod NB (the words' lanes are absolute)
   logic [LNB-1:0]  y_lo, dy_lo;
@@ -876,18 +933,6 @@ module cv8_drain
     rd_dl1 <= e_dl || e_dc;
     rd_dl2 <= rd_dl1;
     rd_dl3 <= rd_dl2;
-    // the δ word: block q's byte in lane (q + a) mod NB, a = the run's byte
-    // address (e / 32 of the δ plane); a channel-blocked y's: pixel NB j + q's
-    // in lane (q + a) mod NB, a = dyo of the δ plane
-    for (int l = 0; l < NB; l++) begin
-      logic [LNB-1:0] q, qp;
-      q  = LNB'(l) - LNB'(e_e >> 5) - dy_lo;
-      qp = LNB'(l) - LNB'(es.dyo) - dy_lo;
-      if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, pm_d[qp]};
-      else      dlw1[l * 8 +: 8] <= (32'(q) < 8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
-    end
-    dlw2 <= dlw1;
-    dlw3 <= dlw2;
     // byte q of the word is in bank (q + off) mod NB, off = RP m1 (int8) or
     // 2 RP (m1 mod 8) (int16), and goes to lane (q + a) mod NB — the run's own
     // byte alignment, a = its byte address — so the y writer only picks each
@@ -895,6 +940,46 @@ module cv8_drain
     rd_rot1 <= LNB'(jy16 ? 32'(2 * RP) * 32'(e_m1[2:0]) : 32'(RP) * 32'(e_m1[3:0])) - LNB'(e_b) - y_lo;
     rd_rot2 <= rd_rot1;
     rd_rot3 <= rd_rot2;
+  end
+
+  // the δ word: block q's byte in lane (q + a) mod NB, a = the run's byte
+  // address (e / 32 of the δ plane); a channel-blocked y's: pixel NB j + q's
+  // in lane (q + a) mod NB, a = dyo of the δ plane
+  if (WIDE) begin : g_dlw
+    // the words and the rotations registered at stage 1, rotated at stage 2
+    // (no dlw1): the same word in dlw2 and dlw3
+    logic [NB-1:0][2:0] pmq;
+    logic [7:0][2:0]    bkq;
+    logic [LNB-1:0]     rq1, rpq1;
+    logic               edc1;
+    always_ff @(posedge clk) begin
+      pmq  <= pm_d;
+      bkq  <= bkd[es.buf_i][e_m1[3:0]];
+      rq1  <= -LNB'(e_e >> 5) - dy_lo;
+      rpq1 <= -LNB'(es.dyo) - dy_lo;
+      edc1 <= e_dc;
+      for (int l = 0; l < NB; l++) begin
+        logic [LNB-1:0] q, qp;
+        q  = LNB'(l) + rq1;
+        qp = LNB'(l) + rpq1;
+        if (edc1) dlw2[l * 8 +: 8] <= {5'b0, pmq[qp]};
+        else      dlw2[l * 8 +: 8] <= (32'(q) < 8) ? {5'b0, bkq[q[2:0]]} : 8'h00;
+      end
+      dlw3 <= dlw2;
+    end
+  end else begin : g_dlw1
+    logic [8*NB-1:0] dlw1;
+    always_ff @(posedge clk) begin
+      for (int l = 0; l < NB; l++) begin
+        logic [LNB-1:0] q, qp;
+        q  = LNB'(l) - LNB'(e_e >> 5) - dy_lo;
+        qp = LNB'(l) - LNB'(es.dyo) - dy_lo;
+        if (e_dc) dlw1[l * 8 +: 8] <= {5'b0, pm_d[qp]};
+        else      dlw1[l * 8 +: 8] <= (32'(q) < 8) ? {5'b0, bkd[es.buf_i][e_m1[3:0]][q[2:0]]} : 8'h00;
+      end
+      dlw2 <= dlw1;
+      dlw3 <= dlw2;
+    end
   end
 
   logic [8*NB-1:0] yw_in;

@@ -15,6 +15,12 @@
 //
 // base = 0 turns the trace off.  clear (a new program) restarts the count;
 // the ring and the configuration are taken at clear.
+//
+// Timing (doc/plans/CONV8_WIDE_PLAN.md §6 E4): W's data leaves from a
+// register, loaded with each beat's slots the cycle before (a line's buffer
+// is full, so fixed, while it is written); the records are written without
+// the reset / clear (a record is read only after a take of its slot since the
+// clear).
 // ---------------------------------------------------------------------------
 module bcu_seq_trace (
   input  logic         clk,
@@ -50,15 +56,26 @@ module bcu_seq_trace (
   assign m_wlast  = (beat == 2'd3);
   assign idle     = (fill == 4'd0) && (full == 2'b00) && !wr_act && (b_outs == 3'd0);
 
-  always_comb begin
+  // beat b's data of buffer wb
+  function automatic logic [127:0] beat_data(input logic [1:0] b);
+    logic [127:0] d;
     for (int h = 0; h < 2; h++) begin
       logic [3:0] slot;
-      slot = {1'b0, beat, 1'(h)};
-      m_wdata[64*h +: 64] = (slot < cnt[wb]) ? buf_q[wb][slot[2:0]] : 64'd0;
+      slot = {1'b0, b, 1'(h)};
+      d[64*h +: 64] = (slot < cnt[wb]) ? buf_q[wb][slot[2:0]] : 64'd0;
     end
-  end
+    return d;
+  endfunction
 
-  logic take, close;
+  logic take, close, issue;
+  // a line's write begins: the buffer wb is full
+  assign issue = !wr_act && full[wb] && b_outs != 3'd4;
+  always_ff @(posedge clk)
+    if (issue)                      m_wdata <= beat_data(2'd0);
+    else if (m_wvalid && m_wready)  m_wdata <= beat_data(beat + 2'd1);
+  always_ff @(posedge clk)
+    if (take) buf_q[cur][fill[2:0]] <= ev_data;
+
   assign take  = en && ev_valid && !full[cur];
   // flush closes a partly filled line (an event in the same cycle goes in first).
   assign close = en && !full[cur] && ((take && fill == 4'd7) || (flush && (fill != 4'd0 || take)));
@@ -86,7 +103,6 @@ module bcu_seq_trace (
       end
     end else begin
       // Gather
-      if (take) buf_q[cur][fill[2:0]] <= ev_data;
       if (en && ev_valid && full[cur]) lost <= lost + 32'd1;
       if (close) begin
         full[cur] <= 1'b1;
@@ -98,7 +114,7 @@ module bcu_seq_trace (
       end
 
       // Write one line: AW and four W beats, then the next once both are done.
-      if (!wr_act && full[wb] && b_outs != 3'd4) begin
+      if (issue) begin
         wr_act    <= 1'b1;
         aw_pend   <= 1'b1;
         m_awvalid <= 1'b1;
@@ -122,7 +138,7 @@ module bcu_seq_trace (
       end
       // A line's response is expected from its issue on (it can come in the
       // cycle its last W beat is seen done).
-      b_outs <= b_outs + ((!wr_act && full[wb] && b_outs != 3'd4) ? 3'd1 : 3'd0)
+      b_outs <= b_outs + (issue ? 3'd1 : 3'd0)
                        - ((m_bvalid && b_outs != 3'd0) ? 3'd1 : 3'd0);
       if (m_bvalid && b_outs != 3'd0) begin
         head <= head + 32'd8;
