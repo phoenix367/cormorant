@@ -16,7 +16,10 @@ secondary bus reset of the upstream port when the device does not come back) and
 selftest needs the XDMA driver: random Q8.8 a and b go to the card (/dev/xdma0_h2c_0), VectorOPKernel adds them
 (op 0, saturating), the sum comes back (/dev/xdma0_c2h_0) and is compared with Python's.  From layout 2 (the command
 sequencer at BAR0 0xC0000, doc/plans/BCU1525_SEQ_PLAN.md) the same ADD runs again as a program in card memory
-(REGS, START, WAIT, END on lane 0), polled to DONE.
+(REGS, START, WAIT, END on lane 0), polled to DONE.  Everything goes to the card from page-aligned buffers in whole
+pages (put()): after a load the lines never written hold stale data, and a write that covers part of a 64-byte ECC
+line (a partial line, or a DMA from an unaligned buffer) makes the controller read the old line and count its errors
+(doc/plans/BCU1525_PLAN.md §6).
 
 status reads BAR0 through sysfs (resource0), so it needs no driver.  It touches a block in another clock domain only
 when that clock runs: a DDR4 controller's ECC registers only when it calibrated, the kernels' control blocks and SYSMON
@@ -167,6 +170,18 @@ VO_A, VO_B, VO_C, VO_SIZE, VO_OP, VO_OUTER, VO_A_INC, VO_B_INC, VO_ACT, VO_FMT =
     0x10, 0x1C, 0x28, 0x34, 0x3C, 0x44, 0x4C, 0x54, 0x5C, 0x84
 
 
+def put(h2c, card, data):
+    """data into card memory at card (a 4 KiB boundary) from a page-aligned buffer, zero-padded to whole pages, so
+    every 64-byte ECC line is written whole: no read-modify-write of a stale line."""
+    buf = mmap.mmap(-1, -(-len(data) // mmap.PAGESIZE) * mmap.PAGESIZE)
+    try:
+        buf[:len(data)] = data
+        if os.pwrite(h2c, buf, card) != len(buf):
+            sys.exit(f"bcu_card: short H2C write at 0x{card:x}")
+    finally:
+        buf.close()
+
+
 def selftest(bdf, n=4096):
     s = status(bdf)
     if not healthy(s):
@@ -195,9 +210,9 @@ def selftest(bdf, n=4096):
         for c in s["calibrated"]:
             base = (c << 36) + (1 << 30)
             pa, pb, pc = base, base + 0x10000, base + 0x20000
-            os.pwrite(h2c, a.tobytes(), pa)
-            os.pwrite(h2c, b.tobytes(), pb)
-            os.pwrite(h2c, b"\xa5" * (2 * n), pc)
+            put(h2c, pa, a.tobytes())
+            put(h2c, pb, b.tobytes())
+            put(h2c, pc, b"\xa5" * (2 * n))
             # the argument registers from 0x10 (the gaps between them written 0: the control slaves ignore them)
             regs = {VO_A: pa & 0xFFFFFFFF, VO_A + 4: pa >> 32, VO_B: pb & 0xFFFFFFFF, VO_B + 4: pb >> 32,
                     VO_C: pc & 0xFFFFFFFF, VO_C + 4: pc >> 32, VO_SIZE: n, VO_OP: 0, VO_OUTER: 1, VO_A_INC: n,
@@ -215,13 +230,13 @@ def selftest(bdf, n=4096):
             ok &= check(c, pa, pc, f"({us:.0f} us with the polling)")
             if s["layout"] >= 2:
                 # the same ADD as a program: REGS from 0x10, START, WAIT, END on lane 0 (VectorOP)
-                os.pwrite(h2c, b"\xa5" * (2 * n), pc)
+                put(h2c, pc, b"\xa5" * (2 * n))
                 words = [0] * ((max(regs) - 0x10) // 4 + 1)
                 for reg, v in regs.items():
                     words[(reg - 0x10) // 4] = v
                 prog = [seq_cmd(OP_REGS, 0, len(words)), *words, seq_cmd(OP_START), seq_cmd(OP_WAIT), seq_cmd(OP_END)]
                 pp = base + 0x30000
-                os.pwrite(h2c, array("I", prog).tobytes(), pp)
+                put(h2c, pp, array("I", prog).tobytes())
                 bar.wr(SEQ + SEQ_IRQ_ENABLE, 0)
                 bar.wr(SEQ + SEQ_IRQ_STATUS, 7)
                 bar.wr64(SEQ + SEQ_PROG_ADDR, pp)

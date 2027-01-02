@@ -150,7 +150,16 @@ static int attach_core(unsigned ring_bytes)
     ring_bytes = (ring_bytes + 4095u) & ~4095u;
     if (posix_memalign(&host, 4096, ring_bytes) != 0) return -4;
     s_prog = inference_pcie_alloc(ring_bytes);
-    if (s_prog == 0u) { free(host); return -4; }
+    /* the ring written whole once, as zeros, as every buffer is (BCU1525_PLAN §6): after a
+     * bitstream load a line never written holds stale data, and a program's partial last
+     * line (a read-modify-write) or the fetch's read of it would count its ECC errors */
+    memset(host, 0, ring_bytes);
+    if (s_prog == 0u || inference_pcie_write(s_prog, host, ring_bytes) != 0) {
+        inference_pcie_free(s_prog);
+        s_prog = 0u;
+        free(host);
+        return -4;
+    }
     s_ring_words = (uint32_t *)host;
     s_ring_bytes = ring_bytes - 4u;         /* the last word for END */
     s_words = 0u;
@@ -332,7 +341,9 @@ void inference_rpu_flush(void)
         s_error = -1;
         goto out;
     }
-    if (inference_pcie_write(s_prog, s_ring_words, s_words * 4u) != 0) {
+    /* whole 64-byte lines (the controllers' ECC line): no read-modify-write; the words
+     * past END are the ring's, never fetched */
+    if (inference_pcie_write(s_prog, s_ring_words, (s_words * 4u + 63u) & ~63u) != 0) {
         s_error = -1;
         goto out;
     }

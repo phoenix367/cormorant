@@ -179,7 +179,8 @@ code's `LINUX_PCIE` section and target.
   - `inference_buf_sync_to_device` writes the range to the card (`pwrite` on the H2C
     channel); `sync_from_device` reads it back (`pread` on C2H).  A failed DMA aborts.
   - A new buffer is written whole once, as zeros, so every ECC line of it starts valid
-    (§6, the stale lines after a reload).
+    (§6, the stale lines after a reload); so is the command sequencer's program ring, when
+    it is set up, and a program goes to the card in whole 64-byte lines.
   - Weights load into the host copy and go to the card once, at init.
 - **Card memory shared between libraries:** one allocator for every library of every
   process on the host — a table in `/dev/shm` (`cormorant-xdma0-mem`) changed under
@@ -447,3 +448,22 @@ code's `LINUX_PCIE` section and target.
     `LINUX_PCIE`, is bit-exact with the sequencer on and off (the logits above).  The
     sequencer leaves the latency as it was (231.6 ms) and cuts the host's CPU from a
     busy core to 2 % of one.
+- 2027-01-02, the stale-line ECC errors fixed (the wide 8-bit bitstream `5ae12b9564de`,
+  [CONV8_WIDE_PLAN](CONV8_WIDE_PLAN.md) E4).
+  - **Seen:** right after a load, `selftest` left 2 / 2 / 1 / 1 corrected errors on C0–C3
+    and the status flags set (both bits, sticky); the first BERT run with the sequencer
+    added 2 on C0.  Every result stayed bit-exact.
+  - **Causes:** both wrote lines a load had left stale (above, 2026-12-31).
+    - `bcu_card.py selftest` wrote from ordinary Python buffers, so its DMA writes covered
+      parts of lines, and its 34-word program ended inside one.
+    - `inference_seq.c` never wrote its program ring whole.  Each program's last line was
+      a read-modify-write of a stale line.
+  - **Fixes:**
+    - `selftest` writes through `put()`: a page-aligned buffer, zero-padded to whole pages.
+    - `inference_seq.c` writes the ring whole, as zeros, when it sets it up, and sends
+      each program in whole 64-byte lines.
+  - **Checked after a fresh load of the same bitstream:** `selftest` was bit-exact on C0–C3,
+    directly and through the sequencer.  `test_inference` passed with the sequencer on and
+    off, and the 50 SQuAD examples gave the same logits (`5e5c054d8072a86c…`).  The ECC
+    counters and status stayed 0 on every channel after each step.  Latency was unchanged:
+    170.8 ms with the sequencer, 171.8 ms with the host issuing.
