@@ -54,7 +54,8 @@ out of memory.  `-jobs 1` lowers the peak further, at about 30 minutes more.
 On the card's host (JTAG over the card's USB port, channel A of its FT4232):
 
 ```bash
-sudo hw/bcu1525/scripts/bcu_card.py load bcu1525_int16.bit --driver /path/to/xdma.ko
+make -C board/bcu1525/cormorant_xdma/xdma      # the XDMA driver, once per host kernel
+sudo hw/bcu1525/scripts/bcu_card.py load bcu1525_int16.bit --driver board/bcu1525/cormorant_xdma/xdma/cormorant_xdma.ko
 sudo hw/bcu1525/scripts/bcu_card.py status
 sudo hw/bcu1525/scripts/bcu_card.py selftest
 ```

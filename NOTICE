@@ -21,3 +21,9 @@ Third-party code:
                              three helpers adapted from GradeBuilder S.L.'s
                              kria-camera-demo (Copyright 2026 GradeBuilder SL,
                              Apache License 2.0)
+  board/bcu1525/cormorant_xdma/
+                             Xilinx's XDMA driver for Linux from
+                             Xilinx/dma_ip_drivers (Copyright Xilinx, Inc. and
+                             Advanced Micro Devices, Inc.); GNU General Public
+                             License, version 2 (its COPYING); renamed
+                             cormorant_xdma in this fork (its README.md)
