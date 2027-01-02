@@ -173,7 +173,7 @@ def patch_cmake(out: str, cg, model: str, lib: str) -> None:
         "# demo/asr/scripts/generate_asr_project.py).  Only the asr_* symbols of the\n"
         "# shared library are exported.\n"
         "# -----------------------------------------------------------------------\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    set_property(TARGET inference PROPERTY POSITION_INDEPENDENT_CODE ON)\n"
         "    add_executable(asr_bench test/asr_bench.c test/asr_api.c)\n"
         "    target_link_libraries(asr_bench PRIVATE inference m pthread)\n"

@@ -164,7 +164,7 @@ def patch_cmake(out: str, cg, lib: str) -> None:
         "# test/vla_api.c (added by demo/vla/scripts/generate_vla_project.py).  Only\n"
         "# the vla_* symbols of the shared library are exported.\n"
         "# -----------------------------------------------------------------------\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    set_property(TARGET inference PROPERTY POSITION_INDEPENDENT_CODE ON)\n"
         "    add_executable(vla_bench test/vla_bench.c test/vla_api.c)\n"
         "    target_link_libraries(vla_bench PRIVATE inference m pthread)\n"

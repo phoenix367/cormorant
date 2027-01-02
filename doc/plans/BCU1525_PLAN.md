@@ -189,11 +189,14 @@ code's `LINUX_PCIE` section and target.
 - **Registers:** BAR0 mapped once; each kernel driver's `Initialize` (generated into
   `inference_buf.c`; the drivers' `_linux.c` aren't built) sets `Ctrl_BaseAddress` to the
   kernel's BAR0 slot, its Cortex-R5 lane + 1.  The drivers' register code stays.
-- **Issue and waits:** the command sequencer drives the kernels (the R5 recorder's API);
-  `INFERENCE_SEQ=0` makes the host issue, and then the lanes poll `IsDone` (each read a
+- **Issue and waits:** the command sequencer drives the kernels (the R5 recorder's API),
+  the host's wait for each program timed from the generated code's predictions
+  (BCU1525_SEQ_PLAN §5); `INFERENCE_SEQ=0` makes the host issue, and then the lanes poll `IsDone` (each read a
   PCIe round trip).  The per-kernel interrupts aren't used.
 - **Build:** no XRT; the R5 path stays out; `-ffp-contract=off` stays, since x86 has FMA.
-  The NEON paths already have scalar fallbacks.
+  The NEON paths already have scalar fallbacks.  The demos' generators (chat, BERT, ASR, TTS,
+  VLA, V-JEPA 2 and the CNN demos) add their hosts and libraries for every `LINUX*` target
+  (`MATCHES "^LINUX"`), so the card builds them as the KV260 does.
 
 ### 3.3 Board tools
 

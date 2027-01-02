@@ -131,7 +131,7 @@ def patch_cmake(project: Path) -> None:
     macros = " ".join(INIT_MACRO.values())
     cm.write_text(text + f"""
 # stereo_pairs — the stereo_depth demo's host (demo/stereo_depth/scripts/generate_project.py)
-if(INFERENCE_TARGET STREQUAL "LINUX")
+if(INFERENCE_TARGET MATCHES "^LINUX")    # LINUX, LINUX_PCIE (the BCU-1525)
     add_executable(stereo_pairs test/stereo_pairs.c)
     target_link_libraries(stereo_pairs PRIVATE inference m)
     target_include_directories(stereo_pairs PRIVATE test)

@@ -144,7 +144,7 @@ def _patch_cmake_for_stream(project_dir: Path) -> None:
         "# classify_stream — persistent camera-demo inference host (added by\n"
         "# the demo/camera project generator).\n"
         "# ──────────────────────────────────────────────────────────────────\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    add_executable(classify_stream test/classify_stream.c)\n"
         "    target_link_libraries(classify_stream PRIVATE inference m)\n"
         "    target_include_directories(classify_stream PRIVATE test)\n"

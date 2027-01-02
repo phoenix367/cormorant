@@ -148,7 +148,7 @@ def _patch_cmake_for_bench(project_dir: Path) -> None:
         "# bench_mnist — MNIST throughput / accuracy benchmark (added by the\n"
         "# demo/mnist project generator).\n"
         "# ──────────────────────────────────────────────────────────────────\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    add_executable(bench_mnist test/bench_mnist.c)\n"
         "    target_link_libraries(bench_mnist PRIVATE inference)\n"
         "    target_include_directories(bench_mnist PRIVATE test)\n"

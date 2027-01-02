@@ -137,7 +137,7 @@ def patch_cmake(out: str, cg, lib: str) -> None:
         "# generate_vjepa2_project.py).  Only the vjepa2_* symbols of the shared\n"
         "# library are exported.\n"
         "# -----------------------------------------------------------------------\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    set_property(TARGET inference PROPERTY POSITION_INDEPENDENT_CODE ON)\n"
         "    add_executable(vjepa2_bench test/vjepa2_bench.c test/vjepa2_api.c)\n"
         "    target_link_libraries(vjepa2_bench PRIVATE inference m pthread)\n"

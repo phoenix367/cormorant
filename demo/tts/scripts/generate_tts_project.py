@@ -131,7 +131,7 @@ def patch_cmake(out: str, cg, info: dict) -> None:
         "# demo/tts/scripts/generate_tts_project.py).  Only the tts_* symbols of\n"
         "# the shared library are exported.\n"
         "# -----------------------------------------------------------------------\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    set_property(TARGET inference PROPERTY POSITION_INDEPENDENT_CODE ON)\n"
         "    add_executable(tts_bench test/tts_bench.c test/tts_api.c test/tts_dp.c)\n"
         "    target_link_libraries(tts_bench PRIVATE inference m pthread)\n"

@@ -110,7 +110,7 @@ def patch_cmake(project: Path) -> None:
     macros = " ".join(INIT_MACRO.values())
     cm.write_text(text + f"""
 # detect_images — the object_detection demo's host (demo/object_detection/scripts/generate_project.py)
-if(INFERENCE_TARGET STREQUAL "LINUX")
+if(INFERENCE_TARGET MATCHES "^LINUX")    # LINUX, LINUX_PCIE (the BCU-1525)
     add_executable(detect_images test/detect_images.c)
     target_link_libraries(detect_images PRIVATE inference m)
     target_include_directories(detect_images PRIVATE test)

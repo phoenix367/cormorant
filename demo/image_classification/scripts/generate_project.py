@@ -136,7 +136,7 @@ def _patch_cmake_for_classifier(project_dir: Path) -> None:
         "# classify_images — image-classification host (added by the\n"
         "# demo/image_classification project generator).\n"
         "# ──────────────────────────────────────────────────────────────────\n"
-        "if(INFERENCE_TARGET STREQUAL \"LINUX\")\n"
+        "if(INFERENCE_TARGET MATCHES \"^LINUX\")    # LINUX, LINUX_PCIE (the BCU-1525)\n"
         "    add_executable(classify_images test/classify_images.c)\n"
         "    target_link_libraries(classify_images PRIVATE inference m)\n"
         "    target_include_directories(classify_images PRIVATE test)\n"
